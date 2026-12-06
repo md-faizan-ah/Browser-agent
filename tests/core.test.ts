@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import express from 'express';
+import { WebSocket } from 'ws';
 
 import {
   buildActionReceipt,
@@ -65,6 +66,16 @@ import { classifyUiProfile } from '../chromium/uiClassifier.ts';
 import { buildStealthInitScript, getStealthProfile } from '../chromium/stealth.ts';
 import { resolveUrlFromRef } from '../chromium/cdpHelpers.ts';
 import { coalesceManualEventIntoQueue, type ManualInputEvent } from '../chromium/manualInput.ts';
+import { AgentRunManager } from '../server/agent/runManager.ts';
+import { createAgentRouter } from '../server/routes/agentRoutes.ts';
+import { attachAgentWebSocket, AGENT_WS_HEARTBEAT_MS } from '../server/ws/agentWs.ts';
+import { createSystemRouter } from '../server/routes/systemRoutes.ts';
+import {
+  DEFAULT_MAX_LOG_FILE_BYTES,
+  configureServerLogFile,
+  installServerLogCapture,
+} from '../server/logBuffer.ts';
+import * as contracts from '../contracts/index.ts';
 
 test('URL provenance blocks unverified deep paths and dangerous schemes while allowing roots & observed URLs', () => {
   const jsBlocked = validateNavigationUrlProvenance('javascript:alert(1)', {});
@@ -539,4 +550,620 @@ test('Chromium stealth profile and manual input coalescing behave deterministica
   assert.deepEqual(queue[1], { type: 'wheel', x: 50, y: 60, deltaX: 5, deltaY: 200 });
   assert.deepEqual(queue[2], { type: 'insert_text', text: 'hello' });
 });
+
+test('AgentRunManager executes autonomous multi-step runs independently, supports SSE replay, interrupts, and persists recovery state', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-run-test-'));
+  try {
+    let busyCount = 0;
+    let stepCalls = 0;
+    let secondStepStarted!: () => void;
+    const secondStepGate = new Promise<void>((r) => {
+      secondStepStarted = r;
+    });
+    let releaseSecondStep!: () => void;
+    const allowSecondStepFinish = new Promise<void>((r) => {
+      releaseSecondStep = r;
+    });
+
+    const mgr = new AgentRunManager({
+      persistenceDir: tmpDir,
+      stepDelayMs: 5,
+      beginTaskFn: () => {
+        busyCount += 1;
+        let ended = false;
+        return () => {
+          if (!ended) {
+            ended = true;
+            busyCount -= 1;
+          }
+        };
+      },
+      stepExecutor: async (input) => {
+        stepCalls += 1;
+        if (stepCalls === 1) {
+          assert.equal(input.myself, false);
+          assert.equal(input.user_prompt, 'Do multi step task');
+          input.onStreamDelta?.({ kind: 'thinking', text: 'Step 1 thought' });
+          return {
+            thought: 'Navigate first',
+            agent_text: 'Navigating...',
+            action: { type: 'navigate', url: 'https://example.com', summary: 'Go' },
+            should_call_myself: true,
+            task_status: 'processing',
+            task: { title: 'Multi', summary: 'Step 1', approach: 'Nav', status: 'processing' },
+          };
+        }
+        if (stepCalls === 2) {
+          assert.equal(input.myself, true);
+          secondStepStarted();
+          await allowSecondStepFinish;
+          return {
+            thought: 'All done',
+            agent_text: 'Finished task cleanly.',
+            action: { type: 'finish', summary: 'Done' },
+            should_call_myself: false,
+            task_status: 'stop',
+            task: { title: 'Multi', summary: 'Done', approach: 'Nav', status: 'stop' },
+          };
+        }
+        throw new Error('Unexpected extra step');
+      },
+    });
+
+    // Reject path-traversal runId
+    await assert.rejects(() => mgr.startOrSendMessage({ runId: '../escape', prompt: 'hi' }));
+
+    const observed1: any[] = [];
+    const unsub1 = mgr.subscribe('demo-run', -1, (evt) => observed1.push(evt));
+    const snap = await mgr.startOrSendMessage({ runId: 'demo-run', prompt: 'Do multi step task' });
+    assert.equal(snap.status, 'running');
+    assert.equal(busyCount, 1);
+
+    await secondStepGate;
+    // Simulate client disconnecting completely mid-run
+    unsub1();
+    const seqBeforeDisconnect = observed1[observed1.length - 1].seq;
+    assert.ok(observed1.some((e) => e.type === 'step_result'));
+
+    // Let step 2 finish while zero observers are attached
+    releaseSecondStep();
+    await new Promise((r) => setTimeout(r, 60));
+
+    const finalSnap = mgr.getRunSnapshot('demo-run');
+    assert.equal(finalSnap.status, 'completed');
+    assert.equal(finalSnap.taskStatus, 'stop');
+    assert.equal(finalSnap.messages.length, 3); // user + step1 + step2
+    assert.equal(busyCount, 0);
+
+    // Client reconnects with afterSeq and receives missed step 2 result seamlessly
+    const replayed: any[] = [];
+    const unsub2 = mgr.subscribe('demo-run', seqBeforeDisconnect, (evt) => replayed.push(evt));
+    unsub2();
+    assert.equal(replayed.length, 1);
+    assert.equal(replayed[0].type, 'step_result');
+    assert.equal(replayed[0].data.message.text, 'Finished task cleanly.');
+
+    // Verify atomic disk persistence recovery: if a run was 'running' before restart, reload marks it 'paused'
+    const crashFile = path.join(tmpDir, 'crashed-run.json');
+    fs.writeFileSync(
+      crashFile,
+      JSON.stringify({
+        runId: 'crashed-run',
+        status: 'running',
+        taskStatus: 'processing',
+        messages: [{ id: 'u1', sender: 'user', text: 'Working', timestamp: new Date().toISOString() }],
+        activeTask: { title: 'Working', summary: 'In flight', approach: 'A', status: 'processing' },
+        seq: 4,
+      })
+    );
+    const reloadedMgr = new AgentRunManager({ persistenceDir: tmpDir });
+    const recovered = reloadedMgr.getRunSnapshot('crashed-run');
+    assert.equal(recovered.status, 'paused');
+    assert.equal(recovered.taskStatus, 'pause');
+    assert.equal(recovered.activeTask?.status, 'pause');
+    assert.ok(recovered.messages.some((m) => m.sender === 'system' && m.text.includes('Server restarted')));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('AgentRunManager aborts in-flight LLM step on interrupt/stop and serves HTTP + SSE observer routes cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-route-test-'));
+  try {
+    let abortedSignals = 0;
+    let firstPromptReady!: () => void;
+    const firstPromptGate = new Promise<void>((r) => {
+      firstPromptReady = r;
+    });
+
+    const mgr = new AgentRunManager({
+      persistenceDir: tmpDir,
+      stepDelayMs: 5,
+      beginTaskFn: () => () => {},
+      stepExecutor: async (input) => {
+        if (input.user_prompt === 'slow task') {
+          firstPromptReady();
+          await new Promise<void>((_, reject) => {
+            input.signal?.addEventListener('abort', () => {
+              abortedSignals += 1;
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          });
+        }
+        return {
+          thought: 'Fast reply',
+          agent_text: `Handled: ${input.user_prompt}`,
+          action: { type: 'finish', summary: 'Done' },
+          should_call_myself: false,
+          task_status: 'stop',
+          task: { title: 'Fast', summary: 'Done', approach: 'Direct', status: 'stop' },
+        };
+      },
+    });
+
+    const app = express();
+    app.use(express.json());
+    app.use(createAgentRouter());
+    const srv = http.createServer(app);
+    attachAgentWebSocket(srv, mgr);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const port = (srv.address() as any).port;
+    const base = `http://127.0.0.1:${port}`;
+    const wsBase = `ws://127.0.0.1:${port}`;
+
+    try {
+      // Deprecated HTTP /api/agent/runs/* routes are removed (404)
+      const oldRunsRes = await fetch(`${base}/api/agent/runs/current`);
+      assert.equal(oldRunsRes.status, 404);
+      const oldSseRes = await fetch(`${base}/api/agent/runs/r1/events?afterSeq=-1`);
+      assert.equal(oldSseRes.status, 404);
+
+      assert.equal(AGENT_WS_HEARTBEAT_MS, 15000);
+      const ws = new WebSocket(`${wsBase}/ws/agent?runId=r1&afterSeq=-1`);
+      const events: any[] = [];
+      const pending = new Map<string, { resolve: (msg: any) => void }>();
+      let snapshotResolve!: () => void;
+      const snapshotReady = new Promise<void>((r) => {
+        snapshotResolve = r;
+      });
+
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString());
+        events.push(msg);
+        if (msg.type === 'snapshot') snapshotResolve();
+        if (msg.requestId && pending.has(msg.requestId)) {
+          const p = pending.get(msg.requestId)!;
+          pending.delete(msg.requestId);
+          p.resolve(msg);
+        }
+      });
+
+      const sendCmd = (payload: Record<string, any>) =>
+        new Promise<any>((resolve, reject) => {
+          const requestId = payload.requestId || `req-${Math.random().toString(36).slice(2, 8)}`;
+          const t = setTimeout(() => reject(new Error(`WS command timeout: ${payload.type}`)), 4000);
+          pending.set(requestId, {
+            resolve: (msg) => {
+              clearTimeout(t);
+              resolve(msg);
+            },
+          });
+          ws.send(JSON.stringify({ ...payload, requestId }));
+        });
+
+      await snapshotReady;
+
+      // 1. Start slow task over WS
+      const startAck = await sendCmd({ type: 'send_message', prompt: 'slow task' });
+      assert.equal(startAck.type, 'ack');
+      assert.equal(startAck.action, 'send_message');
+      assert.equal(startAck.run.status, 'running');
+      await firstPromptGate;
+
+      // 2. Interrupt mid-flight over WS -> aborts slow step cleanly
+      const interruptAck = await sendCmd({ type: 'send_message', prompt: 'fast replacement' });
+      assert.equal(interruptAck.type, 'ack');
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(abortedSignals, 1);
+
+      const snapAck = await sendCmd({ type: 'get_snapshot' });
+      assert.equal(snapAck.type, 'ack');
+      assert.equal(snapAck.run.status, 'completed');
+      assert.ok(snapAck.run.messages.some((m: any) => m.text === 'Handled: fast replacement'));
+
+      // 3. Verify 15s JSON ping/pong heartbeat
+      ws.send(JSON.stringify({ type: 'ping' }));
+      await new Promise<void>((resolve) => {
+        const check = () => {
+          if (events.some((e) => e.type === 'pong' && typeof e.ts === 'number')) resolve();
+          else setTimeout(check, 10);
+        };
+        check();
+      });
+
+      // 4. Invalid command returns command_error without closing socket
+      const errReply = await sendCmd({ type: 'send_message', prompt: '   ' });
+      assert.equal(errReply.type, 'command_error');
+
+      // 5. Reset over WS
+      const resetAck = await sendCmd({ type: 'reset' });
+      assert.equal(resetAck.type, 'ack');
+      assert.equal(resetAck.run.status, 'idle');
+      assert.equal(resetAck.run.messages.length, 0);
+
+      ws.close();
+    } finally {
+      srv.closeAllConnections?.();
+      srv.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Core boundary contracts segregate management control-plane and portal client surfaces while preserving shims', () => {
+  assert.equal(contracts.management.MANAGEMENT_ENDPOINTS.HEALTH, '/api/health');
+  assert.equal(contracts.management.MANAGEMENT_ENDPOINTS.ACTIVITY, '/api/activity');
+  assert.equal(contracts.management.MANAGEMENT_ENDPOINTS.LLM_CONFIGURE, '/api/llm/configure');
+  assert.equal(contracts.management.signCoreJwt, signCoreJwt);
+  assert.equal(contracts.management.beginAgentTask, beginAgentTask);
+  assert.equal(contracts.management.getActivityStatus, getActivityStatus);
+
+  assert.equal(contracts.portal.PORTAL_ENDPOINTS.SCREENCAST_WS, '/ws/screencast');
+  assert.equal(contracts.portal.PORTAL_ENDPOINTS.AGENT_WS, '/ws/agent');
+  assert.equal(contracts.portal.PORTAL_ENDPOINTS.agentRunWs('run 1', 5), '/ws/agent?runId=run+1&afterSeq=5');
+  assert.equal(contracts.portal.createCoreAuthMiddleware, createCoreAuthMiddleware);
+  assert.equal(contracts.portal.verifyCoreJwt, verifyCoreJwt);
+
+  // Ensure management control-plane routes and portal viewport/agent routes stay cleanly separated
+  const mgmtPaths: string[] = (Object.values(contracts.management.MANAGEMENT_ENDPOINTS) as unknown[]).filter(
+    (v): v is string => typeof v === 'string'
+  );
+  const portalPathSet = new Set<string>(
+    (Object.values(contracts.portal.PORTAL_ENDPOINTS) as unknown[]).filter(
+      (v): v is string => typeof v === 'string'
+    )
+  );
+  for (const p of mgmtPaths) {
+    assert.ok(!portalPathSet.has(p), `Overlap found for endpoint ${p}`);
+  }
+});
+
+test('Production auth locks UI to viewport mode and blocks portal/cookie callers from management routes', async () => {
+  const prevSecret = process.env.CORE_SIGNING_SECRET;
+  const prevReq = process.env.REQUIRE_CORE_AUTH;
+
+  try {
+    delete process.env.CORE_SIGNING_SECRET;
+    delete process.env.REQUIRE_CORE_AUTH;
+
+    const app = express();
+    app.use(express.json());
+    app.use(createCoreAuthMiddleware());
+    app.use(createSystemRouter());
+    const srv = http.createServer(app);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const port = (srv.address() as any).port;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. Local prototyping mode (auth off): uiMode === 'studio', inspector enabled
+      const localUiRes = await fetch(`${base}/api/ui/config`);
+      assert.equal(localUiRes.status, 200);
+      const localUiJson: any = await localUiRes.json();
+      assert.equal(localUiJson.uiMode, 'studio');
+      assert.equal(localUiJson.requireAuth, false);
+      assert.equal(localUiJson.hideInspector, false);
+
+      // 2. Production mode (auth on): /api/ui/config requires auth, returns viewport + hideInspector
+      const secret = 'test-lockdown-secret-123';
+      process.env.CORE_SIGNING_SECRET = secret;
+      process.env.REQUIRE_CORE_AUTH = 'true';
+
+      const unauthRes = await fetch(`${base}/api/ui/config`);
+      assert.equal(unauthRes.status, 401);
+
+      // Exchange ?token= for HttpOnly core_session cookie (portal iframe session)
+      const portalInitToken = signCoreJwt({ sub: 'end-user-1', role: 'portal' }, secret);
+      const exchangeRes = await fetch(`${base}/?token=${encodeURIComponent(portalInitToken)}`, {
+        redirect: 'manual',
+      });
+      assert.equal(exchangeRes.status, 302);
+      const setCookie = exchangeRes.headers.get('set-cookie') || '';
+      const cookiePair = setCookie.split(';')[0];
+      assert.ok(cookiePair.startsWith('core_session='));
+
+      const prodUiRes = await fetch(`${base}/api/ui/config`, {
+        headers: { Cookie: cookiePair },
+      });
+      assert.equal(prodUiRes.status, 200);
+      const prodUiJson: any = await prodUiRes.json();
+      assert.equal(prodUiJson.uiMode, 'viewport');
+      assert.equal(prodUiJson.requireAuth, true);
+      assert.equal(prodUiJson.hideInspector, true);
+
+      // Portal cookie session & role="portal" Bearer token are blocked (403) on Management routes
+      const cookieMgmtRes = await fetch(`${base}/api/llm/status`, {
+        headers: { Cookie: cookiePair },
+      });
+      assert.equal(cookieMgmtRes.status, 403);
+
+      const portalBearerRes = await fetch(`${base}/api/proxy/status`, {
+        headers: { Authorization: `Bearer ${portalInitToken}` },
+      });
+      assert.equal(portalBearerRes.status, 403);
+
+      // Management Bearer token is allowed on Management routes
+      const mgmtToken = signCoreJwt({ sub: 'mgmt-service', role: 'management' }, secret);
+      const mgmtRes = await fetch(`${base}/api/llm/status`, {
+        headers: { Authorization: `Bearer ${mgmtToken}` },
+      });
+      assert.equal(mgmtRes.status, 200);
+    } finally {
+      srv.closeAllConnections?.();
+      srv.close();
+    }
+  } finally {
+    if (prevSecret === undefined) delete process.env.CORE_SIGNING_SECRET;
+    else process.env.CORE_SIGNING_SECRET = prevSecret;
+    if (prevReq === undefined) delete process.env.REQUIRE_CORE_AUTH;
+    else process.env.REQUIRE_CORE_AUTH = prevReq;
+  }
+});
+
+test('AgentRunManager redacts modelInputInspector from snapshots and SSE step_result when includeInspector is false', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-redact-test-'));
+  try {
+    const mgr = new AgentRunManager({
+      persistenceDir: tmpDir,
+      stepDelayMs: 5,
+      includeInspector: false,
+      beginTaskFn: () => () => {},
+      stepExecutor: async () => ({
+        thought: 'Safe thought',
+        agent_text: 'Task done.',
+        action: { type: 'finish', summary: 'Done' },
+        should_call_myself: false,
+        task_status: 'stop',
+        task: { title: 'Done', summary: 'Done', approach: 'Direct', status: 'stop' },
+        modelInputInspector: {
+          fullSystemInstruction: 'SECRET_SYSTEM_PROMPT',
+          rawInputJson: { secret: true },
+        },
+      }),
+    });
+
+    const events: any[] = [];
+    const unsub = mgr.subscribe('redact-run', -1, (evt) => events.push(evt));
+
+    await mgr.startOrSendMessage({ runId: 'redact-run', prompt: 'Finish now' });
+    await new Promise((r) => setTimeout(r, 40));
+    unsub();
+
+    const snap = mgr.getRunSnapshot('redact-run');
+    assert.equal(snap.modelInputInspector, null);
+    assert.equal(snap.messages.some((m) => m.text === 'Task done.'), true);
+
+    const stepResultEvt = events.find((e) => e.type === 'step_result');
+    assert.ok(stepResultEvt);
+    assert.equal(stepResultEvt.data.modelInputInspector, null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Server log capture writes redacted rotating local log files, omits /api/logs, and honors CUSTOM_LLM_VISION_FALLBACK', async () => {
+  const prevFallback = process.env.CUSTOM_LLM_VISION_FALLBACK;
+  const prevVision = process.env.VISION_LLM_ENABLED;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'core-log-test-'));
+  const logFile = path.join(tmpDir, 'server.log');
+
+  try {
+    assert.equal(DEFAULT_MAX_LOG_FILE_BYTES, 10 * 1024 * 1024);
+    delete process.env.VISION_LLM_ENABLED;
+    process.env.CUSTOM_LLM_VISION_FALLBACK = 'true';
+    const settings = createDefaultCustomSettingsFromEnv();
+    assert.equal(settings.visionFallbackEnabled, true);
+
+    configureServerLogFile(logFile, 240);
+    installServerLogCapture();
+    console.warn('Test log with Authorization: Bearer super-secret-jwt and sk-1234567890abcdef');
+
+    const firstContent = fs.readFileSync(logFile, 'utf8');
+    assert.ok(firstContent.includes('Test log with Authorization:'));
+    assert.ok(!firstContent.includes('super-secret-jwt'));
+    assert.ok(!firstContent.includes('sk-1234567890abcdef'));
+    assert.ok(firstContent.includes('[REDACTED]'));
+    assert.ok(firstContent.includes('[REDACTED_KEY]'));
+
+    // Exceed maxBytes (240) to verify bounded rotation creates .1 backup instead of growing unbounded
+    console.log('Second log line ' + 'x'.repeat(200));
+    assert.equal(fs.existsSync(`${logFile}.1`), true);
+    assert.equal(fs.existsSync(logFile), true);
+
+    // Ensure /api/logs is NOT exposed on system router or management endpoints
+    assert.equal('LOGS' in contracts.management.MANAGEMENT_ENDPOINTS, false);
+    const app = express();
+    app.use(createSystemRouter());
+    const srv = http.createServer(app);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const port = (srv.address() as any).port;
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/logs`);
+      assert.equal(res.status, 404);
+    } finally {
+      srv.closeAllConnections?.();
+      srv.close();
+    }
+  } finally {
+    configureServerLogFile(null);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (prevFallback === undefined) delete process.env.CUSTOM_LLM_VISION_FALLBACK;
+    else process.env.CUSTOM_LLM_VISION_FALLBACK = prevFallback;
+    if (prevVision === undefined) delete process.env.VISION_LLM_ENABLED;
+    else process.env.VISION_LLM_ENABLED = prevVision;
+  }
+});
+
+test('Management can push runtime apiKey & visionApiKey via POST /api/llm/configure and /api/llm/test without persisting or leaking secrets', async () => {
+  const prevSecret = process.env.CORE_SIGNING_SECRET;
+  const prevReq = process.env.REQUIRE_CORE_AUTH;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-runtime-keys-'));
+  const cfgFile = path.join(tmpDir, 'llm-config.json');
+
+  const seenAuthHeaders: Array<{ path: string; auth: string; model: string }> = [];
+  const mockUpstream = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => {
+      body += c.toString();
+    });
+    req.on('end', () => {
+      let model = '';
+      try {
+        model = JSON.parse(body || '{}').model || '';
+      } catch {}
+      seenAuthHeaders.push({
+        path: req.url || '',
+        auth: String(req.headers.authorization || ''),
+        model,
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          model,
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: { content: JSON.stringify({ ok: true, status: 'ready' }) },
+            },
+          ],
+        })
+      );
+    });
+  });
+
+  await new Promise<void>((resolve) => mockUpstream.listen(0, '127.0.0.1', resolve));
+  const upstreamPort = (mockUpstream.address() as any).port;
+  const upstreamBase = `http://127.0.0.1:${upstreamPort}/v1`;
+
+  const gateway = new LlmGateway(cfgFile);
+  const secret = 'mgmt-llm-push-secret-999';
+  process.env.CORE_SIGNING_SECRET = secret;
+  process.env.REQUIRE_CORE_AUTH = 'true';
+
+  const app = express();
+  app.use(express.json());
+  app.use(createCoreAuthMiddleware());
+  app.use(createSystemRouter(gateway));
+  const srv = http.createServer(app);
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const port = (srv.address() as any).port;
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const mgmtToken = signCoreJwt({ sub: 'mgmt', role: 'management' }, secret);
+    const portalToken = signCoreJwt({ sub: 'portal-user', role: 'portal' }, secret);
+
+    // Portal cannot push keys or call /api/llm/configure (403)
+    const portalAttempt = await fetch(`${base}/api/llm/configure`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${portalToken}`,
+      },
+      body: JSON.stringify({
+        custom: { baseUrl: upstreamBase, model: 'primary-model' },
+        apiKey: 'sk-should-be-blocked',
+      }),
+    });
+    assert.equal(portalAttempt.status, 403);
+
+    // Management pushes primary + vision config & runtime API keys
+    const configRes = await fetch(`${base}/api/llm/configure`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${mgmtToken}`,
+      },
+      body: JSON.stringify({
+        custom: {
+          baseUrl: upstreamBase,
+          model: 'primary-model',
+          supportsVision: false,
+          visionFallbackEnabled: true,
+          visionBaseUrl: upstreamBase,
+          visionModel: 'vision-model',
+        },
+        apiKey: 'sk-runtime-primary-key',
+        visionApiKey: 'sk-runtime-vision-key',
+      }),
+    });
+    assert.equal(configRes.status, 200);
+    const configText = await configRes.text();
+    assert.ok(!configText.includes('sk-runtime-primary-key'));
+    assert.ok(!configText.includes('sk-runtime-vision-key'));
+    const configJson: any = JSON.parse(configText);
+    assert.equal(configJson.success, true);
+    assert.equal(configJson.config.hasCustomApiKey, true);
+    assert.equal(configJson.config.hasVisionApiKey, true);
+
+    // Disk file stores metadata only — never secret keys
+    const diskRaw = fs.readFileSync(cfgFile, 'utf8');
+    assert.ok(!diskRaw.includes('sk-runtime-primary-key'));
+    assert.ok(!diskRaw.includes('sk-runtime-vision-key'));
+    assert.ok(!diskRaw.toLowerCase().includes('apikey'));
+
+    // /api/llm/status exposes booleans only
+    const statusRes = await fetch(`${base}/api/llm/status`, {
+      headers: { Authorization: `Bearer ${mgmtToken}` },
+    });
+    const statusText = await statusRes.text();
+    assert.ok(!statusText.includes('sk-runtime-primary-key'));
+    assert.ok(!statusText.includes('sk-runtime-vision-key'));
+
+    // /api/llm/test uses pushed primary & vision runtime keys against upstream
+    const testPrimaryRes = await fetch(`${base}/api/llm/test`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${mgmtToken}`,
+      },
+      body: JSON.stringify({ target: 'primary' }),
+    });
+    const testPrimaryJson: any = await testPrimaryRes.json();
+    assert.equal(testPrimaryJson.success, true);
+
+    const testVisionRes = await fetch(`${base}/api/llm/test`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${mgmtToken}`,
+      },
+      body: JSON.stringify({ target: 'vision' }),
+    });
+    const testVisionJson: any = await testVisionRes.json();
+    assert.equal(testVisionJson.success, true);
+
+    assert.equal(seenAuthHeaders.length, 2);
+    assert.equal(seenAuthHeaders[0].auth, 'Bearer sk-runtime-primary-key');
+    assert.equal(seenAuthHeaders[0].model, 'primary-model');
+    assert.equal(seenAuthHeaders[1].auth, 'Bearer sk-runtime-vision-key');
+    assert.equal(seenAuthHeaders[1].model, 'vision-model');
+  } finally {
+    srv.closeAllConnections?.();
+    srv.close();
+    mockUpstream.closeAllConnections?.();
+    mockUpstream.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (prevSecret === undefined) delete process.env.CORE_SIGNING_SECRET;
+    else process.env.CORE_SIGNING_SECRET = prevSecret;
+    if (prevReq === undefined) delete process.env.REQUIRE_CORE_AUTH;
+    else process.env.REQUIRE_CORE_AUTH = prevReq;
+  }
+});
+
+
+
 

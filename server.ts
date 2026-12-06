@@ -1,25 +1,28 @@
+import 'dotenv/config';
+import { installServerLogCapture } from './server/logBuffer.ts';
+installServerLogCapture();
+
 import express from 'express';
 import type { Request, Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import http from 'http';
-import dotenv from 'dotenv';
 import path from 'path';
 import { chromiumManager } from './chromiumManager.ts';
 import {
   createCoreAuthMiddleware,
   getCoreAuthConfig,
   isAllowedOrigin,
-} from './coreAuth.ts';
+} from './contracts/portal/auth.ts';
 import { createExtensionRouter } from './server/routes/extensionRoutes.ts';
 import { createSystemRouter } from './server/routes/systemRoutes.ts';
 import { createBrowserRouter } from './server/routes/browserRoutes.ts';
-import { handleAgentStep } from './server/agent/stepHandler.ts';
+import { createAgentRouter } from './server/routes/agentRoutes.ts';
 import { attachScreencastWebSocket } from './server/ws/screencastWs.ts';
-
-dotenv.config();
+import { attachAgentWebSocket } from './server/ws/agentWs.ts';
 
 const app = express();
 const server = http.createServer(app);
+server.requestTimeout = 0;
 const PORT = 3000;
 
 app.use(express.json({ limit: '25mb' }));
@@ -34,6 +37,8 @@ app.use((req, res, next) => {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Vary', 'Origin');
+    } else {
+      console.warn(`[CORS] Origin "${origin}" rejected for ${req.method} ${req.path} (not in ALLOWED_FRAME_ORIGINS)`);
     }
   } else {
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -51,7 +56,11 @@ app.use(createCoreAuthMiddleware());
 app.use(createExtensionRouter());
 app.use(createSystemRouter());
 app.use(createBrowserRouter());
-app.post('/api/agent/step', handleAgentStep);
+app.use(createAgentRouter());
+
+app.use('/api', (_req: Request, res: Response) => {
+  res.status(404).json({ error: 'API endpoint not found' });
+});
 
 async function startServer() {
   if (process.env.NODE_ENV === 'production') {
@@ -71,6 +80,7 @@ async function startServer() {
   }
 
   attachScreencastWebSocket(server);
+  attachAgentWebSocket(server);
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);

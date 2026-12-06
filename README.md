@@ -42,14 +42,15 @@ https://github.com/user-attachments/assets/3e1eabc1-20f7-4df3-9ecc-c47ffed3f63a
 
 | File | Responsibility |
 | --- | --- |
-| `server.ts` & `server/` | Slim composition root wiring modular route handlers (`routes/`), WebSocket screencast (`ws/`), and the `/api/agent/step` loop, durable memory, action executor, prompt builder, and stagnation guards (`agent/`) |
+| `server.ts` & `server/` | Slim composition root wiring modular route handlers (`routes/`), WebSocket screencast (`ws/`), server-owned autonomous `AgentRunManager` (`agent/runManager.ts`), step executor, durable memory, action executor, prompt builder, and stagnation guards (`agent/`) |
+| `contracts/` | Consumer-segregated Core boundary contracts: `contracts/management/` (control-plane health/activity watchdog, JWT signing/provisioning, LLM & proxy setup endpoints, `requireManagementCaller` role guard) and `contracts/portal/` (browser-client auth/cookie/WS trust boundary, `/api/ui/config`, `/ws/screencast`, and bidirectional `/ws/agent` contracts) |
 | `chromiumManager.ts` & `chromium/` | `ChromiumManager` facade delegating lifecycle, stealth (`stealth.ts`), CDP helpers (`cdpHelpers.ts`), AXT/DOM extractors (`fastStateExtractor.ts`, `nativeAxExtractor.ts`), 6-mode classifier (`uiClassifier.ts`), live screencast (`screencast.ts`), manual input (`manualInput.ts`), navigation (`navigation.ts`), and action handlers (`actions/`) |
 | `actionVerification.ts` | Post-action verification receipts (`CONFIRMED_UPDATE`, `POPUP_OPENED_UNCONFIRMED`, `REVERTED_OR_UNCHANGED`, etc.) & URL provenance checks |
 | `llmProvider.ts` & `llm/` | `LlmGateway` facade delegating to OpenAI-compatible HTTP/SSE transport (`openaiAdapter.ts`), JSON/think stream parser (`streamParser.ts`), retry/error parser (`jsonParser.ts`), config store (`configStore.ts`), and shared types (`types.ts`) |
-| `coreAuth.ts` & `coreActivity.ts` | Optional HMAC JWT access gate (`frame-ancestors` + `HttpOnly` cookie/Bearer auth) and freeze-aware activity tracking (`/api/activity`) |
+| `coreAuth.ts` & `coreActivity.ts` | Backward-compatible re-export shims over `contracts/portal/auth.ts` and `contracts/management/activity.ts` |
 | `extensionManager.ts` & `firefox-extension/` | Long-polling command bridge and sidebar integration for desktop Firefox |
-| `src/` | Monochrome workspace UI with interactive viewport, chat controls, Model/Proxy/Extension modals, and Payload Inspector |
-| `tests/` | Deterministic unit tests (`npm test`) covering URL provenance, AXT receipt diffing, JWT auth, and freeze-aware activity tracking |
+| `src/` | Monochrome workspace UI: lazy-loaded local `StudioWorkbench` (Browser + Chat + Modals + Payload Inspector) when auth is off, and locked full-bleed `ViewportOnlyBrowser` (no chat, modals, AX drawer, or inspector) when `REQUIRE_CORE_AUTH` / `CORE_SIGNING_SECRET` is active |
+| `tests/` | Deterministic unit tests (`npm test`) covering URL provenance, AXT receipt diffing, JWT auth, freeze-aware activity tracking, server-run lifecycle, boundary contracts, and production viewport lockdown |
 
 ---
 

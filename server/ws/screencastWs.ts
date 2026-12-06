@@ -1,8 +1,8 @@
 import type http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { chromiumManager } from '../../chromiumManager.ts';
-import { verifyCoreWsUpgrade } from '../../coreAuth.ts';
-import { markActivity } from '../../coreActivity.ts';
+import { verifyCoreWsUpgrade } from '../../contracts/portal/auth.ts';
+import { markActivity } from '../../contracts/management/activity.ts';
 
 export function attachScreencastWebSocket(server: http.Server): WebSocketServer {
   const screencastWss = new WebSocketServer({ noServer: true });

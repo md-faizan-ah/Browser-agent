@@ -233,15 +233,34 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
         ? { ...basePayload, response_format: { type: 'json_object' } }
         : basePayload;
 
+      if (request.signal?.aborted) {
+        const abortErr = new Error('LLM request aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+
+      const timeoutMs = Math.max(3000, Number(cfg.timeoutMs) || 25000);
+      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      const combinedSignal = request.signal
+        ? typeof (AbortSignal as any).any === 'function'
+          ? (AbortSignal as any).any([timeoutSignal, request.signal])
+          : request.signal
+        : timeoutSignal;
+
       let res: Response;
       try {
         res = await fetch(targetUrl, {
           method: 'POST',
           headers,
           body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(Math.max(3000, Number(cfg.timeoutMs) || 25000)),
+          signal: combinedSignal,
         });
       } catch (networkErr: any) {
+        if (request.signal?.aborted || networkErr?.name === 'AbortError') {
+          const abortErr = new Error('LLM request aborted');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
         throw new LlmDiagnosticError(
           `Custom LLM network/timeout error (${targetUrl}): ${networkErr?.message || networkErr}`,
           {
@@ -345,6 +364,12 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
         };
 
         while (true) {
+          if (request.signal?.aborted) {
+            await reader.cancel().catch(() => {});
+            const abortErr = new Error('LLM stream aborted');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
           const { value, done } = await reader.read();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
@@ -508,6 +533,11 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
       }
 
       if (httpErr || !remoteRes) {
+        if (request.signal?.aborted || httpErr?.name === 'AbortError') {
+          const abortErr = new Error('LLM request aborted');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
         const diagErr: LlmDiagnosticError =
           httpErr instanceof LlmDiagnosticError
             ? httpErr

@@ -26,6 +26,7 @@ export interface LlmPublicConfig {
   provider: LlmProviderType;
   custom: CustomLlmSettings;
   hasCustomApiKey: boolean;
+  hasVisionApiKey?: boolean;
 }
 
 export interface LlmTurnMessage {
@@ -110,6 +111,7 @@ export interface LlmInferenceRequest {
   nativeReasoning?: boolean;
   stream?: boolean;
   maxRetries?: number;
+  signal?: AbortSignal;
   onRetry?: (event: LlmRetryEvent) => void;
   onStreamDelta?: (delta: LlmStreamDelta) => void;
 }

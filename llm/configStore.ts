@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import fs from 'fs';
 import path from 'path';
 import type {
@@ -37,7 +38,9 @@ export function createDefaultCustomSettingsFromEnv(): CustomLlmSettings {
     baseUrl: String(process.env.CUSTOM_LLM_BASE_URL || '').trim(),
     model: String(process.env.CUSTOM_LLM_MODEL || '').trim(),
     supportsVision: String(process.env.CUSTOM_LLM_SUPPORTS_VISION || '').toLowerCase() === 'true',
-    visionFallbackEnabled: String(process.env.VISION_LLM_ENABLED || '').toLowerCase() === 'true',
+    visionFallbackEnabled:
+      String(process.env.VISION_LLM_ENABLED || '').toLowerCase() === 'true' ||
+      String(process.env.CUSTOM_LLM_VISION_FALLBACK || '').toLowerCase() === 'true',
     visionBaseUrl: String(process.env.VISION_LLM_BASE_URL || '').trim(),
     visionModel: String(process.env.VISION_LLM_MODEL || '').trim(),
     supportsReasoning: String(process.env.CUSTOM_LLM_SUPPORTS_REASONING || '').toLowerCase() === 'true',
@@ -111,10 +114,23 @@ export function savePersistedCustomSettings(
   configPath: string = PERSISTED_CONFIG_PATH
 ): void {
   try {
-    // Persist ONLY non-secret endpoint metadata (API keys stay strictly in server env secrets)
+    // Persist ONLY non-secret endpoint metadata (API keys stay strictly in memory / server env secrets)
     const payload = {
       provider,
-      custom: { ...customSettings },
+      custom: {
+        baseUrl: customSettings.baseUrl,
+        model: customSettings.model,
+        supportsVision: customSettings.supportsVision,
+        visionFallbackEnabled: customSettings.visionFallbackEnabled,
+        visionBaseUrl: customSettings.visionBaseUrl,
+        visionModel: customSettings.visionModel,
+        supportsReasoning: customSettings.supportsReasoning,
+        reasoningMode: customSettings.reasoningMode,
+        reasoningParamFormat: customSettings.reasoningParamFormat,
+        temperature: customSettings.temperature,
+        maxTokens: customSettings.maxTokens,
+        timeoutMs: customSettings.timeoutMs,
+      },
     };
     fs.writeFileSync(configPath, JSON.stringify(payload, null, 2), 'utf8');
   } catch (err: any) {

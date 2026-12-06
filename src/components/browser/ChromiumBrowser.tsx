@@ -54,6 +54,7 @@ interface Props {
   onOpenProxyModal?: () => void;
   onResetSession?: () => void;
   isResettingSession?: boolean;
+  hideDevTools?: boolean;
 }
 
 export const ChromiumBrowser: React.FC<Props> = ({
@@ -77,6 +78,7 @@ export const ChromiumBrowser: React.FC<Props> = ({
   activeTarget,
   onResetSession,
   isResettingSession,
+  hideDevTools = false,
 }) => {
   const [urlInputValue, setUrlInputValue] = useState(
     realBrowserState?.url || 'https://www.google.com'
@@ -940,22 +942,24 @@ export const ChromiumBrowser: React.FC<Props> = ({
             <Keyboard className="w-3.5 h-3.5" />
           </button>
 
-          <button
-            onClick={() => {
-              const next = !showDevDrawer;
-              setShowDevDrawer(next);
-              if (next) onRefresh();
-            }}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-              showDevDrawer
-                ? 'bg-zinc-100 text-zinc-950'
-                : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]'
-            }`}
-            title="Toggle Accessibility Tree inspector"
-          >
-            <Code2 className="w-3.5 h-3.5" />
-            <span className="hidden lg:inline">AX</span>
-          </button>
+          {!hideDevTools && (
+            <button
+              onClick={() => {
+                const next = !showDevDrawer;
+                setShowDevDrawer(next);
+                if (next) onRefresh();
+              }}
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                showDevDrawer
+                  ? 'bg-zinc-100 text-zinc-950'
+                  : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]'
+              }`}
+              title="Toggle Accessibility Tree inspector"
+            >
+              <Code2 className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">AX</span>
+            </button>
+          )}
 
           {activeTarget !== 'extension' && onResetSession && (
             <button
@@ -1095,7 +1099,7 @@ export const ChromiumBrowser: React.FC<Props> = ({
         </div>
 
         {/* 4. Clean Slide-up DOM Drawer */}
-        {showDevDrawer && (
+        {!hideDevTools && showDevDrawer && (
           <div className="absolute inset-x-0 bottom-0 max-h-[55%] h-64 bg-[#111113] border-t border-white/[0.1] flex flex-col z-20">
             <div className="h-9 flex items-center justify-between px-4 border-b border-white/[0.08] text-xs">
               <div className="flex items-center gap-4">

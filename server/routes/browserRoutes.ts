@@ -2,7 +2,7 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { chromiumManager } from '../../chromiumManager.ts';
 import { extensionManager } from '../../extensionManager.ts';
-import { markActivity } from '../../coreActivity.ts';
+import { markActivity } from '../../contracts/management/activity.ts';
 import { getActiveBrowserManager } from '../agent/browserTarget.ts';
 
 export function createBrowserRouter(): Router {

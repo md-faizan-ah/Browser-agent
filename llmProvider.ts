@@ -10,6 +10,7 @@ import type {
   LlmPublicConfig,
 } from './llm/types.ts';
 import {
+  PERSISTED_CONFIG_PATH,
   applyPersistedConfigToSettings,
   createDefaultCustomSettingsFromEnv,
   normalizeReasoningMode,
@@ -22,16 +23,20 @@ import { OpenAiCompatibleAdapter } from './llm/openaiAdapter.ts';
 export class LlmGateway {
   private provider: LlmProviderType = 'custom';
   private customSettings: CustomLlmSettings;
+  private runtimeApiKey: string = '';
+  private runtimeVisionApiKey: string = '';
   private primaryAdapter: OpenAiCompatibleAdapter;
   private visionAdapter: OpenAiCompatibleAdapter;
+  private readonly persistedConfigPath: string;
 
-  constructor() {
+  constructor(configPath: string = PERSISTED_CONFIG_PATH) {
+    this.persistedConfigPath = configPath;
     this.customSettings = createDefaultCustomSettingsFromEnv();
-    applyPersistedConfigToSettings(this.customSettings);
+    applyPersistedConfigToSettings(this.customSettings, this.persistedConfigPath);
 
     this.primaryAdapter = new OpenAiCompatibleAdapter(
       () => this.customSettings,
-      (url) => resolveDefaultApiKeyForUrl(url, false)
+      (url) => this.resolvePrimaryApiKey(url)
     );
     this.visionAdapter = new OpenAiCompatibleAdapter(
       () => ({
@@ -42,15 +47,50 @@ export class LlmGateway {
         supportsReasoning: false,
         reasoningMode: 'off',
       }),
-      (url) => resolveDefaultApiKeyForUrl(url, true)
+      (url) => this.resolveVisionApiKey(url)
+    );
+
+    const hasPrimaryKey = Boolean(this.resolvePrimaryApiKey(this.customSettings.baseUrl));
+    console.log(
+      `[LlmGateway] Boot config: baseUrl=${this.customSettings.baseUrl || '(EMPTY)'} model=${this.customSettings.model || '(EMPTY)'} hasApiKey=${hasPrimaryKey} supportsVision=${this.customSettings.supportsVision} visionFallback=${this.customSettings.visionFallbackEnabled}`
     );
   }
 
+  private resolvePrimaryApiKey(baseUrl: string, overrideKey?: string): string {
+    if (typeof overrideKey === 'string' && overrideKey.trim()) {
+      return overrideKey.trim();
+    }
+    if (this.runtimeApiKey) {
+      return this.runtimeApiKey;
+    }
+    return resolveDefaultApiKeyForUrl(baseUrl, false);
+  }
+
+  private resolveVisionApiKey(baseUrl: string, overrideKey?: string): string {
+    if (typeof overrideKey === 'string' && overrideKey.trim()) {
+      return overrideKey.trim();
+    }
+    if (this.runtimeVisionApiKey) {
+      return this.runtimeVisionApiKey;
+    }
+    const envVisionKey = String(process.env.VISION_LLM_API_KEY || '').trim();
+    if (envVisionKey) {
+      return envVisionKey;
+    }
+    if (this.runtimeApiKey) {
+      return this.runtimeApiKey;
+    }
+    return resolveDefaultApiKeyForUrl(baseUrl, true);
+  }
+
   public getPublicConfig(): LlmPublicConfig {
+    const primaryUrl = this.customSettings.baseUrl;
+    const visionUrl = this.customSettings.visionBaseUrl.trim() || primaryUrl;
     return {
       provider: this.provider,
       custom: { ...this.customSettings },
-      hasCustomApiKey: Boolean(String(process.env.CUSTOM_LLM_API_KEY || '').trim()),
+      hasCustomApiKey: Boolean(this.resolvePrimaryApiKey(primaryUrl)),
+      hasVisionApiKey: Boolean(this.resolveVisionApiKey(visionUrl)),
     };
   }
 
@@ -79,72 +119,103 @@ export class LlmGateway {
 
   public configure(next: {
     provider?: LlmProviderType;
-    custom?: Partial<CustomLlmSettings>;
+    custom?: Partial<CustomLlmSettings> & { apiKey?: string; visionApiKey?: string };
+    apiKey?: string;
+    visionApiKey?: string;
   }): LlmPublicConfig {
+    const candidate: CustomLlmSettings = { ...this.customSettings };
+
     if (next.custom) {
       if (typeof next.custom.baseUrl === 'string') {
-        this.customSettings.baseUrl = next.custom.baseUrl.trim();
+        candidate.baseUrl = next.custom.baseUrl.trim();
       }
       if (typeof next.custom.model === 'string') {
-        this.customSettings.model = next.custom.model.trim();
+        candidate.model = next.custom.model.trim();
       }
       if (typeof next.custom.supportsVision === 'boolean') {
-        this.customSettings.supportsVision = next.custom.supportsVision;
+        candidate.supportsVision = next.custom.supportsVision;
       }
       if (typeof next.custom.visionFallbackEnabled === 'boolean') {
-        this.customSettings.visionFallbackEnabled = next.custom.visionFallbackEnabled;
+        candidate.visionFallbackEnabled = next.custom.visionFallbackEnabled;
       }
       if (typeof next.custom.visionBaseUrl === 'string') {
-        this.customSettings.visionBaseUrl = next.custom.visionBaseUrl.trim();
+        candidate.visionBaseUrl = next.custom.visionBaseUrl.trim();
       }
       if (typeof next.custom.visionModel === 'string') {
-        this.customSettings.visionModel = next.custom.visionModel.trim();
+        candidate.visionModel = next.custom.visionModel.trim();
       }
       if (typeof next.custom.supportsReasoning === 'boolean') {
-        const wasSupported = this.customSettings.supportsReasoning;
-        this.customSettings.supportsReasoning = next.custom.supportsReasoning;
+        const wasSupported = candidate.supportsReasoning;
+        candidate.supportsReasoning = next.custom.supportsReasoning;
         if (!next.custom.supportsReasoning) {
-          this.customSettings.reasoningMode = 'off';
+          candidate.reasoningMode = 'off';
         } else if (!wasSupported && next.custom.reasoningMode === undefined) {
-          this.customSettings.reasoningMode = 'low';
+          candidate.reasoningMode = 'low';
         }
       }
-      if (next.custom.reasoningMode !== undefined && this.customSettings.supportsReasoning) {
-        this.customSettings.reasoningMode = normalizeReasoningMode(next.custom.reasoningMode);
+      if (next.custom.reasoningMode !== undefined && candidate.supportsReasoning) {
+        candidate.reasoningMode = normalizeReasoningMode(next.custom.reasoningMode);
       }
       if (next.custom.reasoningParamFormat !== undefined) {
-        this.customSettings.reasoningParamFormat = normalizeReasoningParamFormat(
+        candidate.reasoningParamFormat = normalizeReasoningParamFormat(
           next.custom.reasoningParamFormat
         );
       }
-      if (!this.customSettings.supportsReasoning) {
-        this.customSettings.reasoningMode = 'off';
+      if (!candidate.supportsReasoning) {
+        candidate.reasoningMode = 'off';
       }
       if (typeof next.custom.temperature === 'number' && Number.isFinite(next.custom.temperature)) {
-        this.customSettings.temperature = Math.max(0, Math.min(1.5, next.custom.temperature));
+        candidate.temperature = Math.max(0, Math.min(1.5, next.custom.temperature));
       }
       if (typeof next.custom.maxTokens === 'number' && Number.isFinite(next.custom.maxTokens)) {
-        this.customSettings.maxTokens = Math.max(256, Math.min(8192, Math.round(next.custom.maxTokens)));
+        candidate.maxTokens = Math.max(256, Math.min(8192, Math.round(next.custom.maxTokens)));
       }
       if (typeof next.custom.timeoutMs === 'number' && Number.isFinite(next.custom.timeoutMs)) {
-        this.customSettings.timeoutMs = Math.max(3000, Math.min(120000, Math.round(next.custom.timeoutMs)));
+        candidate.timeoutMs = Math.max(3000, Math.min(120000, Math.round(next.custom.timeoutMs)));
       }
     }
 
-    if (!this.customSettings.baseUrl || !this.customSettings.model) {
+    if (!candidate.baseUrl || !candidate.model) {
       throw new Error('Endpoint Base URL and Model ID are required.');
+    }
+    if (!/^https?:\/\//i.test(candidate.baseUrl)) {
+      throw new Error('Endpoint Base URL must start with http:// or https://.');
+    }
+    if (candidate.visionBaseUrl && !/^https?:\/\//i.test(candidate.visionBaseUrl)) {
+      throw new Error('Vision Base URL must start with http:// or https://.');
     }
 
     if (
-      !this.customSettings.supportsVision &&
-      this.customSettings.visionFallbackEnabled &&
-      !this.customSettings.visionModel.trim()
+      !candidate.supportsVision &&
+      candidate.visionFallbackEnabled &&
+      !candidate.visionModel.trim()
     ) {
       throw new Error('Vision Model ID is required when Optional VLM Fallback is enabled.');
     }
 
+    const nextApiKey =
+      typeof next.apiKey === 'string'
+        ? next.apiKey
+        : typeof next.custom?.apiKey === 'string'
+          ? next.custom.apiKey
+          : undefined;
+    const nextVisionApiKey =
+      typeof next.visionApiKey === 'string'
+        ? next.visionApiKey
+        : typeof next.custom?.visionApiKey === 'string'
+          ? next.custom.visionApiKey
+          : undefined;
+
+    this.customSettings = candidate;
+    if (nextApiKey !== undefined) {
+      this.runtimeApiKey = nextApiKey.trim();
+    }
+    if (nextVisionApiKey !== undefined) {
+      this.runtimeVisionApiKey = nextVisionApiKey.trim();
+    }
+
     this.provider = 'custom';
-    savePersistedCustomSettings(this.provider, this.customSettings);
+    savePersistedCustomSettings(this.provider, this.customSettings, this.persistedConfigPath);
     return this.getPublicConfig();
   }
 
@@ -173,8 +244,9 @@ export class LlmGateway {
   }
 
   public async testCustomConnection(
-    override?: Partial<CustomLlmSettings>,
-    target: 'primary' | 'vision' = 'primary'
+    override?: Partial<CustomLlmSettings> & { apiKey?: string; visionApiKey?: string },
+    target: 'primary' | 'vision' = 'primary',
+    secretOverrides?: { apiKey?: string; visionApiKey?: string }
   ): Promise<{
     success: boolean;
     model: string;
@@ -210,9 +282,20 @@ export class LlmGateway {
       baseUrl,
       model,
     };
+    const keyOverride = isVisionTest
+      ? typeof secretOverrides?.visionApiKey === 'string'
+        ? secretOverrides.visionApiKey
+        : typeof override?.visionApiKey === 'string'
+          ? override.visionApiKey
+          : undefined
+      : typeof secretOverrides?.apiKey === 'string'
+        ? secretOverrides.apiKey
+        : typeof override?.apiKey === 'string'
+          ? override.apiKey
+          : undefined;
     const tester = new OpenAiCompatibleAdapter(
       () => tempSettings,
-      (url) => resolveDefaultApiKeyForUrl(url, isVisionTest)
+      (url) => (isVisionTest ? this.resolveVisionApiKey(url, keyOverride) : this.resolvePrimaryApiKey(url, keyOverride))
     );
     const t0 = Date.now();
     try {

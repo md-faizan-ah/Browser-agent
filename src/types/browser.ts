@@ -364,6 +364,7 @@ export interface LlmPublicConfig {
   provider: LlmProviderType;
   custom: CustomLlmSettings;
   hasCustomApiKey: boolean;
+  hasVisionApiKey?: boolean;
 }
 
 export interface ModelInputInspector {
