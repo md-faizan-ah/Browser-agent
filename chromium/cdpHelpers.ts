@@ -608,6 +608,236 @@ export async function waitFastSettle(
   return false;
 }
 
+export interface OverlayAnimationProbe {
+  hasPendingOverlay: boolean;
+  activeOverlayCount: number;
+  totalOverlayItems: number;
+}
+
+export async function probeOverlayAnimationState(
+  page: Page,
+  targetFrame?: any
+): Promise<OverlayAnimationProbe> {
+  const probeInDoc = (evalTarget: any): Promise<OverlayAnimationProbe> =>
+    evalTarget
+      .evaluate(() => {
+        const PORTAL_SEL =
+          'dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [aria-modal="true"], ' +
+          '.notion-overlay-container, .atlaskit-portal, .atlaskit-portal-container, [data-ds--portal], ' +
+          '[data-radix-menu-content], [data-radix-popper-content-wrapper], [data-floating-ui-portal], ' +
+          '[data-popper-placement], .MuiPopover-root, .MuiMenu-root > .MuiPaper-root, ' +
+          '.ant-popover:not(.ant-popover-hidden), .ant-dropdown:not(.ant-dropdown-hidden), ' +
+          '.ant-select-dropdown:not(.ant-select-dropdown-hidden), .tippy-box';
+        const ITEM_SEL =
+          'a, button, [role="menuitem"], [role="option"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="button"], input, textarea, select, [tabindex]:not([tabindex="-1"])';
+
+        const vw = window.innerWidth || 1280;
+        const vh = window.innerHeight || 800;
+        const seen = new Set<Element>();
+        const overlayRoots: HTMLElement[] = [];
+
+        const matched = document.querySelectorAll(PORTAL_SEL);
+        for (let i = 0; i < matched.length; i++) {
+          const el = matched[i] as HTMLElement;
+          if (!el || seen.has(el)) continue;
+          seen.add(el);
+          overlayRoots.push(el);
+        }
+
+        // Also inspect trailing high-z floating portals appended directly to document.body
+        if (document.body && document.body.children) {
+          const kids = document.body.children;
+          for (let k = Math.max(0, kids.length - 16); k < kids.length; k++) {
+            const child = kids[k] as HTMLElement;
+            if (!child || seen.has(child)) continue;
+            const cTag = child.tagName;
+            if (cTag === 'SCRIPT' || cTag === 'STYLE' || cTag === 'LINK' || cTag === 'MAIN' || cTag === 'HEADER' || cTag === 'NAV' || cTag === 'FOOTER') {
+              continue;
+            }
+            if (child.id === 'root' || child.id === 'app' || child.id === '__next') continue;
+            const cs = window.getComputedStyle(child);
+            if (!cs || cs.display === 'none') continue;
+            const pos = cs.position;
+            const z = Number.parseInt(cs.zIndex || '0', 10) || 0;
+            if ((pos === 'fixed' || pos === 'absolute') && z >= 50) {
+              seen.add(child);
+              overlayRoots.push(child);
+            } else if (z >= 200) {
+              seen.add(child);
+              overlayRoots.push(child);
+            }
+          }
+        }
+
+        let activeOverlayCount = 0;
+        let totalOverlayItems = 0;
+        let hasPendingAnimation = false;
+        let hasEmptyVisibleOverlay = false;
+
+        const ovFn: any = {};
+        ovFn.hasRunningFiniteFade = (node: HTMLElement): boolean => {
+          try {
+            if (typeof node.getAnimations === 'function') {
+              const anims = node.getAnimations();
+              for (let a = 0; a < anims.length; a++) {
+                const anim: any = anims[a];
+                if (anim && anim.playState === 'running') {
+                  const timing = anim.effect && typeof anim.effect.getTiming === 'function' ? anim.effect.getTiming() : null;
+                  const iterations = timing ? timing.iterations : 1;
+                  if (iterations !== Infinity) {
+                    return true;
+                  }
+                }
+              }
+            }
+          } catch {}
+          return false;
+        };
+
+        for (let i = 0; i < overlayRoots.length; i++) {
+          const root = overlayRoots[i];
+          if (!root.isConnected) continue;
+          if (root.closest && root.closest('[aria-hidden="true"], [inert]')) continue;
+          const cs = window.getComputedStyle(root);
+          if (!cs || cs.display === 'none') continue;
+
+          // Check outer root and first wrapper (for full-screen portal wrappers like .atlaskit-portal)
+          let panel: HTMLElement = root;
+          const rRect = root.getBoundingClientRect();
+          if (rRect.width >= vw * 0.9 && rRect.height >= vh * 0.9 && root.firstElementChild) {
+            const inner = root.firstElementChild as HTMLElement;
+            const ir = inner.getBoundingClientRect();
+            if (ir.width >= 16 && ir.height >= 12) {
+              panel = inner;
+            }
+          }
+
+          const pcs = panel === root ? cs : window.getComputedStyle(panel);
+          if (!pcs || pcs.display === 'none') continue;
+          const pr = panel.getBoundingClientRect();
+          const hasSize = pr.width >= 16 && pr.height >= 12;
+          if (!hasSize) continue;
+
+          const op = Number(pcs.opacity);
+          const visHidden = pcs.visibility === 'hidden' || cs.visibility === 'hidden';
+          const textLen = (panel.textContent || '').trim().length;
+          const items = panel.querySelectorAll(ITEM_SEL);
+
+          let visibleItemsInOverlay = 0;
+          for (let j = 0; j < items.length && j < 40; j++) {
+            const it = items[j] as HTMLElement;
+            const ics = window.getComputedStyle(it);
+            if (!ics || ics.display === 'none') continue;
+            const ir = it.getBoundingClientRect();
+            if (ir.width >= 6 && ir.height >= 6) {
+              visibleItemsInOverlay++;
+            }
+          }
+
+          // Ignore completely dormant invisible backdrops with no content or animation
+          if ((Number.isNaN(op) ? 1 : op) <= 0 && !ovFn.hasRunningFiniteFade(root) && !ovFn.hasRunningFiniteFade(panel)) {
+            continue;
+          }
+
+          activeOverlayCount++;
+          totalOverlayItems += visibleItemsInOverlay;
+
+          if ((Number.isFinite(op) && op < 0.92) || visHidden || ovFn.hasRunningFiniteFade(root) || ovFn.hasRunningFiniteFade(panel)) {
+            hasPendingAnimation = true;
+          }
+
+          const isDedicatedMenuOrPortal =
+            panel.matches('[role="menu"], [role="listbox"], [data-radix-menu-content], [data-radix-popper-content-wrapper], [data-floating-ui-portal], [data-popper-placement], .MuiMenu-root > .MuiPaper-root, .ant-dropdown, .ant-select-dropdown') ||
+            root.matches('.atlaskit-portal, .atlaskit-portal-container, [data-ds--portal]');
+          if (isDedicatedMenuOrPortal && visibleItemsInOverlay === 0 && textLen < 4) {
+            hasEmptyVisibleOverlay = true;
+          }
+        }
+
+        // Also check expanded popup triggers that haven't populated items yet
+        let hasEmptyExpandedPopupTrigger = false;
+        const expandedTriggers = document.querySelectorAll(
+          '[aria-expanded="true"][aria-haspopup], [role="combobox"][aria-expanded="true"], [aria-expanded="true"][aria-controls]'
+        );
+        for (let t = 0; t < expandedTriggers.length && t < 12; t++) {
+          const trig = expandedTriggers[t] as HTMLElement;
+          if (!trig || trig.closest('[aria-hidden="true"], [inert]')) continue;
+          const tr = trig.getBoundingClientRect();
+          if (tr.width < 4 || tr.height < 4 || tr.bottom <= 0 || tr.top >= vh) continue;
+
+          const hasPopup = Boolean(trig.getAttribute('aria-haspopup')) || (trig.getAttribute('role') || '').toLowerCase() === 'combobox';
+          const ctrlId = (trig.getAttribute('aria-controls') || '').trim();
+          const ctrlEl = ctrlId ? document.getElementById(ctrlId.split(/\s+/)[0]) : null;
+          if (ctrlEl) {
+            const ctrlRole = (ctrlEl.getAttribute('role') || '').toLowerCase();
+            if (hasPopup || ctrlRole === 'menu' || ctrlRole === 'listbox' || ctrlRole === 'dialog') {
+              const ctrlCs = window.getComputedStyle(ctrlEl);
+              const ctrlOp = Number(ctrlCs?.opacity);
+              if (ctrlCs && ctrlCs.display !== 'none' && ((Number.isFinite(ctrlOp) && ctrlOp < 0.92) || ovFn.hasRunningFiniteFade(ctrlEl))) {
+                hasPendingAnimation = true;
+              }
+              const ctrlItems = ctrlEl.querySelectorAll(ITEM_SEL).length;
+              if (ctrlItems === 0 && (ctrlEl.textContent || '').trim().length < 4) {
+                hasEmptyExpandedPopupTrigger = true;
+              }
+            }
+          } else if (hasPopup && totalOverlayItems === 0) {
+            hasEmptyExpandedPopupTrigger = true;
+          }
+        }
+
+        return {
+          hasPendingOverlay: hasPendingAnimation || hasEmptyVisibleOverlay || hasEmptyExpandedPopupTrigger,
+          activeOverlayCount,
+          totalOverlayItems,
+        };
+      })
+      .catch(() => ({ hasPendingOverlay: false, activeOverlayCount: 0, totalOverlayItems: 0 }));
+
+  const mainProbe = await probeInDoc(page);
+  if (mainProbe.hasPendingOverlay) return mainProbe;
+  if (targetFrame && targetFrame !== page.mainFrame()) {
+    const frameProbe = await probeInDoc(targetFrame);
+    if (frameProbe.hasPendingOverlay) return frameProbe;
+    return {
+      hasPendingOverlay: false,
+      activeOverlayCount: mainProbe.activeOverlayCount + frameProbe.activeOverlayCount,
+      totalOverlayItems: mainProbe.totalOverlayItems + frameProbe.totalOverlayItems,
+    };
+  }
+  return mainProbe;
+}
+
+export async function waitConditionSpecificOverlaySettle(
+  runtime: ChromiumRuntime,
+  page: Page,
+  preUrl: string,
+  targetFrame?: any,
+  maxWaitMs: number = 400
+): Promise<{ waitedMs: number; settledOverlay: boolean }> {
+  const initialProbe = await probeOverlayAnimationState(page, targetFrame);
+  if (!initialProbe.hasPendingOverlay) {
+    return { waitedMs: 0, settledOverlay: false };
+  }
+
+  const start = Date.now();
+  while (Date.now() - start < maxWaitMs) {
+    await new Promise((r) => setTimeout(r, 25));
+    if (
+      page.isClosed() ||
+      page.url() !== preUrl ||
+      hasRecentDocNavigation(runtime.pageInFlightRequests, page, 1200)
+    ) {
+      return { waitedMs: Date.now() - start, settledOverlay: true };
+    }
+    const probe = await probeOverlayAnimationState(page, targetFrame);
+    if (!probe.hasPendingOverlay) {
+      return { waitedMs: Date.now() - start, settledOverlay: true };
+    }
+  }
+  return { waitedMs: Date.now() - start, settledOverlay: false };
+}
+
 export async function verifyTargetAtPoint(
   page: Page,
   x: number,

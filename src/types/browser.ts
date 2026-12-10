@@ -77,6 +77,8 @@ export interface BrowserAction {
   type: ActionType;
   target?: string;
   text?: string;
+  role?: string;
+  region?: 'overlay' | 'modal' | 'sidebar' | 'main' | 'any';
   x?: number;
   y?: number;
   from_x?: number;
@@ -184,6 +186,9 @@ export interface AgentTask {
   consecutive_grid_single_types?: number;
   consecutive_copy_reads?: number;
   attempted_action_keys?: string[];
+  consecutive_same_action_key?: string;
+  consecutive_same_action_count?: number;
+  repeat_breaker_tripped?: boolean;
   memory_overflow_count?: number;
   turns_on_same_path?: number;
   last_path_key?: string;

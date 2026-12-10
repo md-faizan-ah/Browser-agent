@@ -8,6 +8,7 @@ import type {
 } from './types.ts';
 import { isNoisyAdFrameUrl } from './runtimeUtils.ts';
 import { classifyUiProfile } from './uiClassifier.ts';
+import { waitForDomReady } from './cdpHelpers.ts';
 
 export interface FastStateExtractResult {
   title: string;
@@ -392,38 +393,97 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
 
         const PORTAL_OVERLAY_SEL =
           '[role="menu"], [role="listbox"], dialog[open], [role="dialog"], [aria-modal="true"], ' +
-          '.notion-overlay-container > div, [data-radix-popper-content-wrapper], [data-floating-ui-portal] > div, ' +
-          '.MuiPopover-root > .MuiPaper-root, .ant-popover:not(.ant-popover-hidden), .tippy-box';
-        const portalNodes = document.querySelectorAll(PORTAL_OVERLAY_SEL);
-        const extraPortalRoots: HTMLElement[] = [];
-        let portalOverlayHints = 0;
-        for (let p = portalNodes.length - 1; p >= 0; p--) {
-          const pel = portalNodes[p] as HTMLElement;
-          if (activeModalEl && (pel === activeModalEl || activeModalEl.contains(pel))) continue;
-          if (pel.closest && pel.closest('[aria-hidden="true"], [inert]')) continue;
+          '.notion-overlay-container > div, [data-radix-popper-content-wrapper], [data-radix-menu-content], ' +
+          '[data-floating-ui-portal] > div, [data-popper-placement], ' +
+          '.atlaskit-portal, .atlaskit-portal-container, [data-ds--portal], ' +
+          '.MuiPopover-root > .MuiPaper-root, .MuiMenu-root > .MuiPaper-root, ' +
+          '.ant-popover:not(.ant-popover-hidden), .ant-dropdown:not(.ant-dropdown-hidden), .ant-select-dropdown:not(.ant-select-dropdown-hidden), ' +
+          '.tippy-box';
+        const INTERACTIVE_PORTAL_CHILD_SEL =
+          'a[href], button, input:not([type="hidden"]), select, textarea, ' +
+          '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], ' +
+          '[role="button"], [role="treeitem"], [role="tab"], [role="checkbox"], [role="switch"]';
+        const candidatePortalEls: Array<{ el: HTMLElement; z: number }> = [];
+        const seenPortalCandidate = new Set<Element>();
+
+        fn.tryQueuePortalCandidate = (pel: HTMLElement, requireInteractive: boolean) => {
+          if (!pel || seenPortalCandidate.has(pel)) return;
+          if (activeModalEl && (pel === activeModalEl || activeModalEl.contains(pel))) return;
+          if (pel.closest && pel.closest('[aria-hidden="true"], [inert]')) return;
           const pcs = window.getComputedStyle(pel);
-          if (!pcs || pcs.display === 'none' || pcs.visibility === 'hidden' || Number(pcs.opacity) <= 0 || pcs.pointerEvents === 'none') continue;
+          if (!pcs || pcs.display === 'none' || pcs.visibility === 'hidden' || Number(pcs.opacity) <= 0 || pcs.pointerEvents === 'none') return;
           const pr = pel.getBoundingClientRect();
           const isRoleMenu = pel.getAttribute('role') === 'menu' || pel.getAttribute('role') === 'listbox';
-          const minW = isRoleMenu ? 20 : 80;
-          const minH = isRoleMenu ? 16 : 36;
-          if (pr.width >= minW && pr.height >= minH && pr.bottom > 0 && pr.top < docVh && pr.right > 0 && pr.left < docVw) {
-            const hasContent =
-              ((pel.textContent || '').trim().length > 0) ||
-              Boolean(pel.querySelector('a, button, input, textarea, [role], [contenteditable]'));
-            if (!hasContent) continue;
-            let nestedInsideQueued = false;
-            for (let q = 0; q < extraPortalRoots.length; q++) {
-              if (extraPortalRoots[q].contains(pel)) {
-                nestedInsideQueued = true;
-                break;
-              }
+          const minW = isRoleMenu ? 20 : 60;
+          const minH = isRoleMenu ? 16 : 28;
+          if (pr.width < minW || pr.height < minH || pr.bottom <= 0 || pr.top >= docVh || pr.right <= 0 || pr.left >= docVw) return;
+          if (requireInteractive && pr.width >= docVw * 0.94 && pr.height >= docVh * 0.9) return;
+          const hasContent = requireInteractive
+            ? Boolean(pel.querySelector(INTERACTIVE_PORTAL_CHILD_SEL))
+            : ((pel.textContent || '').trim().length > 0 || Boolean(pel.querySelector('a, button, input, textarea, [role], [contenteditable]')));
+          if (!hasContent) return;
+          const parsedZ = parseInt(pcs.zIndex || '0', 10);
+          seenPortalCandidate.add(pel);
+          candidatePortalEls.push({ el: pel, z: Number.isFinite(parsedZ) ? parsedZ : 0 });
+        };
+
+        const portalNodes = document.querySelectorAll(PORTAL_OVERLAY_SEL);
+        for (let p = portalNodes.length - 1; p >= 0; p--) {
+          fn.tryQueuePortalCandidate(portalNodes[p] as HTMLElement, false);
+        }
+
+        // Generic fallback: catch React/Vue/custom portals mounted directly under <body> (or high-z fixed popovers) lacking standard ARIA/library selectors
+        if (isMain && body && body.children) {
+          const SHELL_IGNORE_ID = /^(?:root|app|__next|__nuxt|main|header|nav|footer|aside|portal-announcer)$/i;
+          for (let bi = body.children.length - 1; bi >= 0 && bi >= body.children.length - 28; bi--) {
+            const child = body.children[bi] as HTMLElement;
+            const cTag = child.tagName;
+            if (!cTag || cTag === 'SCRIPT' || cTag === 'STYLE' || cTag === 'NOSCRIPT' || cTag === 'MAIN' || cTag === 'HEADER' || cTag === 'NAV' || cTag === 'FOOTER' || cTag === 'ASIDE') {
+              continue;
             }
-            if (nestedInsideQueued) continue;
-            extraPortalRoots.push(pel);
-            portalRootSet.add(pel);
-            portalOverlayHints++;
+            if (child.id && SHELL_IGNORE_ID.test(child.id)) continue;
+            if (seenPortalCandidate.has(child)) continue;
+            const ccs = window.getComputedStyle(child);
+            const zNum = parseInt(ccs.zIndex || '0', 10);
+            const isFloatingLayer =
+              ccs.position === 'fixed' ||
+              (ccs.position === 'absolute' && Number.isFinite(zNum) && zNum >= 50) ||
+              (Number.isFinite(zNum) && zNum >= 200);
+            if (!isFloatingLayer) continue;
+            // Check whether child wraps a narrower floating popup child inside a transparent full-screen container
+            let targetOverlay = child;
+            const cr = child.getBoundingClientRect();
+            if (cr.width >= docVw * 0.94 && cr.height >= docVh * 0.9 && child.children.length <= 3) {
+              for (let k = 0; k < child.children.length; k++) {
+                const sub = child.children[k] as HTMLElement;
+                const sr = sub.getBoundingClientRect();
+                if (sr.width >= 60 && sr.height >= 28 && (sr.width < docVw * 0.92 || sr.height < docVh * 0.88)) {
+                  fn.tryQueuePortalCandidate(sub, true);
+                }
+              }
+              continue;
+            }
+            fn.tryQueuePortalCandidate(targetOverlay, true);
           }
+        }
+
+        // Sort ascending by z-index so dfsStack.pop() walks highest-z floating overlays VERY FIRST
+        candidatePortalEls.sort((a, b) => a.z - b.z);
+        const extraPortalRoots: HTMLElement[] = [];
+        let portalOverlayHints = 0;
+        for (let ci = candidatePortalEls.length - 1; ci >= 0; ci--) {
+          const pel = candidatePortalEls[ci].el;
+          let nestedWithQueued = false;
+          for (let q = 0; q < extraPortalRoots.length; q++) {
+            if (extraPortalRoots[q].contains(pel) || pel.contains(extraPortalRoots[q])) {
+              nestedWithQueued = true;
+              break;
+            }
+          }
+          if (nestedWithQueued) continue;
+          extraPortalRoots.unshift(pel);
+          portalRootSet.add(pel);
+          portalOverlayHints++;
         }
         if (activeModalEl && !isBlockingModal) portalOverlayHints++;
 
@@ -452,7 +512,7 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
         for (let ep = 0; ep < extraPortalRoots.length; ep++) {
           walkRoots.push({
             node: extraPortalRoots[ep],
-            depth: 0,
+            depth: 1,
             cT: 0,
             cB: docVh,
             cL: 0,
@@ -465,7 +525,7 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
             suppressed: '',
             inTextRoot: false,
             skipUi: false,
-            inChrome: !isBlockingModal,
+            inChrome: false,
             inHoverReveal: false,
             hasInteractiveAncestor: false,
           });
@@ -487,7 +547,7 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
             suppressed: '',
             inTextRoot: Boolean(wantText && isBlockingModal),
             skipUi: false,
-            inChrome: !isBlockingModal,
+            inChrome: false,
             inHoverReveal: false,
             hasInteractiveAncestor: false,
           });
@@ -879,7 +939,8 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
           cB: number,
           cL: number,
           cR: number,
-          allowHoverFallthrough = false
+          allowHoverFallthrough = false,
+          inOverlayCtx = false
         ): { ok: boolean; cx: number; cy: number } => {
           const visL = Math.max(0, cL, r.left);
           const visR = Math.min(docVw, cR, r.right);
@@ -900,6 +961,11 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
           ];
           const rootNode = el.getRootNode ? (el.getRootNode() as Document | ShadowRoot) : document;
           const elArea = Math.max(1, r.width * r.height);
+          const UNIFIED_OVERLAY_SEL =
+            '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [aria-modal="true"], ' +
+            '.notion-overlay-container, [data-radix-popper-content-wrapper], [data-radix-menu-content], ' +
+            '[data-floating-ui-portal], [data-popper-placement], .atlaskit-portal, .atlaskit-portal-container, [data-ds--portal], ' +
+            '.MuiPopover-root, .MuiMenu-root, .ant-popover, .ant-dropdown, .ant-select-dropdown, .tippy-box';
 
           for (let s = 0; s < probePts.length; s++) {
             const sx = probePts[s][0];
@@ -924,22 +990,22 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
                 ok = true;
               } else {
                 const hr = hit.getBoundingClientRect();
-                ok = hr.width * hr.height <= elArea * 2.8 && hr.width <= r.width * 2.0 + 28 && hr.height <= r.height * 2.0 + 28;
+                ok =
+                  (hr.width * hr.height <= elArea * 2.8 && hr.width <= r.width * 2.0 + 28 && hr.height <= r.height * 2.0 + 28) ||
+                  (inOverlayCtx && hr.height <= 90 && hr.width <= 560);
               }
             } else if (el.parentElement && el.parentElement.contains(hit)) {
               if (allowHoverFallthrough) {
                 ok = true;
               } else {
                 const pr = el.parentElement.getBoundingClientRect();
-                ok = pr.width <= r.width * 2.0 + 28 && pr.height <= r.height * 2.0 + 28;
+                ok =
+                  (pr.width <= r.width * 2.0 + 28 && pr.height <= r.height * 2.0 + 28) ||
+                  (inOverlayCtx && pr.height <= 90 && pr.width <= 560);
               }
             } else if (allowHoverFallthrough) {
               const hitOverlay: Element | null =
-                typeof hit.closest === 'function'
-                  ? hit.closest(
-                      '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [aria-modal="true"], .notion-overlay-container, [data-radix-popper-content-wrapper], [data-floating-ui-portal], .MuiPopover-root, .ant-popover, .tippy-box'
-                    )
-                  : null;
+                typeof hit.closest === 'function' ? hit.closest(UNIFIED_OVERLAY_SEL) : null;
               if (!hitOverlay || hitOverlay.contains(el)) {
                 let anc: HTMLElement | null = el.parentElement;
                 for (let up = 0; up < 4 && anc && anc !== body && anc !== document.documentElement; up++) {
@@ -1010,6 +1076,7 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
         const OFFSCREEN_INT_SEL = 'a[href],button,input:not([type="hidden"]),select,textarea,[role="button"],[role="link"]';
 
         const dfsStack = [...walkRoots];
+        const openOverlayRootSet = new Set<Element>(extraPortalRoots);
         while (dfsStack.length > 0 && visitedElements < 45000) {
           const cur = dfsStack.pop()!;
           const node = cur.node;
@@ -1157,6 +1224,16 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
           if (node.nodeType !== 1) continue;
           const el = node as HTMLElement;
           if (!cur.inModal && portalRootSet.has(el)) continue;
+          if (cur.inModal && openOverlayRootSet.has(el)) {
+            const ovLbl = fn.sanitize(el.getAttribute('aria-label') || fn.getLabelledByText(el), 70);
+            const ovRole = (el.getAttribute('role') || '').toLowerCase();
+            if (ovRole !== 'listbox' && ovRole !== 'dialog' && ovRole !== 'alertdialog' && entries.length < MAX_FRAME_ENTRIES) {
+              entries.push({
+                kind: 'line',
+                text: `open_overlay${ovLbl ? ` "${ovLbl}"` : ''}`,
+              });
+            }
+          }
           const tag = el.tagName;
           if (!tag || SKIP_TAGS[tag] || SVG_INNER[tag]) continue;
 
@@ -1674,14 +1751,15 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
                   (!isHoverRevealEl || hoverRevealEmitted < MAX_HOVER_REVEAL) &&
                   emittedInteractive < MAX_VIEWPORT_ELS &&
                   entries.length < MAX_FRAME_ENTRIES &&
-                  (emittedInteractive < GENERAL_VIEWPORT_CAP ||
+                  (cur.inModal ||
+                    emittedInteractive < GENERAL_VIEWPORT_CAP ||
                     isCanvas ||
                     isGridCellControl ||
                     effectiveRole === 'textbox' ||
                     effectiveRole === 'searchbox' ||
                     effectiveRole === 'combobox')
                 ) {
-                  const occ = fn.isElementUnoccluded(hitTargetEl, r, useClipT, useClipB, useClipL, useClipR, isHoverRevealEl);
+                  const occ = fn.isElementUnoccluded(hitTargetEl, r, useClipT, useClipB, useClipL, useClipR, isHoverRevealEl, Boolean(cur.inModal));
                   if (occ.ok) {
                     let safeName = fn.getAccessibleName(el, effectiveRole, isSubmitBtn);
                     const rawAriaLbl = (el.getAttribute('aria-label') || '').trim().toLowerCase();
@@ -2269,7 +2347,8 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
           emittedInteractive === 0 &&
           pageText.length < 40 &&
           sigElCount > 20 &&
-          !isBlockingModal;
+          !isBlockingModal &&
+          extraPortalRoots.length === 0;
 
         const gridContainerCount = document.querySelectorAll('[role="grid"], [role="treegrid"]').length;
         gridRoleCount += gridContainerCount * 2;
@@ -2363,7 +2442,22 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
     );
   };
 
-  const mainRes = await evalFastFrame(page.mainFrame(), 0, 0, vp.width, vp.height, true, true).catch(() => null);
+  let mainRes: any = null;
+  try {
+    mainRes = await evalFastFrame(page.mainFrame(), 0, 0, vp.width, vp.height, true, true);
+  } catch (err: any) {
+    const errMsg = String(err?.message || err || '');
+    if (/Execution context was destroyed|Cannot find context|frame was detached/i.test(errMsg) && !page.isClosed()) {
+      await waitForDomReady(page, 300).catch(() => {});
+      try {
+        mainRes = await evalFastFrame(page.mainFrame(), 0, 0, vp.width, vp.height, true, true);
+      } catch (retryErr: any) {
+        console.warn('[Chromium FastAX] evalFastFrame retry failed:', retryErr?.message || retryErr);
+      }
+    } else {
+      console.warn('[Chromium FastAX] evalFastFrame error:', errMsg);
+    }
+  }
 
   if (!mainRes) {
     return {
@@ -2429,6 +2523,7 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
         url: item.url,
         frameOffX: offX,
         frameOffY: offY,
+        inOverlay: Boolean(item.inModal),
         fallbackPoint: { x: item.x, y: item.y },
       });
       if (typeof item.url === 'string' && item.url.startsWith('http')) {

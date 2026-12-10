@@ -178,6 +178,9 @@ export async function executeAgentStep(input: ExecuteAgentStepInput) {
     incomingMemoryState: turnCtx.incomingMemoryState,
     visionAvailable,
     hasScreenshot: turnCtx.hasScreenshot,
+    myself,
+    preAccessibilityTree: currentLiveState.accessibilityTree || '',
+    currentUrl,
   });
 
   const tBeforeExec = Date.now();

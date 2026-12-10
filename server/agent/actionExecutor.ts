@@ -133,10 +133,35 @@ export async function executeBrowserAction(
 
   if (act) {
     try {
-      if (act.type === 'click' && act.target) {
-        executionResult = isChromiumManager
-          ? await browserManager.click(act.target, actionStateOpts)
-          : await browserManager.click(act.target);
+      if (act.type === 'click' && (act.target || act.text)) {
+        const clickTarget = String(act.target || '').trim();
+        const clickText = String(act.text || '').trim();
+        const clickRole = act.role ? String(act.role).trim() : undefined;
+        const clickRegion = act.region;
+        if (clickTarget) {
+          if (isChromiumManager) {
+            const clickOpts = {
+              ...actionStateOpts,
+              ...(clickText ? { text: clickText } : {}),
+              ...(clickRole ? { role: clickRole } : {}),
+              ...(clickRegion ? { region: clickRegion } : {}),
+            };
+            executionResult = await browserManager.click(clickTarget, clickOpts);
+          } else {
+            executionResult = await browserManager.click(clickTarget);
+          }
+        } else if (clickText) {
+          if (isChromiumManager) {
+            const visualOpts = {
+              ...actionStateOpts,
+              ...(clickRole ? { role: clickRole } : {}),
+              ...(clickRegion ? { region: clickRegion } : {}),
+            };
+            executionResult = await browserManager.clickVisual(clickText, act.x, act.y, visualOpts);
+          } else {
+            executionResult = await browserManager.click(clickText);
+          }
+        }
       } else if (act.type === 'double_click' && (act.target || (typeof act.x === 'number' && typeof act.y === 'number'))) {
         if (isChromiumManager && 'doubleClick' in browserManager) {
           executionResult = await (browserManager as any).doubleClick(act.target, act.x, act.y, actionStateOpts);
@@ -149,6 +174,8 @@ export async function executeBrowserAction(
       } else if (act.type === 'click_visual' && (act.text || act.target || (typeof act.x === 'number' && typeof act.y === 'number'))) {
         const rawVisualText = String(act.text || '').trim();
         const rawVisualTarget = String(act.target || '').trim();
+        const visualRole = act.role ? String(act.role).trim() : undefined;
+        const visualRegion = act.region;
         const elementIdCandidate = /^el-\d+$/i.test(rawVisualTarget)
           ? rawVisualTarget
           : !rawVisualTarget && /^el-\d+$/i.test(rawVisualText)
@@ -165,7 +192,12 @@ export async function executeBrowserAction(
             ? await browserManager.click(rawVisualText, actionStateOpts)
             : await browserManager.click(rawVisualText);
         } else if (isChromiumManager) {
-          executionResult = await browserManager.clickVisual(rawVisualText || rawVisualTarget, act.x, act.y, actionStateOpts);
+          const visualOpts = {
+            ...actionStateOpts,
+            ...(visualRole ? { role: visualRole } : {}),
+            ...(visualRegion ? { region: visualRegion } : {}),
+          };
+          executionResult = await browserManager.clickVisual(rawVisualText || rawVisualTarget, act.x, act.y, visualOpts);
         } else if (rawVisualText || rawVisualTarget) {
           executionResult = await browserManager.click(rawVisualText || rawVisualTarget);
         } else {

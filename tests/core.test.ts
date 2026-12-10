@@ -27,15 +27,21 @@ import {
   findMatchingFailedRoute,
   normalizeAndBoundAgentMemory,
 } from '../server/agent/memory.ts';
-import { resolveRequestedTabId } from '../server/agent/actionExecutor.ts';
+import { executeBrowserAction, resolveRequestedTabId } from '../server/agent/actionExecutor.ts';
 import {
   buildAgentResponseSchema,
+  buildAgentTurnContext,
   buildSystemInstruction,
 } from '../server/agent/promptBuilder.ts';
 import {
+  buildBrainActionKey,
+  buildSemanticRepeatKey,
   normalizeAgentDecision,
   updateTaskProgressAndCaptureFailedRoutes,
 } from '../server/agent/decisionGuardrails.ts';
+import { extractNativeAccessibilityTree, findPriorityOverlayRootIds } from '../chromium/nativeAxExtractor.ts';
+import { transformSync as esbuildTransformSync } from 'esbuild';
+import { parseAst } from 'vite';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1164,6 +1170,461 @@ test('Management can push runtime apiKey & visionApiKey via POST /api/llm/config
   }
 });
 
+test('AX overlay promotion detects floating menus and dialogs mounted after large page bodies', () => {
+  const nodes: any[] = [
+    {
+      nodeId: 'root',
+      role: { value: 'RootWebArea' },
+      childIds: ['bg-wrap', 'empty-listbox', 'hidden-menu', 'portal-menu', 'portal-dialog'],
+    },
+    {
+      nodeId: 'bg-wrap',
+      role: { value: 'generic' },
+      childIds: Array.from({ length: 650 }, (_, i) => `bg-${i}`),
+    },
+    ...Array.from({ length: 650 }, (_, i) => ({
+      nodeId: `bg-${i}`,
+      role: { value: 'button' },
+      name: { value: `Item ${i}` },
+    })),
+    {
+      nodeId: 'empty-listbox',
+      role: { value: 'listbox' },
+      childIds: [],
+    },
+    {
+      nodeId: 'hidden-menu',
+      role: { value: 'menu' },
+      properties: [{ name: 'hidden', value: { value: true } }],
+      childIds: ['hidden-item'],
+    },
+    {
+      nodeId: 'hidden-item',
+      role: { value: 'menuitem' },
+      name: { value: 'Secret' },
+    },
+    {
+      nodeId: 'portal-menu',
+      role: { value: 'menu' },
+      childIds: ['menu-item-1'],
+    },
+    {
+      nodeId: 'menu-item-1',
+      role: { value: 'menuitem' },
+      name: { value: 'Blank page' },
+    },
+    {
+      nodeId: 'portal-dialog',
+      role: { value: 'dialog' },
+      properties: [{ name: 'modal', value: { value: true } }],
+      childIds: ['nested-listbox', 'dialog-btn'],
+    },
+    {
+      nodeId: 'nested-listbox',
+      role: { value: 'listbox' },
+      childIds: ['opt-1'],
+    },
+    {
+      nodeId: 'opt-1',
+      role: { value: 'option' },
+      name: { value: 'Template A' },
+    },
+    {
+      nodeId: 'dialog-btn',
+      role: { value: 'button' },
+      name: { value: 'Confirm' },
+    },
+  ];
 
+  const promoted = findPriorityOverlayRootIds(nodes);
+  assert.deepEqual(promoted, ['portal-menu', 'portal-dialog']);
+});
 
+test('Hard repeat-action circuit breaker pauses on 3rd identical action and preserves workspace strategy guidance', async () => {
+  const preTree = '- [el-5] button "Create" @ (220, 40)';
+  const shiftedTree = '- [el-7] button "Create" @ (220, 40)';
+  const mem = normalizeAndBoundAgentMemory(null);
 
+  const key1 = buildSemanticRepeatKey({ type: 'click', target: 'el-5' }, preTree);
+  const key2 = buildSemanticRepeatKey({ type: 'click', target: 'el-7' }, shiftedTree);
+  assert.equal(key1, 'click:button:"create"');
+  assert.equal(key2, key1);
+
+  // Turn 1 -> streak becomes 1
+  const t1 = normalizeAgentDecision({
+    llmResult: {
+      parsed: {
+        agent_text: 'Clicking Create',
+        action: { type: 'click', target: 'el-5', summary: 'Click Create button' },
+        task_status: 'processing',
+        should_call_myself: true,
+        task: { title: 'Confluence', summary: 'Create page', approach: 'Click Create', status: 'processing' },
+      },
+    },
+    active_task: null,
+    agent_memory: null,
+    incomingMemoryState: mem,
+    visionAvailable: false,
+    hasScreenshot: false,
+    myself: false,
+    preAccessibilityTree: preTree,
+    currentUrl: 'https://example.atlassian.net/wiki/home',
+  });
+  assert.equal(t1.actionTypeFinal, 'click');
+  updateTaskProgressAndCaptureFailedRoutes({
+    decision: t1.decision,
+    active_task: null,
+    actionTypeFinal: t1.actionTypeFinal,
+    execOutcome: {
+      executionResult: { success: true },
+      updatedBrowserState: {
+        url: 'https://example.atlassian.net/wiki/home',
+        activeTabId: 'tab-1',
+        accessibilityTree: shiftedTree,
+      },
+      failed: false,
+    },
+    currentLiveState: {
+      url: 'https://example.atlassian.net/wiki/home',
+      activeTabId: 'tab-1',
+      accessibilityTree: preTree,
+    },
+    currentUrl: 'https://example.atlassian.net/wiki/home',
+    currentTitle: 'Confluence',
+    activeTabId: 'tab-1',
+    currentPathKey: 'https://example.atlassian.net/wiki/home',
+    pageTextDigest: 'Confluence home',
+    totalPageChars: 15,
+    aboveCount: 0,
+    belowCount: 0,
+    visionAvailable: false,
+    prevSamePathTurns: 0,
+    prevStagnantCount: 0,
+    prevConsecutiveScrolls: 0,
+    prevSingleGridTypes: 0,
+    prevCopyReads: 0,
+  });
+  assert.equal(t1.decision.task.consecutive_same_action_count, 1);
+
+  // Turn 2 -> streak becomes 2
+  const t2 = normalizeAgentDecision({
+    llmResult: {
+      parsed: {
+        agent_text: 'Clicking Create again',
+        action: { type: 'click', target: 'el-7', summary: 'Click Create button' },
+        task_status: 'processing',
+        should_call_myself: true,
+        task: t1.decision.task,
+      },
+    },
+    active_task: t1.decision.task,
+    agent_memory: null,
+    incomingMemoryState: mem,
+    visionAvailable: false,
+    hasScreenshot: false,
+    myself: true,
+    preAccessibilityTree: shiftedTree,
+    currentUrl: 'https://example.atlassian.net/wiki/home',
+  });
+  assert.equal(t2.actionTypeFinal, 'click');
+  updateTaskProgressAndCaptureFailedRoutes({
+    decision: t2.decision,
+    active_task: t1.decision.task,
+    actionTypeFinal: t2.actionTypeFinal,
+    execOutcome: {
+      executionResult: { success: true },
+      updatedBrowserState: {
+        url: 'https://example.atlassian.net/wiki/home',
+        activeTabId: 'tab-1',
+        accessibilityTree: preTree,
+      },
+      failed: false,
+    },
+    currentLiveState: {
+      url: 'https://example.atlassian.net/wiki/home',
+      activeTabId: 'tab-1',
+      accessibilityTree: shiftedTree,
+    },
+    currentUrl: 'https://example.atlassian.net/wiki/home',
+    currentTitle: 'Confluence',
+    activeTabId: 'tab-1',
+    currentPathKey: 'https://example.atlassian.net/wiki/home',
+    pageTextDigest: 'Confluence home',
+    totalPageChars: 15,
+    aboveCount: 0,
+    belowCount: 0,
+    visionAvailable: false,
+    prevSamePathTurns: 1,
+    prevStagnantCount: 1,
+    prevConsecutiveScrolls: 0,
+    prevSingleGridTypes: 0,
+    prevCopyReads: 0,
+  });
+  assert.equal(t2.decision.task.consecutive_same_action_count, 2);
+
+  // Prompt warns about armed repeat-action breaker and avoids telling SAAS_WORKSPACE to leave site
+  const promptCtx = await buildAgentTurnContext({
+    history: [],
+    currentLiveState: {
+      url: 'https://example.atlassian.net/wiki/home',
+      title: 'Confluence',
+      activeTabId: 'tab-1',
+      tabs: [{ id: 'tab-1', title: 'Confluence', url: 'https://example.atlassian.net/wiki/home' }],
+      accessibilityTree: preTree,
+      pageText: 'Confluence',
+      uiProfile: {
+        mode: 'SAAS_WORKSPACE',
+        confidence: 'high',
+        capabilities: ['block_editor'],
+        signals: ['atlassian'],
+        anchors: {},
+      },
+    },
+    isChromium: true,
+    visionAvailable: false,
+    myself: true,
+    timestamp: new Date().toISOString(),
+    user_prompt: '',
+    active_task: { ...t2.decision.task, stagnant_count: 2 },
+    agent_memory: null,
+  });
+  assert.ok(promptCtx.currentTurnPrompt.includes('[REPEAT-ACTION CIRCUIT BREAKER ARMED (2x)]'));
+  assert.ok(promptCtx.currentTurnPrompt.includes('[WORKSPACE STRATEGY RESET'));
+  assert.ok(!promptCtx.currentTurnPrompt.includes('DIFFERENT website/source'));
+
+  // Turn 3 (same action proposed again autonomously) -> hard circuit breaker pauses cleanly
+  const t3 = normalizeAgentDecision({
+    llmResult: {
+      parsed: {
+        agent_text: 'Clicking Create a 3rd time',
+        action: { type: 'click', target: 'el-5', summary: 'Click Create button' },
+        task_status: 'processing',
+        should_call_myself: true,
+        task: t2.decision.task,
+      },
+    },
+    active_task: t2.decision.task,
+    agent_memory: null,
+    incomingMemoryState: mem,
+    visionAvailable: false,
+    hasScreenshot: false,
+    myself: true,
+    preAccessibilityTree: preTree,
+    currentUrl: 'https://example.atlassian.net/wiki/home',
+  });
+  assert.equal(t3.actionTypeFinal, 'wait');
+  assert.equal(t3.decision.action.type, 'wait');
+  assert.equal(t3.decision.task_status, 'pause');
+  assert.equal(t3.decision.should_call_myself, false);
+  assert.equal(t3.decision.task.repeat_breaker_tripped, true);
+
+  // User resume (myself: false) is allowed cleanly after pause
+  const resumed = normalizeAgentDecision({
+    llmResult: {
+      parsed: {
+        agent_text: 'Retrying Create after user check',
+        action: { type: 'click', target: 'el-5', summary: 'Click Create button' },
+        task_status: 'processing',
+        should_call_myself: true,
+        task: t3.decision.task,
+      },
+    },
+    active_task: t3.decision.task,
+    agent_memory: null,
+    incomingMemoryState: mem,
+    visionAvailable: false,
+    hasScreenshot: false,
+    myself: false,
+    preAccessibilityTree: preTree,
+    currentUrl: 'https://example.atlassian.net/wiki/home',
+  });
+  assert.equal(resumed.actionTypeFinal, 'click');
+  assert.equal(resumed.decision.should_call_myself, true);
+});
+
+test('Action executor, schema, and guardrails forward semantic role & region targeting for overlays', async () => {
+  const schema = buildAgentResponseSchema(true);
+  const actionProps = schema.properties.action.properties;
+  assert.ok(actionProps.role);
+  assert.deepEqual(actionProps.region.enum, ['overlay', 'modal', 'sidebar', 'main', 'any']);
+
+  const calls: Array<{ fn: string; args: any[] }> = [];
+  const fakeState = { url: 'https://example.atlassian.net/wiki', title: 'Wiki', tabs: [], activeTabId: 'tab-1' };
+  const fakeBrowserManager = {
+    click: async (target: string, opts?: any) => {
+      calls.push({ fn: 'click', args: [target, opts] });
+      return { success: true, message: 'ok', state: fakeState };
+    },
+    clickVisual: async (text: string, x?: number, y?: number, opts?: any) => {
+      calls.push({ fn: 'clickVisual', args: [text, x, y, opts] });
+      return { success: true, message: 'ok', state: fakeState };
+    },
+    getState: async () => fakeState,
+  };
+
+  // 1. click_visual passes role and region through to browserManager.clickVisual
+  const res1 = await executeBrowserAction(fakeBrowserManager, {
+    type: 'click_visual',
+    text: 'Delete',
+    role: 'menuitem',
+    region: 'overlay',
+    x: 420,
+    y: 260,
+    summary: 'Click Delete in overlay menu',
+  });
+  assert.equal(res1.failed, false);
+  assert.deepEqual(calls[0], {
+    fn: 'clickVisual',
+    args: ['Delete', 420, 260, { skipScreenshot: true, role: 'menuitem', region: 'overlay' }],
+  });
+
+  // 2. Semantic click without target ID routes to clickVisual with role/region
+  const res2 = await executeBrowserAction(fakeBrowserManager, {
+    type: 'click',
+    text: 'Settings',
+    role: 'link',
+    region: 'sidebar',
+    summary: 'Click Settings in sidebar',
+  });
+  assert.equal(res2.failed, false);
+  assert.deepEqual(calls[1], {
+    fn: 'clickVisual',
+    args: ['Settings', undefined, undefined, { skipScreenshot: true, role: 'link', region: 'sidebar' }],
+  });
+
+  // 3. Primary click with target forwards optional text/role/region for stale el-N self-healing
+  const res3 = await executeBrowserAction(fakeBrowserManager, {
+    type: 'click',
+    target: 'el-9',
+    text: 'Publish',
+    role: 'button',
+    region: 'main',
+    summary: 'Click Publish',
+  });
+  assert.equal(res3.failed, false);
+  assert.deepEqual(calls[2], {
+    fn: 'click',
+    args: ['el-9', { skipScreenshot: true, text: 'Publish', role: 'button', region: 'main' }],
+  });
+
+  // 4. Repeat/brain keys preserve role + region scoping so overlay clicks don't collide with main clicks
+  const kOverlay = buildSemanticRepeatKey({ type: 'click_visual', text: 'Delete', role: 'menuitem', region: 'overlay' }, '');
+  const kMain = buildSemanticRepeatKey({ type: 'click_visual', text: 'Delete', role: 'button', region: 'main' }, '');
+  assert.equal(kOverlay, 'click_visual:delete:role=menuitem:reg=overlay');
+  assert.equal(kMain, 'click_visual:delete:role=button:reg=main');
+  assert.notEqual(kOverlay, kMain);
+  assert.equal(
+    buildBrainActionKey({ type: 'click', text: 'Delete', role: 'menuitem', region: 'overlay' }, ''),
+    'click:text="delete":role=menuitem:reg=overlay'
+  );
+});
+
+test('Browser-evaluated callbacks in chromium runtime never emit esbuild __name() wrappers', () => {
+  const rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const collectTsFiles = (dir: string): string[] => {
+    const out: string[] = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...collectTsFiles(full));
+      else if (entry.isFile() && entry.name.endsWith('.ts')) out.push(full);
+    }
+    return out;
+  };
+  const files = [
+    ...collectTsFiles(path.join(rootDir, 'chromium')),
+    path.join(rootDir, 'chromiumManager.ts'),
+  ];
+
+  const walkAst = (node: any, visit: (n: any) => void) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) walkAst(item, visit);
+      return;
+    }
+    if (typeof node.type === 'string') visit(node);
+    for (const key of Object.keys(node)) {
+      if (key === 'type' || key === 'start' || key === 'end' || key === 'loc') continue;
+      walkAst(node[key], visit);
+    }
+  };
+
+  for (const file of files) {
+    const src = fs.readFileSync(file, 'utf8');
+    const transformed = esbuildTransformSync(src, {
+      loader: 'ts',
+      keepNames: true,
+      format: 'esm',
+    });
+    const ast = parseAst(transformed.code);
+    walkAst(ast, (node) => {
+      if (
+        node.type === 'CallExpression' &&
+        node.callee?.type === 'MemberExpression' &&
+        node.callee?.property?.type === 'Identifier' &&
+        (node.callee.property.name === 'evaluate' || node.callee.property.name === 'evaluateHandle') &&
+        Array.isArray(node.arguments) &&
+        node.arguments.length > 0
+      ) {
+        const evalCallback = node.arguments[0];
+        let foundNameHelper = false;
+        walkAst(evalCallback, (inner) => {
+          if (
+            inner.type === 'CallExpression' &&
+            inner.callee?.type === 'Identifier' &&
+            inner.callee.name === '__name'
+          ) {
+            foundNameHelper = true;
+          }
+        });
+        assert.equal(
+          foundNameHelper,
+          false,
+          `Found esbuild __name() wrapper inside browser-evaluated callback in ${path.relative(rootDir, file)} (offset ${node.start})`
+        );
+      }
+    });
+  }
+});
+
+test('extractNativeAccessibilityTree aborts cleanly without overwriting existing runtime target maps', async () => {
+  const controller = new AbortController();
+  const sentinelTarget = { role: 'button', name: 'Existing Fast Target', fallbackPoint: { x: 100, y: 50 } };
+  const runtime: any = {
+    axTargetMap: new Map([['el-1', sentinelTarget]]),
+    linkMap: new Map([['el-1', 'https://example.com']]),
+    getCDPSession: async () => ({
+      send: async (method: string) => {
+        if (method === 'Accessibility.getFullAXTree') {
+          controller.abort();
+          return {
+            nodes: [
+              { nodeId: 'root', role: { value: 'RootWebArea' }, childIds: ['btn-1'] },
+              { nodeId: 'btn-1', role: { value: 'button' }, name: { value: 'Slow Fallback' } },
+            ],
+          };
+        }
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { childFrames: [] } };
+        }
+        return {};
+      },
+    }),
+  };
+
+  let framesCalled = false;
+  const page: any = {
+    viewportSize: () => ({ width: 1280, height: 800 }),
+    frames: () => {
+      framesCalled = true;
+      return [];
+    },
+    evaluate: async () => ({}),
+  };
+
+  await extractNativeAccessibilityTree(runtime, page, { signal: controller.signal });
+
+  assert.equal(framesCalled, false);
+  assert.equal(runtime.axTargetMap.get('el-1'), sentinelTarget);
+  assert.equal(runtime.axTargetMap.size, 1);
+  assert.equal(runtime.linkMap.get('el-1'), 'https://example.com');
+});

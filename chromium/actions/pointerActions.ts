@@ -3,26 +3,41 @@ import { isNoisyAdFrameUrl, normalizeTargetId } from '../runtimeUtils.ts';
 import {
   captureClipPng,
   hasRecentDocNavigation,
+  probeOverlayAnimationState,
   readQuickDomSig,
   resolveAxEntryBox,
   resolveCdpTarget,
   verifyTargetAtPoint,
+  waitConditionSpecificOverlaySettle,
   waitFastSettle,
   waitForDomReady,
 } from '../cdpHelpers.ts';
 import { computePngPixelDiff } from '../../pngPixelTools.ts';
 
+export type SemanticClickRegion = 'overlay' | 'modal' | 'sidebar' | 'main' | 'any';
+
+export interface SemanticClickOptions {
+  skipScreenshot?: boolean;
+  text?: string;
+  role?: string;
+  region?: SemanticClickRegion;
+  allowCoordFallback?: boolean;
+}
+
 export async function clickUnsafe(
   runtime: ChromiumRuntime,
   target: string,
-  options?: { skipScreenshot?: boolean }
+  options?: SemanticClickOptions
 ): Promise<{ success: boolean; message: string; state: RealBrowserState }> {
   await runtime.init();
   const page = await runtime.getActivePage();
   const stateOpts = { skipScreenshot: options?.skipScreenshot };
 
   try {
-    const selector = target.trim();
+    const selector = String(target || '').trim();
+    if (!selector && options?.text) {
+      return clickVisualUnsafe(runtime, options.text, undefined, undefined, options);
+    }
 
     // Check if reference points to a mapped link
     if (selector.startsWith('#L') || selector.startsWith('L') || (selector.startsWith('[') && selector.includes('L'))) {
@@ -59,6 +74,7 @@ export async function clickUnsafe(
           isLinkOrCheck?: boolean;
           needsHoverWake?: boolean;
           directMouseHit?: boolean;
+          hasPopupIntent?: boolean;
         } = await axEntry.frame
           .evaluate(
             ({ rKey, frameOffX, frameOffY }: { rKey: string; frameOffX: number; frameOffY: number }) => {
@@ -181,17 +197,58 @@ export async function clickUnsafe(
                     }
                   }
                 }
+                const hasPopupIntent = Boolean(
+                  rawEl.getAttribute('aria-haspopup') ||
+                    rawEl.getAttribute('aria-controls') ||
+                    rawEl.getAttribute('aria-expanded') !== null ||
+                    rawEl.getAttribute('role') === 'combobox' ||
+                    rawEl.getAttribute('role') === 'menuitem' ||
+                    tag === 'SELECT'
+                );
+
                 if (ok) {
                   const vx = Math.max(1, Math.min(1279, Math.round(sx + frameOffX)));
                   const vy = Math.max(1, Math.min(799, Math.round(sy + frameOffY)));
-                  return { canMouseClick: true, cx: vx, cy: vy, isLinkOrCheck, needsHoverWake: isHoverHidden, directMouseHit };
+                  return {
+                    canMouseClick: true,
+                    cx: vx,
+                    cy: vy,
+                    isLinkOrCheck,
+                    needsHoverWake: isHoverHidden,
+                    directMouseHit,
+                    hasPopupIntent,
+                  };
                 }
               }
-              return { canMouseClick: false, isLinkOrCheck, needsHoverWake: isHoverHidden };
+              return { canMouseClick: false, isLinkOrCheck, needsHoverWake: isHoverHidden, hasPopupIntent: Boolean(rawEl.getAttribute('aria-haspopup') || rawEl.getAttribute('aria-controls') || rawEl.getAttribute('aria-expanded') !== null || tag === 'SELECT') };
             },
             { rKey: refKey, frameOffX: offX, frameOffY: offY }
           )
           .catch(() => ({ stale: true, canMouseClick: false }));
+
+        if (hitCheck.stale) {
+          const fallbackLabel = String(options?.text || axEntry.name || '').trim();
+          if (!isCanvasTarget && fallbackLabel.length >= 2) {
+            const healed = await clickVisualUnsafe(
+              runtime,
+              fallbackLabel,
+              axEntry.fallbackPoint?.x,
+              axEntry.fallbackPoint?.y,
+              {
+                skipScreenshot: options?.skipScreenshot,
+                role: options?.role || axEntry.role,
+                region: options?.region || (axEntry.inOverlay ? 'overlay' : undefined),
+                allowCoordFallback: false,
+              }
+            );
+            if (healed.success) {
+              return {
+                ...healed,
+                message: `Self-healed stale ${selector}: ${healed.message}`,
+              };
+            }
+          }
+        }
 
         if (hitCheck.stale && axEntry.fallbackPoint) {
           if (!isCanvasTarget) {
@@ -211,6 +268,7 @@ export async function clickUnsafe(
           await page.mouse.up().catch(() => {});
           clicked = true;
           changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, 240, undefined, true);
+          await waitConditionSpecificOverlaySettle(runtime, page, preUrl, axEntry.frame, 400);
         } else if (!hitCheck.stale) {
           if (hitCheck.canMouseClick && isChildFrame && typeof hitCheck.cx === 'number' && typeof hitCheck.cy === 'number') {
             const topIframeClear = await page
@@ -283,6 +341,10 @@ export async function clickUnsafe(
 
           if (clicked) {
             changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, clickSettleSig, 260, axEntry.frame, true);
+            if (changed || hitCheck.hasPopupIntent) {
+              const overlaySettle = await waitConditionSpecificOverlaySettle(runtime, page, preUrl, axEntry.frame, 400);
+              if (overlaySettle.settledOverlay) changed = true;
+            }
             if (!changed && !hasRecentDocNavigation(runtime.pageInFlightRequests, page, 1500)) {
               const isTargetFocused = await axEntry.frame
                 .evaluate(
@@ -320,8 +382,22 @@ export async function clickUnsafe(
                 .catch(() => false);
               if (isTargetFocused) changed = true;
             }
+            let alreadyExpandedPopup = false;
+            if (!changed && hitCheck.hasPopupIntent) {
+              const expNow = await axEntry.frame
+                .evaluate((rKey: string) => {
+                  const t = (window as any).__aiRefs?.get(rKey) as HTMLElement | undefined;
+                  return Boolean(t && t.getAttribute('aria-expanded') === 'true');
+                }, refKey)
+                .catch(() => false);
+              if (expNow) {
+                alreadyExpandedPopup = true;
+                changed = true;
+              }
+            }
             if (
               !changed &&
+              !alreadyExpandedPopup &&
               !isCanvasTarget &&
               usedMouse &&
               !hitCheck.isLinkOrCheck &&
@@ -338,6 +414,10 @@ export async function clickUnsafe(
                 }, refKey)
                 .catch(() => {});
               changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, clickSettleSig, 120, axEntry.frame, true);
+              if (changed || hitCheck.hasPopupIntent) {
+                const overlaySettle = await waitConditionSpecificOverlaySettle(runtime, page, preUrl, axEntry.frame, 380);
+                if (overlaySettle.settledOverlay) changed = true;
+              }
             }
           }
         }
@@ -473,6 +553,7 @@ export async function clickUnsafe(
 
         if (clicked) {
           changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, 220);
+          await waitConditionSpecificOverlaySettle(runtime, page, preUrl, axEntry.frame, 380);
 
           // Check if focus landed cleanly on the target (or inside its control/shadow/iframe)
           if (!changed && objectId) {
@@ -536,9 +617,9 @@ export async function clickUnsafe(
         changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, 220);
       }
     } else {
-      let el = await page.$(selector);
+      let el = await page.$(selector).catch(() => null);
       if (!el && !selector.startsWith('[') && !selector.startsWith('.') && !selector.startsWith('#')) {
-        el = await page.$(`button:has-text("${selector}"), a:has-text("${selector}")`);
+        el = await page.$(`button:has-text("${selector}"), a:has-text("${selector}")`).catch(() => null);
       }
 
       if (el) {
@@ -566,6 +647,12 @@ export async function clickUnsafe(
           await el.evaluate((e: any) => e.click()).catch(() => {});
           changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, 180);
         }
+        await waitConditionSpecificOverlaySettle(runtime, page, preUrl, undefined, 380);
+      } else if (options?.text) {
+        return clickVisualUnsafe(runtime, options.text, undefined, undefined, {
+          ...options,
+          allowCoordFallback: false,
+        });
       }
     }
 
@@ -613,7 +700,7 @@ export async function clickUnsafe(
 export function click(
   runtime: ChromiumRuntime,
   target: string,
-  options?: { skipScreenshot?: boolean }
+  options?: SemanticClickOptions
 ): Promise<{ success: boolean; message: string; state: RealBrowserState }> {
   return runtime.enqueueBrowserOp(() => clickUnsafe(runtime, target, options));
 }
@@ -837,50 +924,58 @@ export function clickAt(
   return runtime.enqueueBrowserOp(() => clickAtUnsafe(runtime, x, y, options));
 }
 
-// Visual Label + Coordinate Clicker across main document, Shadow DOMs, and all visible child iframes
-export function clickVisual(
+// Unified Shadow-DOM-safe, Region-scoped Semantic & Visual Clicker across main document, Shadow DOMs, floating portals, and child iframes
+export async function clickVisualUnsafe(
   runtime: ChromiumRuntime,
   text: string,
   hintX?: number,
   hintY?: number,
-  options?: { skipScreenshot?: boolean }
+  options?: SemanticClickOptions
 ): Promise<{ success: boolean; message: string; state: RealBrowserState }> {
-  return runtime.enqueueBrowserOp(async () => {
-    await runtime.init();
-    const page = await runtime.getActivePage();
-    const stateOpts = { skipScreenshot: options?.skipScreenshot };
-    const query = String(text || '').trim();
-    if (!query) {
-      if (typeof hintX === 'number' && typeof hintY === 'number') {
-        return clickAtUnsafe(runtime, hintX, hintY, options);
-      }
-      const state = await runtime.getStateUnsafe(stateOpts);
-      return { success: false, message: 'click_visual requires a visible text label or (x, y) coordinates', state };
+  await runtime.init();
+  const page = await runtime.getActivePage();
+  const stateOpts = { skipScreenshot: options?.skipScreenshot };
+  const query = String(text || '').trim();
+  const desiredRole = String(options?.role || '').trim().toLowerCase();
+  const desiredRegion: SemanticClickRegion = options?.region || 'any';
+  const allowCoordFallback = options?.allowCoordFallback !== false;
+
+  if (!query) {
+    if (allowCoordFallback && typeof hintX === 'number' && typeof hintY === 'number') {
+      return clickAtUnsafe(runtime, hintX, hintY, options);
     }
+    const state = await runtime.getStateUnsafe(stateOpts);
+    return { success: false, message: 'click_visual requires a visible text label or (x, y) coordinates', state };
+  }
 
-    try {
-      const initialPagesCount = runtime.context?.pages().length || 1;
-      const preUrl = page.url();
-      const preDomSig = await readQuickDomSig(page);
+  try {
+    const initialPagesCount = runtime.context?.pages().length || 1;
+    const preUrl = page.url();
+    const preDomSig = await readQuickDomSig(page);
 
-      type CandidateHit = {
-        frameIndex: number;
-        candIndex: number;
-        label: string;
-        vx: number;
-        vy: number;
-        matchScore: number;
-        dist: number;
-      };
+    type CandidateHit = {
+      frameIndex: number;
+      candIndex: number;
+      label: string;
+      vx: number;
+      vy: number;
+      matchScore: number;
+      dist: number;
+      inOverlay: boolean;
+      inModal: boolean;
+      inSidebar: boolean;
+      hasPopupIntent: boolean;
+    };
 
-      const frames = [
-        page.mainFrame(),
-        ...page
-          .frames()
-          .filter((f) => f !== page.mainFrame() && !f.isDetached() && !isNoisyAdFrameUrl(f.url()))
-          .slice(0, 6),
-      ];
+    const frames = [
+      page.mainFrame(),
+      ...page
+        .frames()
+        .filter((f) => f !== page.mainFrame() && !f.isDetached() && !isNoisyAdFrameUrl(f.url()))
+        .slice(0, 6),
+    ];
 
+    const scanAllFrames = async (): Promise<CandidateHit[]> => {
       const frameHitGroups = await Promise.all(
         frames.map(async (frame, fIdx) => {
           const scanFrame = async (): Promise<CandidateHit[]> => {
@@ -910,11 +1005,50 @@ export function clickVisual(
 
             const frameHits = await frame
               .evaluate(
-                ({ q, ox, oy, hx, hy }) => {
+                ({ q, ox, oy, hx, hy, wantRole, wantRegion }) => {
                   const normQ = q.toLowerCase().replace(/\s+/g, ' ').trim();
-                  const out: Array<{ candIndex: number; label: string; vx: number; vy: number; matchScore: number; dist: number }> = [];
+                  const out: Array<{
+                    candIndex: number;
+                    label: string;
+                    vx: number;
+                    vy: number;
+                    matchScore: number;
+                    dist: number;
+                    inOverlay: boolean;
+                    inModal: boolean;
+                    inSidebar: boolean;
+                    hasPopupIntent: boolean;
+                  }> = [];
                   const docVw = window.innerWidth || 1280;
                   const docVh = window.innerHeight || 800;
+
+                  const OVERLAY_SEL =
+                    'dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [aria-modal="true"], ' +
+                    '.notion-overlay-container, .atlaskit-portal, .atlaskit-portal-container, [data-ds--portal], ' +
+                    '[data-radix-menu-content], [data-radix-popper-content-wrapper], [data-floating-ui-portal], ' +
+                    '[data-popper-placement], .MuiPopover-root, .MuiMenu-root > .MuiPaper-root, ' +
+                    '.ant-popover:not(.ant-popover-hidden), .ant-dropdown:not(.ant-dropdown-hidden), ' +
+                    '.ant-select-dropdown:not(.ant-select-dropdown-hidden), .tippy-box';
+
+                  // Collect trailing high-z direct body portal roots (matches fastStateExtractor)
+                  const bodyPortalSet = new Set<Element>();
+                  if (document.body && document.body.children) {
+                    const kids = document.body.children;
+                    for (let k = Math.max(0, kids.length - 16); k < kids.length; k++) {
+                      const child = kids[k] as HTMLElement;
+                      if (!child) continue;
+                      const cTag = child.tagName;
+                      if (cTag === 'SCRIPT' || cTag === 'STYLE' || cTag === 'LINK' || cTag === 'MAIN' || cTag === 'HEADER' || cTag === 'NAV' || cTag === 'FOOTER' || cTag === 'ASIDE') continue;
+                      if (child.id === 'root' || child.id === 'app' || child.id === '__next') continue;
+                      const pcs = window.getComputedStyle(child);
+                      if (!pcs || pcs.display === 'none' || pcs.visibility === 'hidden' || Number(pcs.opacity) <= 0) continue;
+                      const pos = pcs.position;
+                      const z = Number.parseInt(pcs.zIndex || '0', 10) || 0;
+                      if ((pos === 'fixed' || pos === 'absolute') ? z >= 50 : z >= 200) {
+                        bodyPortalSet.add(child);
+                      }
+                    }
+                  }
 
                   let activeModal: Element | null = null;
                   const modalEls = document.querySelectorAll('dialog[open], [role="dialog"], [aria-modal="true"]');
@@ -928,6 +1062,92 @@ export function clickVisual(
                       activeModal = mel;
                     }
                   }
+
+                  const visRefMap = new Map<number, HTMLElement>();
+                  (window as any).__aiVisualRefs = visRefMap;
+                  const cvFn: any = {};
+
+                  cvFn.classifyRegions = (startEl: Element): { inOverlay: boolean; inModal: boolean; inSidebar: boolean } => {
+                    let inOverlay = false;
+                    let inModal = false;
+                    let inSidebar = false;
+                    let cur: Element | null = startEl;
+                    let hops = 0;
+                    while (cur && hops < 24) {
+                      hops++;
+                      if (bodyPortalSet.has(cur)) inOverlay = true;
+                      if (cur.matches && cur.matches(OVERLAY_SEL)) inOverlay = true;
+                      const role = (cur.getAttribute?.('role') || '').toLowerCase();
+                      if (
+                        cur.tagName === 'DIALOG' ||
+                        cur.getAttribute?.('aria-modal') === 'true' ||
+                        role === 'dialog' ||
+                        role === 'alertdialog'
+                      ) {
+                        inModal = true;
+                        inOverlay = true;
+                      }
+                      const tag = cur.tagName;
+                      const hint = `${cur.id || ''} ${typeof (cur as any).className === 'string' ? (cur as any).className : ''} ${cur.getAttribute?.('aria-label') || ''} ${cur.getAttribute?.('data-testid') || ''}`;
+                      if (
+                        tag === 'ASIDE' ||
+                        tag === 'NAV' ||
+                        role === 'navigation' ||
+                        /sidebar|sidenav|left-nav|nav-rail/i.test(hint)
+                      ) {
+                        inSidebar = true;
+                      }
+                      if (cur.parentElement) {
+                        cur = cur.parentElement;
+                      } else {
+                        const rn = cur.getRootNode?.();
+                        if (rn && (rn as ShadowRoot).host) {
+                          cur = (rn as ShadowRoot).host;
+                        } else {
+                          break;
+                        }
+                      }
+                    }
+                    return { inOverlay, inModal, inSidebar };
+                  };
+
+                  cvFn.matchesRole = (el: HTMLElement, tag: string, inputType: string, roleAttr: string, want: string): boolean => {
+                    if (!want) return true;
+                    if (roleAttr === want) return true;
+                    if (want === 'button') return tag === 'button' || roleAttr === 'button' || (tag === 'input' && (inputType === 'submit' || inputType === 'button' || inputType === 'reset'));
+                    if (want === 'link') return tag === 'a' || roleAttr === 'link';
+                    if (want === 'menuitem') return roleAttr === 'menuitem' || roleAttr === 'menuitemcheckbox' || roleAttr === 'menuitemradio' || roleAttr === 'option';
+                    if (want === 'option') return tag === 'option' || roleAttr === 'option' || roleAttr === 'menuitem';
+                    if (want === 'textbox' || want === 'input') return tag === 'input' || tag === 'textarea' || el.isContentEditable || roleAttr === 'textbox' || roleAttr === 'searchbox' || roleAttr === 'combobox';
+                    if (want === 'checkbox') return roleAttr === 'checkbox' || roleAttr === 'switch' || (tag === 'input' && inputType === 'checkbox');
+                    if (want === 'tab') return roleAttr === 'tab';
+                    return tag === want;
+                  };
+
+                  cvFn.getAriaLabelledText = (el: HTMLElement): string => {
+                    let lbl = '';
+                    const labelledBy = (el.getAttribute('aria-labelledby') || '').trim();
+                    if (labelledBy) {
+                      const ids = labelledBy.split(/\s+/);
+                      for (let k = 0; k < ids.length; k++) {
+                        const target = document.getElementById(ids[k]);
+                        if (target) {
+                          const t = (target.textContent || '').trim();
+                          if (t) lbl += ` ${t}`;
+                        }
+                      }
+                    }
+                    if (el.id && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT')) {
+                      try {
+                        const ext = document.querySelectorAll(`label[for="${CSS.escape(el.id)}"]`);
+                        for (let k = 0; k < ext.length; k++) {
+                          const t = (ext[k].textContent || '').trim();
+                          if (t) lbl += ` ${t}`;
+                        }
+                      } catch {}
+                    }
+                    return lbl.trim();
+                  };
 
                   const roots: Array<Document | ShadowRoot> = [];
                   if (document.body) roots.push(document);
@@ -944,25 +1164,55 @@ export function clickVisual(
 
                       const inputType = tag === 'input' ? String((el as HTMLInputElement).type || '').toLowerCase() : '';
                       const isSubmitBtn = tag === 'input' && (inputType === 'submit' || inputType === 'button' || inputType === 'reset');
+                      const roleAttr = (el.getAttribute('role') || '').toLowerCase();
+                      const isExplicitInteractive =
+                        tag === 'button' ||
+                        tag === 'a' ||
+                        tag === 'summary' ||
+                        tag === 'option' ||
+                        isSubmitBtn ||
+                        roleAttr === 'button' ||
+                        roleAttr === 'link' ||
+                        roleAttr === 'tab' ||
+                        roleAttr === 'menuitem' ||
+                        roleAttr === 'menuitemcheckbox' ||
+                        roleAttr === 'menuitemradio' ||
+                        roleAttr === 'option' ||
+                        roleAttr === 'treeitem' ||
+                        roleAttr === 'checkbox' ||
+                        roleAttr === 'radio' ||
+                        roleAttr === 'switch' ||
+                        el.hasAttribute('onclick');
+
                       const attrLabel =
                         el.getAttribute('aria-label') ||
                         el.getAttribute('title') ||
                         el.getAttribute('alt') ||
+                        el.getAttribute('placeholder') ||
+                        cvFn.getAriaLabelledText(el) ||
                         (isSubmitBtn ? (el as HTMLInputElement).value : '');
 
-                      // Skip deep non-interactive containers cheaply before style/layout checks
-                      if (!attrLabel && el.childElementCount > 8 && tag !== 'a' && tag !== 'button') continue;
+                      // Allow rich interactive items (e.g. Atlaskit/Notion menu buttons with icon wrappers), only bail on huge non-interactive wrappers
+                      if (!attrLabel && !isExplicitInteractive && el.childElementCount > 12) continue;
 
-                      const rawLabel = attrLabel || el.textContent || '';
-                      if (!rawLabel || rawLabel.length > 260) continue;
+                      const rawLabel = attrLabel || el.innerText || el.textContent || '';
+                      if (!rawLabel || rawLabel.length > 320) continue;
                       const cleanLabel = rawLabel.replace(/\s+/g, ' ').trim();
-                      if (!cleanLabel || cleanLabel.length > 140) continue;
+                      if (!cleanLabel || cleanLabel.length > 160) continue;
                       const normL = cleanLabel.toLowerCase();
                       if (!normL.includes(normQ)) continue;
 
-                      if (el.closest('[aria-hidden="true"], [inert]')) continue;
-                      if (activeModal && !activeModal.contains(el)) {
-                        if (!el.closest('[role="dialog"], [aria-modal="true"], [role="menu"], [role="listbox"]')) continue;
+                      if (el.closest && el.closest('[aria-hidden="true"], [inert]')) continue;
+                      if (el.getAttribute('aria-disabled') === 'true' || (el as HTMLButtonElement).disabled) continue;
+
+                      const reg = cvFn.classifyRegions(el);
+                      if (wantRegion === 'overlay' && !reg.inOverlay) continue;
+                      if (wantRegion === 'modal' && !reg.inModal && !reg.inOverlay) continue;
+                      if (wantRegion === 'sidebar' && (!reg.inSidebar || reg.inOverlay)) continue;
+                      if (wantRegion === 'main' && (reg.inSidebar || reg.inOverlay)) continue;
+
+                      if (activeModal && !activeModal.contains(el) && !reg.inOverlay) {
+                        continue;
                       }
 
                       const cs = window.getComputedStyle(el);
@@ -977,43 +1227,55 @@ export function clickVisual(
                       if (normL === normQ) {
                         textMatch = 100;
                       } else if (normL.startsWith(normQ) || normL.includes(` ${normQ}`) || normL.includes(`${normQ} `)) {
-                        textMatch = 70;
+                        textMatch = 72;
                       }
 
-                      const roleAttr = (el.getAttribute('role') || '').toLowerCase();
-                      const isInteractive =
-                        tag === 'button' ||
-                        tag === 'a' ||
-                        tag === 'summary' ||
-                        isSubmitBtn ||
-                        roleAttr === 'button' ||
-                        roleAttr === 'link' ||
-                        roleAttr === 'tab' ||
-                        roleAttr === 'menuitem' ||
-                        el.hasAttribute('onclick') ||
-                        cs.cursor === 'pointer';
-
-                      const interactiveBoost = isInteractive ? 50 : 0;
-                      const brevityBoost = Math.max(0, 25 - Math.round((normL.length - normQ.length) / 2));
+                      const isInteractive = isExplicitInteractive || cs.cursor === 'pointer' || tag === 'input' || tag === 'select' || tag === 'textarea' || el.isContentEditable;
+                      const interactiveBoost = isInteractive ? 55 : 0;
+                      const overlayBoost = reg.inOverlay ? 75 : 0;
+                      const roleMatches = cvFn.matchesRole(el, tag, inputType, roleAttr, wantRole);
+                      const roleBoost = wantRole ? (roleMatches ? 90 : -85) : 0;
+                      const brevityBoost = Math.max(0, 28 - Math.round((normL.length - normQ.length) / 2));
                       const vx = Math.max(1, Math.min(1279, Math.round(rect.left + ox + rect.width / 2)));
                       const vy = Math.max(1, Math.min(799, Math.round(rect.top + oy + rect.height / 2)));
-                      const inViewportBoost = vy >= 0 && vy <= 800 && vx >= 0 && vx <= 1280 ? 20 : 0;
+                      const inViewportBoost = vy >= 0 && vy <= docVh && vx >= 0 && vx <= docVw ? 20 : 0;
                       const dist = typeof hx === 'number' && typeof hy === 'number' ? Math.hypot(vx - hx, vy - hy) : 0;
+                      const hasPopupIntent = Boolean(
+                        el.getAttribute('aria-haspopup') ||
+                          el.getAttribute('aria-controls') ||
+                          el.getAttribute('aria-expanded') !== null ||
+                          roleAttr === 'combobox' ||
+                          roleAttr === 'menuitem' ||
+                          tag === 'select'
+                      );
 
+                      const idx = domScanIdx++;
+                      visRefMap.set(idx, el);
                       out.push({
-                        candIndex: domScanIdx++,
+                        candIndex: idx,
                         label: cleanLabel.slice(0, 60),
                         vx,
                         vy,
-                        matchScore: textMatch + interactiveBoost + brevityBoost + inViewportBoost,
+                        matchScore: textMatch + interactiveBoost + overlayBoost + roleBoost + brevityBoost + inViewportBoost,
                         dist,
+                        inOverlay: reg.inOverlay,
+                        inModal: reg.inModal,
+                        inSidebar: reg.inSidebar,
+                        hasPopupIntent,
                       });
-                      el.setAttribute('data-ai-vis-idx', String(out[out.length - 1].candIndex));
                     }
                   }
                   return out;
                 },
-                { q: query, ox: offX, oy: offY, hx: hintX ?? null, hy: hintY ?? null }
+                {
+                  q: query,
+                  ox: offX,
+                  oy: offY,
+                  hx: hintX ?? null,
+                  hy: hintY ?? null,
+                  wantRole: desiredRole,
+                  wantRegion: desiredRegion,
+                }
               )
               .catch(() => []);
 
@@ -1025,162 +1287,270 @@ export function clickVisual(
             : Promise.race([scanFrame(), new Promise<CandidateHit[]>((resolve) => setTimeout(() => resolve([]), 90))]);
         })
       );
+      return frameHitGroups.flat();
+    };
 
-      const candidates: CandidateHit[] = frameHitGroups.flat();
+    let candidates = await scanAllFrames();
 
-      if (candidates.length === 0) {
-        if (typeof hintX === 'number' && typeof hintY === 'number') {
-          return clickAtUnsafe(runtime, hintX, hintY, options);
-        }
-        const state = await runtime.getStateUnsafe(stateOpts);
-        return { success: false, message: `No visible element matched "${query}"`, state };
+    // Conditional retry ONLY when an overlay/dropdown is actively fading in or async-mounting
+    if (candidates.length === 0) {
+      const pending = await probeOverlayAnimationState(page);
+      if (pending.hasPendingOverlay) {
+        await waitConditionSpecificOverlaySettle(runtime, page, preUrl, undefined, 280);
+        candidates = await scanAllFrames();
       }
+    }
 
-      candidates.sort((a, b) => {
-        if (Math.abs(b.matchScore - a.matchScore) > 15) {
-          return b.matchScore - a.matchScore;
-        }
-        if (typeof hintX === 'number' && typeof hintY === 'number') {
-          return a.dist - b.dist;
-        }
-        return b.matchScore - a.matchScore;
-      });
-
-      const winner = candidates[0];
-      const winFrame = frames[winner.frameIndex];
-      let offX = 0;
-      let offY = 0;
-      if (winFrame !== page.mainFrame()) {
-        try {
-          const fEl = await winFrame.frameElement();
-          const fBox = await fEl.boundingBox();
-          if (fBox) {
-            offX = fBox.x;
-            offY = fBox.y;
-          }
-        } catch {}
-      }
-
-      const execPrep = await winFrame
-        .evaluate(
-          ({ idx, ox, oy }) => {
-            const target = document.querySelector(`[data-ai-vis-idx="${idx}"]`) as HTMLElement | null;
-            const cleanup = document.querySelectorAll('[data-ai-vis-idx]');
-            for (let c = 0; c < cleanup.length; c++) cleanup[c].removeAttribute('data-ai-vis-idx');
-            if (!target) return { ok: false, inViewX: 0, inViewY: 0, canMouse: false };
-            const vw = window.innerWidth || 1280;
-            const vh = window.innerHeight || 800;
-            let r = target.getBoundingClientRect();
-            if (r.top < 4 || r.bottom > vh - 4 || r.left < 4 || r.right > vw - 4) {
-              target.scrollIntoView({ block: 'center', inline: 'nearest' });
-              r = target.getBoundingClientRect();
-            }
-            const lx = Math.max(1, Math.min(vw - 1, Math.round(r.left + r.width / 2)));
-            const ly = Math.max(1, Math.min(vh - 1, Math.round(r.top + r.height / 2)));
-            const hit = document.elementFromPoint(lx, ly);
-            const hr = hit ? hit.getBoundingClientRect() : null;
-            const elArea = Math.max(1, r.width * r.height);
-            const canMouse = Boolean(
-              hit &&
-                (hit === target ||
-                  target.contains(hit) ||
-                  (hit.contains(target) && hr && hr.width * hr.height <= elArea * 2.4 && hr.width <= r.width * 1.8 + 20 && hr.height <= r.height * 1.8 + 20))
-            );
-            if (!canMouse) {
-              if (typeof target.focus === 'function') target.focus();
-              if (typeof target.click === 'function') target.click();
-              return { ok: true, usedDom: true, inViewX: Math.round(lx + ox), inViewY: Math.round(ly + oy), canMouse: false };
-            }
-            return { ok: true, usedDom: false, inViewX: Math.round(lx + ox), inViewY: Math.round(ly + oy), canMouse: true };
-          },
-          { idx: winner.candIndex, ox: offX, oy: offY }
-        )
-        .catch(() => ({ ok: false, usedDom: false, inViewX: winner.vx, inViewY: winner.vy, canMouse: false }));
-
-      let usedMouse = false;
-      if (execPrep.ok && execPrep.canMouse) {
-        const cx = Math.max(1, Math.min(1279, execPrep.inViewX));
-        const cy = Math.max(1, Math.min(799, execPrep.inViewY));
-        await page.mouse.move(cx, cy, { steps: 1 }).catch(() => {});
-        await page.mouse.down().catch(() => {});
-        await new Promise((r) => setTimeout(r, 20));
-        await page.mouse.up().catch(() => {});
-        usedMouse = true;
-      } else if (!execPrep.ok && typeof hintX === 'number' && typeof hintY === 'number') {
+    if (candidates.length === 0) {
+      if (allowCoordFallback && typeof hintX === 'number' && typeof hintY === 'number') {
         return clickAtUnsafe(runtime, hintX, hintY, options);
       }
-
-      let changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, 140);
-
-      if (!changed && usedMouse && page.url() === preUrl && !hasRecentDocNavigation(runtime.pageInFlightRequests, page, 1500)) {
-        const didDom = await winFrame
-          .evaluate(
-            ({ q, vx, vy, ox, oy }) => {
-              const lx = Math.round(vx - ox);
-              const ly = Math.round(vy - oy);
-              const hit = document.elementFromPoint(lx, ly) as HTMLElement | null;
-              if (hit) {
-                const interactive =
-                  (hit.closest('button, a, [role="button"], [role="link"], [role="tab"], [onclick]') as HTMLElement | null) || hit;
-                if (typeof interactive.focus === 'function') interactive.focus();
-                if (typeof interactive.click === 'function') {
-                  interactive.click();
-                  return true;
-                }
-              }
-              return Boolean(q && false);
-            },
-            { q: query, vx: execPrep.inViewX, vy: execPrep.inViewY, ox: offX, oy: offY }
-          )
-          .catch(() => false);
-        if (didDom) {
-          changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, 110);
-        }
-      }
-
-      const currentPages = runtime.context?.pages() || [];
-      if (currentPages.length > initialPagesCount) {
-        const newestPage = currentPages[currentPages.length - 1];
-        let foundId = Array.from(runtime.pages.entries()).find(([_, p]) => p === newestPage)?.[0];
-        if (!foundId) {
-          foundId = `tab-${++runtime.tabCounter}`;
-          runtime.pages.set(foundId, newestPage);
-          runtime.setupPageListeners(newestPage, foundId);
-        }
-        runtime.activePageId = foundId;
-        await newestPage.bringToFront().catch(() => {});
-        await waitForDomReady(newestPage, 700);
-        const state = await runtime.getStateUnsafe(stateOpts);
-        return {
-          success: true,
-          message: `Visually clicked "${winner.label}" and switched to new tab ${foundId}`,
-          state,
-        };
-      }
-
-      if (page.url() !== preUrl || hasRecentDocNavigation(runtime.pageInFlightRequests, page, 2000)) {
-        await waitForDomReady(page, 650).catch(() => {});
-        changed = true;
-      }
-
       const state = await runtime.getStateUnsafe(stateOpts);
-      if (!changed && page.url() === preUrl) {
-        return {
-          success: false,
-          message: `Visually clicked "${winner.label}" @ (${execPrep.inViewX}, ${execPrep.inViewY}) but page did not change`,
-          state,
-        };
+      const scopeHint =
+        desiredRegion !== 'any' || desiredRole
+          ? ` (scope: ${desiredRole ? `role=${desiredRole} ` : ''}region=${desiredRegion})`
+          : '';
+      return { success: false, message: `No visible element matched "${query}"${scopeHint}`, state };
+    }
+
+    candidates.sort((a, b) => {
+      if (Math.abs(b.matchScore - a.matchScore) > 15) {
+        return b.matchScore - a.matchScore;
       }
+      if (typeof hintX === 'number' && typeof hintY === 'number') {
+        return a.dist - b.dist;
+      }
+      return b.matchScore - a.matchScore;
+    });
+
+    const winner = candidates[0];
+    const winFrame = frames[winner.frameIndex];
+    const isChildWinFrame = winFrame !== page.mainFrame();
+    let offX = 0;
+    let offY = 0;
+    if (isChildWinFrame) {
+      try {
+        const fEl = await winFrame.frameElement();
+        const fBox = await fEl.boundingBox();
+        if (fBox) {
+          offX = fBox.x;
+          offY = fBox.y;
+        }
+      } catch {}
+    }
+
+    const execPrep = await winFrame
+      .evaluate(
+        ({ idx, ox, oy }) => {
+          const refMap = (window as any).__aiVisualRefs as Map<number, HTMLElement> | undefined;
+          const target = refMap?.get(idx) || null;
+          if (!target || !target.isConnected) return { ok: false, usedDom: false, inViewX: 0, inViewY: 0, canMouse: false, directMouseHit: false };
+
+          const doc = target.ownerDocument || document;
+          const win = doc.defaultView || window;
+          const vw = win.innerWidth || 1280;
+          const vh = win.innerHeight || 800;
+          let r = target.getBoundingClientRect();
+          if (r.top < 4 || r.bottom > vh - 4 || r.left < 4 || r.right > vw - 4) {
+            target.scrollIntoView({ block: 'center', inline: 'nearest' });
+            r = target.getBoundingClientRect();
+          }
+          const lx = Math.max(1, Math.min(vw - 1, Math.round(r.left + r.width / 2)));
+          const ly = Math.max(1, Math.min(vh - 1, Math.round(r.top + r.height / 2)));
+
+          const rootNode = target.getRootNode ? (target.getRootNode() as Document | ShadowRoot) : doc;
+          let hit: Element | null = null;
+          try {
+            hit =
+              (rootNode && typeof (rootNode as ShadowRoot).elementFromPoint === 'function'
+                ? (rootNode as ShadowRoot).elementFromPoint(lx, ly)
+                : null) || doc.elementFromPoint(lx, ly);
+          } catch {}
+
+          const hr = hit ? hit.getBoundingClientRect() : null;
+          const elArea = Math.max(1, r.width * r.height);
+          const directMouseHit = Boolean(hit && (hit === target || target.contains(hit)));
+          const canMouse = Boolean(
+            directMouseHit ||
+              (hit &&
+                hit.contains(target) &&
+                hr &&
+                ((hr.width * hr.height <= elArea * 2.4 && hr.width <= r.width * 1.8 + 20 && hr.height <= r.height * 1.8 + 20) ||
+                  (hr.height <= 90 && hr.width <= 520)))
+          );
+          if (!canMouse) {
+            if (typeof target.focus === 'function') target.focus();
+            if (typeof target.click === 'function') target.click();
+            return {
+              ok: true,
+              usedDom: true,
+              inViewX: Math.round(lx + ox),
+              inViewY: Math.round(ly + oy),
+              canMouse: false,
+              directMouseHit: false,
+            };
+          }
+          return {
+            ok: true,
+            usedDom: false,
+            inViewX: Math.round(lx + ox),
+            inViewY: Math.round(ly + oy),
+            canMouse: true,
+            directMouseHit,
+          };
+        },
+        { idx: winner.candIndex, ox: offX, oy: offY }
+      )
+      .catch(() => ({ ok: false, usedDom: false, inViewX: winner.vx, inViewY: winner.vy, canMouse: false, directMouseHit: false }));
+
+    if (execPrep.ok && execPrep.canMouse && isChildWinFrame) {
+      const topIframeClear = await page
+        .evaluate(({ px, py }) => {
+          let topHit = document.elementFromPoint(px, py) as HTMLElement | null;
+          let d = 0;
+          while (topHit && topHit.shadowRoot && d < 6) {
+            d++;
+            const next = topHit.shadowRoot.elementFromPoint(px, py) as HTMLElement | null;
+            if (!next || next === topHit) break;
+            topHit = next;
+          }
+          return Boolean(topHit && topHit.tagName === 'IFRAME');
+        }, { px: execPrep.inViewX, py: execPrep.inViewY })
+        .catch(() => false);
+      if (!topIframeClear) {
+        execPrep.canMouse = false;
+        const domClicked = await winFrame
+          .evaluate((idx: number) => {
+            const refMap = (window as any).__aiVisualRefs as Map<number, HTMLElement> | undefined;
+            const target = refMap?.get(idx);
+            if (!target) return false;
+            if (typeof target.focus === 'function') target.focus();
+            if (typeof target.click === 'function') {
+              target.click();
+              return true;
+            }
+            return false;
+          }, winner.candIndex)
+          .catch(() => false);
+        execPrep.usedDom = domClicked;
+      }
+    }
+
+    let usedMouse = false;
+    if (execPrep.ok && execPrep.canMouse) {
+      const cx = Math.max(1, Math.min(1279, execPrep.inViewX));
+      const cy = Math.max(1, Math.min(799, execPrep.inViewY));
+      await page.mouse.move(cx, cy, { steps: 1 }).catch(() => {});
+      await page.mouse.down().catch(() => {});
+      await new Promise((r) => setTimeout(r, 20));
+      await page.mouse.up().catch(() => {});
+      usedMouse = true;
+    } else if (!execPrep.ok && allowCoordFallback && typeof hintX === 'number' && typeof hintY === 'number') {
+      return clickAtUnsafe(runtime, hintX, hintY, options);
+    }
+
+    let changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, winner.hasPopupIntent ? 220 : 140, winFrame, true);
+    if (changed || winner.hasPopupIntent) {
+      const overlaySettle = await waitConditionSpecificOverlaySettle(runtime, page, preUrl, winFrame, 380);
+      if (overlaySettle.settledOverlay) changed = true;
+    }
+
+    let alreadyExpandedPopup = false;
+    if (!changed && winner.hasPopupIntent) {
+      alreadyExpandedPopup = await winFrame
+        .evaluate((idx: number) => {
+          const refMap = (window as any).__aiVisualRefs as Map<number, HTMLElement> | undefined;
+          const target = refMap?.get(idx);
+          return Boolean(target && target.getAttribute('aria-expanded') === 'true');
+        }, winner.candIndex)
+        .catch(() => false);
+      if (alreadyExpandedPopup) changed = true;
+    }
+
+    if (
+      !changed &&
+      !alreadyExpandedPopup &&
+      usedMouse &&
+      !execPrep.directMouseHit &&
+      page.url() === preUrl &&
+      !hasRecentDocNavigation(runtime.pageInFlightRequests, page, 1500)
+    ) {
+      const didDom = await winFrame
+        .evaluate((idx: number) => {
+          const refMap = (window as any).__aiVisualRefs as Map<number, HTMLElement> | undefined;
+          const target = refMap?.get(idx);
+          if (target && target.isConnected) {
+            if (typeof target.focus === 'function') target.focus();
+            if (typeof target.click === 'function') {
+              target.click();
+              return true;
+            }
+          }
+          return false;
+        }, winner.candIndex)
+        .catch(() => false);
+      if (didDom) {
+        changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, 120, winFrame, true);
+        if (changed || winner.hasPopupIntent) {
+          const overlaySettle = await waitConditionSpecificOverlaySettle(runtime, page, preUrl, winFrame, 380);
+          if (overlaySettle.settledOverlay) changed = true;
+        }
+      }
+    }
+
+    const currentPages = runtime.context?.pages() || [];
+    if (currentPages.length > initialPagesCount) {
+      const newestPage = currentPages[currentPages.length - 1];
+      let foundId = Array.from(runtime.pages.entries()).find(([_, p]) => p === newestPage)?.[0];
+      if (!foundId) {
+        foundId = `tab-${++runtime.tabCounter}`;
+        runtime.pages.set(foundId, newestPage);
+        runtime.setupPageListeners(newestPage, foundId);
+      }
+      runtime.activePageId = foundId;
+      await newestPage.bringToFront().catch(() => {});
+      await waitForDomReady(newestPage, 700);
+      const state = await runtime.getStateUnsafe(stateOpts);
       return {
         success: true,
-        message: `Visually clicked "${winner.label}" @ (${execPrep.inViewX}, ${execPrep.inViewY})`,
+        message: `Visually clicked "${winner.label}" and switched to new tab ${foundId}`,
         state,
       };
-    } catch (err: any) {
-      const state = await runtime.getStateUnsafe(stateOpts);
-      return { success: false, message: `Visual click error: ${err.message}`, state };
     }
-  });
+
+    if (page.url() !== preUrl || hasRecentDocNavigation(runtime.pageInFlightRequests, page, 2000)) {
+      await waitForDomReady(page, 650).catch(() => {});
+      changed = true;
+    }
+
+    const state = await runtime.getStateUnsafe(stateOpts);
+    if (!changed && page.url() === preUrl) {
+      return {
+        success: false,
+        message: `Visually clicked "${winner.label}" @ (${execPrep.inViewX}, ${execPrep.inViewY}) but page did not change`,
+        state,
+      };
+    }
+    return {
+      success: true,
+      message: `Visually clicked "${winner.label}" @ (${execPrep.inViewX}, ${execPrep.inViewY})${winner.inOverlay ? ' [overlay]' : ''}`,
+      state,
+    };
+  } catch (err: any) {
+    const state = await runtime.getStateUnsafe(stateOpts);
+    return { success: false, message: `Visual click error: ${err.message}`, state };
+  }
+}
+
+// Visual Label + Coordinate Clicker across main document, Shadow DOMs, floating portals, and all visible child iframes
+export function clickVisual(
+  runtime: ChromiumRuntime,
+  text: string,
+  hintX?: number,
+  hintY?: number,
+  options?: SemanticClickOptions
+): Promise<{ success: boolean; message: string; state: RealBrowserState }> {
+  return runtime.enqueueBrowserOp(() => clickVisualUnsafe(runtime, text, hintX, hintY, options));
 }
 
 // Realistic human mouse click for user canvas interactions (solves bot check clicks & focuses input fields)

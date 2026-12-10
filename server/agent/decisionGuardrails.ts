@@ -34,6 +34,62 @@ const ACTIVE_BROWSER_ACTIONS = new Set([
   'request_screenshot',
 ]);
 
+export function buildSemanticRepeatKey(action: any, preTree: string = ''): string | undefined {
+  const type = String(action?.type || '').toLowerCase().trim();
+  if (
+    !type ||
+    type === 'wait' ||
+    type === 'finish' ||
+    type === 'scroll' ||
+    type === 'scroll_to_text' ||
+    type === 'request_screenshot' ||
+    type === 'zoom_inspect'
+  ) {
+    return undefined;
+  }
+  if (type === 'navigate' || type === 'open_tab') {
+    return `${type}:${String(action?.url || action?.target || '').trim().toLowerCase().slice(0, 90)}`;
+  }
+  if (type === 'click_visual') {
+    const labelPart = String(action?.text || action?.target || '').trim().toLowerCase().slice(0, 50);
+    const rolePart = action?.role ? `:role=${String(action.role).trim().toLowerCase()}` : '';
+    const regPart = action?.region && action.region !== 'any' ? `:reg=${String(action.region).trim().toLowerCase()}` : '';
+    return `click_visual:${labelPart}${rolePart}${regPart}`;
+  }
+  if (type === 'click_at' || type === 'hover_at') {
+    if (typeof action?.x === 'number' && typeof action?.y === 'number') {
+      return `${type}:${Math.round(action.x)},${Math.round(action.y)}`;
+    }
+    return `${type}:unknown`;
+  }
+  if (type === 'press_key') {
+    return `press_key:${String(action?.key || '').trim().toLowerCase()}:${String(action?.target || 'focused').trim().toLowerCase()}`;
+  }
+  if (type === 'switch_tab' || type === 'close_tab') {
+    return `${type}:${String(action?.tab_id || action?.target || 'missing').trim().toLowerCase()}`;
+  }
+
+  const targetId = typeof action?.target === 'string' ? action.target.trim().toLowerCase() : '';
+  const preSnapNode = targetId && preTree ? parseAxtSnapshot(preTree).byId.get(targetId) : undefined;
+  const fallbackTextIdentity = !targetId && action?.text
+    ? `${action?.role ? `${String(action.role).trim().toLowerCase()}:` : ''}"${String(action.text).toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 40)}"${action?.region && action.region !== 'any' ? `:${action.region}` : ''}`
+    : '';
+  const targetIdentity = preSnapNode?.name
+    ? `${preSnapNode.role}:"${preSnapNode.name.toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 40)}"`
+    : fallbackTextIdentity || targetId || 'focused';
+
+  if (type === 'type') {
+    return `type:${targetIdentity}:${String(action?.value ?? '').trim().slice(0, 32)}`;
+  }
+  if (type === 'select_option') {
+    return `select_option:${targetIdentity}:${String(action?.value ?? action?.text ?? '').trim().toLowerCase().slice(0, 32)}`;
+  }
+  if (type === 'paste_data') {
+    return `paste_data:${targetIdentity}:${String(action?.value ?? action?.text ?? '').trim().slice(0, 32)}`;
+  }
+  return `${type}:${targetIdentity}`;
+}
+
 export function normalizeAgentDecision(input: {
   llmResult: { parsed?: any; rawText?: string };
   active_task: any;
@@ -41,12 +97,25 @@ export function normalizeAgentDecision(input: {
   incomingMemoryState: NormalizedAgentMemoryResult;
   visionAvailable: boolean;
   hasScreenshot: boolean;
+  myself?: boolean;
+  preAccessibilityTree?: string;
+  currentUrl?: string;
 }): {
   decision: any;
   actionTypeFinal: string;
   isRequestScreenshotAction: boolean;
 } {
-  const { llmResult, active_task, agent_memory, incomingMemoryState, visionAvailable, hasScreenshot } = input;
+  const {
+    llmResult,
+    active_task,
+    agent_memory,
+    incomingMemoryState,
+    visionAvailable,
+    hasScreenshot,
+    myself = true,
+    preAccessibilityTree = '',
+    currentUrl = '',
+  } = input;
 
   let decision: any;
   try {
@@ -236,6 +305,50 @@ export function normalizeAgentDecision(input: {
   }
 
   const actionTypeFinal = isZoomDisabledAction ? 'wait' : String(decision.action?.type || '').toLowerCase();
+
+  const semanticRepeatKey = buildSemanticRepeatKey(decision.action, preAccessibilityTree);
+  const sameUrlAsLast =
+    !active_task?.last_url ||
+    !currentUrl ||
+    String(active_task.last_url) === String(currentUrl);
+  const prevRepeatKey = typeof active_task?.consecutive_same_action_key === 'string'
+    ? active_task.consecutive_same_action_key
+    : '';
+  const prevRepeatCount = Number(active_task?.consecutive_same_action_count || 0);
+
+  if (
+    myself !== false &&
+    semanticRepeatKey &&
+    sameUrlAsLast &&
+    prevRepeatKey === semanticRepeatKey &&
+    prevRepeatCount >= 2
+  ) {
+    const repeatedDesc = decision.action?.summary
+      ? `${actionTypeFinal} (${String(decision.action.summary).slice(0, 80)})`
+      : `${actionTypeFinal}${decision.action?.target ? ` ${decision.action.target}` : ''}`;
+    decision.action = {
+      type: 'wait',
+      summary: `Paused after repeating ${actionTypeFinal} 3 times without progress`,
+    };
+    decision.task_status = 'pause';
+    decision.should_call_myself = false;
+    decision.agent_text = `Paused: attempted "${repeatedDesc}" 3 times in a row on this page without advancing. Inspect the live viewport or reply with guidance to continue.`;
+    if (decision.task) {
+      decision.task.status = 'pause';
+      decision.task.repeat_breaker_tripped = true;
+      decision.task.consecutive_same_action_key = semanticRepeatKey;
+      decision.task.consecutive_same_action_count = prevRepeatCount + 1;
+      decision.task.include_screenshot_next = false;
+      decision.task.pending_zoom_image = undefined;
+      decision.task.pending_zoom_label = undefined;
+    }
+    return { decision, actionTypeFinal: 'wait', isRequestScreenshotAction: false };
+  }
+
+  if (decision.task) {
+    decision.task.repeat_breaker_tripped = false;
+  }
+
   return { decision, actionTypeFinal, isRequestScreenshotAction };
 }
 
@@ -248,7 +361,9 @@ export function buildBrainActionKey(action: any, preTree: string): string | unde
     : '';
 
   if (action?.type === 'click_visual' && (action?.text || action?.target)) {
-    return `click_visual:${String(action.text || action.target).toLowerCase().trim().slice(0, 40)}`;
+    const rolePart = action?.role ? `:role=${String(action.role).toLowerCase().trim()}` : '';
+    const regPart = action?.region && action.region !== 'any' ? `:reg=${String(action.region).toLowerCase().trim()}` : '';
+    return `click_visual:${String(action.text || action.target).toLowerCase().trim().slice(0, 40)}${rolePart}${regPart}`;
   }
   if (action?.type === 'click_at' && typeof action?.x === 'number' && typeof action?.y === 'number') {
     return `click_at:${Math.round(action.x)},${Math.round(action.y)}`;
@@ -313,6 +428,11 @@ export function buildBrainActionKey(action: any, preTree: string): string | unde
   }
   if (action?.type === 'type' && action?.target) {
     return `type:${action.target}${semanticTargetSuffix}:${String(action.value || '').slice(0, 24)}`;
+  }
+  if (action?.type === 'click' && !action?.target && action?.text) {
+    const rolePart = action?.role ? `:role=${String(action.role).toLowerCase().trim()}` : '';
+    const regPart = action?.region && action.region !== 'any' ? `:reg=${String(action.region).toLowerCase().trim()}` : '';
+    return `click:text="${String(action.text).toLowerCase().trim().slice(0, 36)}"${rolePart}${regPart}`;
   }
   if (action?.type && action?.target) {
     return `${action.type}:${action.target}${semanticTargetSuffix}`;
@@ -551,6 +671,32 @@ export function updateTaskProgressAndCaptureFailedRoutes(input: {
   }
   if (actionTypeFinal === 'hover_at' && execOutcome.executionResult?.tooltipAppeared && visionAvailable) {
     decision.task.include_screenshot_next = true;
+  }
+
+  const semanticKeyNow = buildSemanticRepeatKey(decision.action, preTreeBrain);
+  if (decision.task.repeat_breaker_tripped) {
+    decision.task.status = 'pause';
+    decision.task.last_action_failed = false;
+    decision.task.stagnant_count = nextStagnantCount;
+    decision.task.consecutive_scrolls = nextConsecutiveScrolls;
+    decision.task.last_url = postUrlBrain;
+    decision.task.last_path_key = postPathKeyBrain;
+    decision.task.turns_on_same_path = nextSamePathTurns;
+    decision.task.last_action_key = brainActionKey;
+    decision.task.attempted_action_keys = nextAttemptedBrain;
+    return;
+  }
+
+  if (urlMovedOrTabChanged || !semanticKeyNow) {
+    decision.task.consecutive_same_action_key = undefined;
+    decision.task.consecutive_same_action_count = 0;
+  } else if (active_task?.consecutive_same_action_key === semanticKeyNow) {
+    decision.task.consecutive_same_action_key = semanticKeyNow;
+    decision.task.consecutive_same_action_count =
+      Math.max(1, Number(active_task?.consecutive_same_action_count || 1)) + 1;
+  } else {
+    decision.task.consecutive_same_action_key = semanticKeyNow;
+    decision.task.consecutive_same_action_count = 1;
   }
 
   decision.task.stagnant_count = nextStagnantCount;

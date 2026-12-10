@@ -591,22 +591,30 @@ class ChromiumManager {
 
     // Rare closed-Shadow-DOM automatic safety fallback -> full CDP Accessibility Tree (capped at 500ms)
     if (fast.suspectedClosedShadow) {
+      const legacyAbort = new AbortController();
+      let legacyTimer: NodeJS.Timeout | null = null;
       const legacyAx = await Promise.race([
-        extractNativeAccessibilityTree(this.runtime, page),
-        new Promise<{
-          accessibilityTree: string;
-          elementCount: number;
-          offscreenElements: { aboveCount: number; belowCount: number; aboveSamples: string[]; belowSamples: string[] };
-          hasCanvas: boolean;
-          hasWorkspaceCanvas?: boolean;
-        } | null>((resolve) => setTimeout(() => resolve(null), 500)),
-      ]);
-      if (legacyAx) {
+        extractNativeAccessibilityTree(this.runtime, page, { signal: legacyAbort.signal }),
+        new Promise<null>((resolve) => {
+          legacyTimer = setTimeout(() => {
+            legacyAbort.abort();
+            resolve(null);
+          }, 500);
+        }),
+      ]).finally(() => {
+        if (legacyTimer) clearTimeout(legacyTimer);
+      });
+      if (
+        legacyAx &&
+        (legacyAx.elementCount > 0 || legacyAx.accessibilityTree.trim().length > fast.accessibilityTree.trim().length)
+      ) {
         accessibilityTree = legacyAx.accessibilityTree;
         elementCount = legacyAx.elementCount;
         offscreenElements = legacyAx.offscreenElements;
         hasCanvas = legacyAx.hasCanvas;
         hasWorkspaceCanvas = Boolean(legacyAx.hasWorkspaceCanvas);
+      } else if (!legacyAx) {
+        legacyAbort.abort();
       }
 
       try {
@@ -763,8 +771,11 @@ class ChromiumManager {
                   })
                   .catch(() => null);
 
+                const hasUsableCachedAxt =
+                  snap.state.elementCount > 0 && snap.state.accessibilityTree.trim().length > 0;
                 const isCacheValid = Boolean(
-                  live &&
+                  hasUsableCachedAxt &&
+                    live &&
                     live.majorEpoch > 0 &&
                     live.majorEpoch === snap.majorEpoch &&
                     Math.abs(live.pageScrollY - snap.scrollY) <= 4 &&
@@ -867,7 +878,15 @@ class ChromiumManager {
     return navigationOps.closeTab(this.runtime, tabId, options);
   }
 
-  public click(target: string, options?: { skipScreenshot?: boolean }) {
+  public click(
+    target: string,
+    options?: {
+      skipScreenshot?: boolean;
+      text?: string;
+      role?: string;
+      region?: 'overlay' | 'modal' | 'sidebar' | 'main' | 'any';
+    }
+  ) {
     return pointerActions.click(this.runtime, target, options);
   }
 
@@ -875,7 +894,16 @@ class ChromiumManager {
     return pointerActions.clickAt(this.runtime, x, y, options);
   }
 
-  public clickVisual(text: string, hintX?: number, hintY?: number, options?: { skipScreenshot?: boolean }) {
+  public clickVisual(
+    text: string,
+    hintX?: number,
+    hintY?: number,
+    options?: {
+      skipScreenshot?: boolean;
+      role?: string;
+      region?: 'overlay' | 'modal' | 'sidebar' | 'main' | 'any';
+    }
+  ) {
     return pointerActions.clickVisual(this.runtime, text, hintX, hintY, options);
   }
 

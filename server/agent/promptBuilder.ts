@@ -107,9 +107,9 @@ ${
      c) **COMPLETE ('should_call_myself': false, 'task_status': 'stop', 'action.type': 'finish')**: Use ONLY after ALL requested research, form setup, or creation steps are verified complete in the real browser, delivering the final answer in 'agent_text'.
 
 ### BROWSER ACTIONS:
-- click [PRIMARY] / right_click / hover: target = "el-17" (ALWAYS use 'click' directly when the control is already in [COMPACT ACCESSIBILITY TREE]; reserve 'hover' for hover-open nav submenus or React hover-mounted row buttons like Notion "OPEN" that only mount into the DOM after hovering the row)
+- click [PRIMARY] / right_click / hover: target = "el-17" (ALWAYS use 'click' directly when the control is already in [COMPACT ACCESSIBILITY TREE], including open menus/popovers listed at the top under [open_overlay]; reserve 'hover' for hover-open nav submenus or React hover-mounted row buttons like Notion "OPEN" that only mount into the DOM after hovering the row)
 - double_click: target = "el-17" OR x = number, y = number (enters inline edit mode on cells, rows, titles, or canvas text boxes)
-- click_visual [SECONDARY]: text = "Apply" (exact visible label text — NEVER an "el-X" ID!), optional x = number, y = number (1280x800 viewport coords to disambiguate duplicates; scans main DOM + Shadow DOM + ALL iframes)
+- click_visual [SECONDARY]: text = "Apply" (exact visible label text — NEVER an "el-X" ID!), optional role = "menuitem" | "button" | "option" | "tab" | "link" | "checkbox", optional region = "overlay" | "modal" | "sidebar" | "main" | "any" (use "overlay" for open dropdowns/popovers or "sidebar" for left nav rails to avoid duplicate matches), optional x = number, y = number (1280x800 viewport coords tie-breaker; scans main DOM + Shadow DOM + portals + ALL iframes)
 - click_at [SECONDARY]: x = number, y = number (1280x800 viewport coordinates with magnetic DOM-snap for icon-only buttons, unlabeled controls, or <canvas>)
 - hover_at: x = number, y = number (probes a viewport/canvas coordinate to reveal chart/diagram tooltips and inspect cursor interactivity)
 - type: target = "el-17" (OPTIONAL — omit 'target' to type straight into the currently focused cell/editor trap after clicking a grid/canvas), value = string (supports '\\t' for Tab and '\\n' for Enter), submit = true/false, clear = true/false (default true when target is given, false when target is omitted)
@@ -377,12 +377,19 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
     prevConsecutiveScrolls >= 2
       ? `\n[SCROLL NOT ADVANCING TASK — ${prevConsecutiveScrolls} CONSECUTIVE SCROLLS]:\nYou have scrolled ${prevConsecutiveScrolls} turns in a row without opening/selecting a target or advancing. STOP blind scrolling/scroll_to_text! Interact directly with visible results/links now, refine via the searchbar, or record this route in 'agent_memory.failed_routes' and PIVOT to a better site.\n`
       : '';
-  const routePivotBanner =
-    prevStagnantCount >= 2
-      ? `\n[ROUTE PIVOT ALERT — ${prevStagnantCount} CONSECUTIVE TURNS WITHOUT PROGRESS ON THIS PAGE]:\nYour recent actions on this URL did not advance the task. Do NOT keep retrying or scrolling blindly here. Immediately PIVOT ROUTE: record this site/route in 'agent_memory.failed_routes' and navigate/open_tab to a DIFFERENT website/source or change your approach, or pause ('wait') only if human intervention on this exact gate is strictly required.\n`
-      : '';
   const uiProfile = (currentLiveState as any)?.uiProfile as UiProfile | undefined;
   const isWorkspaceMode = Boolean(uiProfile && uiProfile.mode !== 'STANDARD_DOM');
+  const repeatStreakCount = myself ? Number(active_task?.consecutive_same_action_count || 0) : 0;
+  const repeatWarningBanner =
+    repeatStreakCount >= 2 && active_task?.consecutive_same_action_key
+      ? `\n[REPEAT-ACTION CIRCUIT BREAKER ARMED (${repeatStreakCount}x)]:\nYou have already executed "${active_task.consecutive_same_action_key}" ${repeatStreakCount} times in a row on this URL. Picking it again will automatically PAUSE the task. Choose a DIFFERENT control, check open overlays/menus at the top of [COMPACT ACCESSIBILITY TREE], use a keyboard shortcut (Enter/Escape/Tab), or pause ('wait') cleanly.\n`
+      : '';
+  const routePivotBanner =
+    prevStagnantCount >= 2
+      ? isWorkspaceMode
+        ? `\n[WORKSPACE STRATEGY RESET — ${prevStagnantCount} CONSECUTIVE TURNS WITHOUT PROGRESS]:\nYour recent steps on this screen did not advance the task. Do NOT keep repeating the same click/type and do NOT abandon this workspace app. Try an alternate UI control, keyboard shortcut (e.g. Control+k / Enter / Escape), click_visual on visible text, or pause ('wait') if human assistance is needed.\n`
+        : `\n[ROUTE PIVOT ALERT — ${prevStagnantCount} CONSECUTIVE TURNS WITHOUT PROGRESS ON THIS PAGE]:\nYour recent actions on this URL did not advance the task. Do NOT keep retrying or scrolling blindly here. Immediately PIVOT ROUTE: record this site/route in 'agent_memory.failed_routes' and navigate/open_tab to a DIFFERENT website/source or change your approach, or pause ('wait') only if human intervention on this exact gate is strictly required.\n`
+      : '';
   const hasWorkspaceCanvasPrompt = Boolean((currentLiveState as any)?.hasWorkspaceCanvas);
   const samePathSpinBanner =
     prevSamePathTurns >= 6 && !hasWorkspaceCanvasPrompt && !isWorkspaceMode
@@ -505,7 +512,7 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
 [timestamp]: ${timestamp}
 [user_prompt]: ${user_prompt || '(None - autonomous step)'}
 [SCREENSHOT STATUS]: ${screenshotStatusLine}
-${lastOutcomeBanner}${lastErrorBanner}${workspacePlaybookBanner}${gridBatchNudgeBanner}${overVerifyNudgeBanner}${failedBanner}${scrollWasteBanner}${routePivotBanner}${samePathSpinBanner}${failedRoutesBanner}
+${lastOutcomeBanner}${lastErrorBanner}${workspacePlaybookBanner}${gridBatchNudgeBanner}${overVerifyNudgeBanner}${repeatWarningBanner}${failedBanner}${scrollWasteBanner}${routePivotBanner}${samePathSpinBanner}${failedRoutesBanner}
 [REAL BROWSER STATE]:
 - Total Open Tabs: ${tabsList.length}
 - Active Tab: ${activeTabSummary}
@@ -590,6 +597,17 @@ export function buildAgentResponseSchema(nativeReasoningActive: boolean) {
       text: {
         type: 'string',
         description: 'Visible label/text for secondary click_visual (e.g. "Continue" — never el-X) OR query text for scroll_to_text',
+      },
+      role: {
+        type: 'string',
+        description:
+          'Optional semantic ARIA/HTML role filter for click_visual or fallback click (e.g. "menuitem", "option", "button", "tab", "link", "checkbox", "textbox")',
+      },
+      region: {
+        type: 'string',
+        enum: ['overlay', 'modal', 'sidebar', 'main', 'any'],
+        description:
+          'Optional viewport region scope for click_visual or fallback click ("overlay" for active menus/popovers/dropdowns, "modal" for dialogs, "sidebar" for nav rails, "main" for main workspace, default "any")',
       },
       x: {
         type: 'number',

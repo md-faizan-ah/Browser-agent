@@ -2,9 +2,97 @@ import type { Page } from 'patchright';
 import type { ChromiumRuntime } from './types.ts';
 import { isNoisyAdFrameUrl } from './runtimeUtils.ts';
 
+const AX_IGNORED_SUBTREE_REASONS = new Set([
+  'notRendered',
+  'ariaHiddenSubtree',
+  'ariaHiddenElement',
+  'inertSubtree',
+  'hiddenElement',
+  'notVisible',
+]);
+
+const AX_MODAL_ROLES = new Set(['dialog', 'alertdialog', 'menu', 'listbox']);
+
+function getAxNodeProp(node: any, name: string): any {
+  if (!Array.isArray(node?.properties)) return undefined;
+  const p = node.properties.find((prop: any) => prop?.name === name);
+  return p?.value?.value;
+}
+
+function isAxNodeHiddenOrIgnored(node: any): boolean {
+  if (getAxNodeProp(node, 'hidden') === true) return true;
+  if (!node?.ignored) return false;
+  if (Array.isArray(node?.ignoredReasons)) {
+    return node.ignoredReasons.some((r: any) => AX_IGNORED_SUBTREE_REASONS.has(r?.name));
+  }
+  return false;
+}
+
+export function findPriorityOverlayRootIds(nodes: any[]): string[] {
+  if (!Array.isArray(nodes) || nodes.length === 0) return [];
+  const nodeById = new Map<string, any>();
+  const parentById = new Map<string, string>();
+  for (const n of nodes) {
+    if (!n?.nodeId) continue;
+    nodeById.set(n.nodeId, n);
+    if (Array.isArray(n.childIds)) {
+      for (const cid of n.childIds) {
+        if (cid && !parentById.has(cid)) parentById.set(cid, n.nodeId);
+      }
+    }
+  }
+
+  const isOverlayCandidate = (node: any): boolean => {
+    const roleLower = String(node?.role?.value || '').trim().toLowerCase();
+    return AX_MODAL_ROLES.has(roleLower) || getAxNodeProp(node, 'modal') === true;
+  };
+
+  const hasVisibleDescendantContent = (nodeId: string, maxDepth: number = 6, seen = new Set<string>()): boolean => {
+    if (maxDepth <= 0 || seen.has(nodeId)) return false;
+    seen.add(nodeId);
+    const n = nodeById.get(nodeId);
+    if (!n || !Array.isArray(n.childIds)) return false;
+    for (const cid of n.childIds) {
+      const child = nodeById.get(cid);
+      if (!child || isAxNodeHiddenOrIgnored(child)) continue;
+      const r = String(child?.role?.value || '').trim().toLowerCase();
+      const name = String(child?.name?.value || '').trim();
+      if (!child.ignored && r !== 'inlinetextbox' && r !== 'linebreak' && (name.length > 0 || r !== 'generic')) {
+        return true;
+      }
+      if (hasVisibleDescendantContent(cid, maxDepth - 1, seen)) return true;
+    }
+    return false;
+  };
+
+  const overlayRoots: string[] = [];
+  for (const n of nodes) {
+    if (!n?.nodeId || isAxNodeHiddenOrIgnored(n) || !isOverlayCandidate(n)) continue;
+    let blockedByAncestor = false;
+    let curId = parentById.get(n.nodeId);
+    let hops = 0;
+    while (curId && hops < 60) {
+      hops++;
+      const anc = nodeById.get(curId);
+      if (!anc) break;
+      if (isAxNodeHiddenOrIgnored(anc) || isOverlayCandidate(anc)) {
+        blockedByAncestor = true;
+        break;
+      }
+      curId = parentById.get(curId);
+    }
+    if (blockedByAncestor) continue;
+    if (hasVisibleDescendantContent(n.nodeId)) {
+      overlayRoots.push(n.nodeId);
+    }
+  }
+  return overlayRoots;
+}
+
 export async function extractNativeAccessibilityTree(
   runtime: ChromiumRuntime,
-  page: Page
+  page: Page,
+  options?: { signal?: AbortSignal }
 ): Promise<{
   accessibilityTree: string;
   elementCount: number;
@@ -17,8 +105,9 @@ export async function extractNativeAccessibilityTree(
   hasCanvas: boolean;
   hasWorkspaceCanvas: boolean;
 }> {
-  runtime.axTargetMap.clear();
-  runtime.linkMap.clear();
+  const signal = options?.signal;
+  const localAxTargetMap = new Map<string, any>();
+  const localLinkMap = new Map<string, string>();
 
   let cdp: any;
   let mainAxRes: any;
@@ -67,15 +156,6 @@ export async function extractNativeAccessibilityTree(
     );
   } catch {}
 
-  const IGNORED_SUBTREE_REASONS = new Set([
-    'notRendered',
-    'ariaHiddenSubtree',
-    'ariaHiddenElement',
-    'inertSubtree',
-    'hiddenElement',
-    'notVisible',
-  ]);
-
   const INTERACTIVE_ROLES = new Set([
     'button',
     'link',
@@ -97,14 +177,16 @@ export async function extractNativeAccessibilityTree(
     'disclosuretriangle',
   ]);
 
-  const MODAL_ROLES = new Set(['dialog', 'alertdialog', 'menu', 'listbox']);
+  const MODAL_ROLES = AX_MODAL_ROLES;
   const LANDMARK_ROLES = new Set(['navigation', 'main', 'form', 'alert', 'status']);
 
-  const getProp = (node: any, name: string): any => {
-    if (!Array.isArray(node?.properties)) return undefined;
-    const p = node.properties.find((prop: any) => prop?.name === name);
-    return p?.value?.value;
-  };
+  const PORTAL_OVERLAY_SELECTOR =
+    '[role="dialog"], [role="alertdialog"], [aria-modal="true"], [role="menu"], [role="listbox"], ' +
+    '[data-floating-ui-portal], [data-radix-popper-content-wrapper], [data-ds--portal], ' +
+    '.atlaskit-portal, .atlaskit-portal-container, .notion-overlay-container, ' +
+    '.MuiPopover-root, .MuiMenu-root, .ant-popover, .ant-dropdown, .tippy-box';
+
+  const getProp = getAxNodeProp;
 
   const sanitizeText = (raw: any, maxLen: number): string => {
     if (raw === undefined || raw === null) return '';
@@ -116,14 +198,7 @@ export async function extractNativeAccessibilityTree(
       .slice(0, maxLen);
   };
 
-  const isHiddenIgnored = (node: any): boolean => {
-    if (getProp(node, 'hidden') === true) return true;
-    if (!node?.ignored) return false;
-    if (Array.isArray(node?.ignoredReasons)) {
-      return node.ignoredReasons.some((r: any) => IGNORED_SUBTREE_REASONS.has(r?.name));
-    }
-    return false;
-  };
+  const isHiddenIgnored = isAxNodeHiddenOrIgnored;
 
   const lines: string[] = [];
   let interactiveCounter = 0;
@@ -258,7 +333,8 @@ export async function extractNativeAccessibilityTree(
     insideModal: boolean,
     suppressedText: string,
     frameOffX: number = 0,
-    frameOffY: number = 0
+    frameOffY: number = 0,
+    prioritizeOverlays: boolean = false
   ): Promise<void> => {
     if (!Array.isArray(nodes) || nodes.length === 0) return;
     if (lines.length >= MAX_TEMP_AX_LINES) return;
@@ -403,7 +479,7 @@ export async function extractNativeAccessibilityTree(
       if (isInteractiveCandidate) {
         const id = `el-${++interactiveCounter}`;
         const linkUrl = getProp(node, 'url');
-        runtime.axTargetMap.set(id, {
+        localAxTargetMap.set(id, {
           backendDOMNodeId: node.backendDOMNodeId,
           role: effectiveRole,
           name: safeName,
@@ -413,7 +489,7 @@ export async function extractNativeAccessibilityTree(
           frameOffY,
         });
         if (typeof linkUrl === 'string' && linkUrl.startsWith('http')) {
-          runtime.linkMap.set(id, linkUrl);
+          localLinkMap.set(id, linkUrl);
         }
 
         const extras: string[] = [];
@@ -494,13 +570,21 @@ export async function extractNativeAccessibilityTree(
       }
     };
 
+    if (prioritizeOverlays) {
+      const overlayRootIds = findPriorityOverlayRootIds(nodes);
+      for (const oid of overlayRootIds) {
+        if (lines.length >= MAX_TEMP_AX_LINES || interactiveCounter >= MAX_TEMP_INTERACTIVE) break;
+        await visit(oid, depth, true, suppressedText);
+      }
+    }
+
     if (root?.nodeId) {
       await visit(root.nodeId, depth, insideModal, suppressedText);
     }
   };
 
   if (Array.isArray(mainAxRes?.nodes)) {
-    await walkAxNodes(mainAxRes.nodes, 0, false, '', 0, 0);
+    await walkAxNodes(mainAxRes.nodes, 0, false, '', 0, 0, true);
   }
 
   // Exact per-node CDP visibility, active-modal & occlusion resolution (eliminates string-lookup poisoning)
@@ -541,7 +625,7 @@ export async function extractNativeAccessibilityTree(
     }
 
     const applyCheckOutcome = (id: string, lineIndex: number, v: any) => {
-      const entry = runtime.axTargetMap.get(id);
+      const entry = localAxTargetMap.get(id);
       if (v?.visible && typeof v.x === 'number' && typeof v.y === 'number') {
         if (entry) {
           entry.fallbackPoint = { x: v.x, y: v.y };
@@ -889,8 +973,8 @@ export async function extractNativeAccessibilityTree(
       const elLabel = m[2].trim().toLowerCase();
       const isVisibleInViewport = line.includes(' @ (');
       if (!isVisibleInViewport) {
-        runtime.axTargetMap.delete(elId);
-        runtime.linkMap.delete(elId);
+        localAxTargetMap.delete(elId);
+        localLinkMap.delete(elId);
         continue;
       }
       if (elLabel) keptNativeNames.add(elLabel);
@@ -911,21 +995,46 @@ export async function extractNativeAccessibilityTree(
   }
 
   // Mid-way AXT Augmentation: scan visible, unoccluded DOM + Shadow DOM + visible child iframes
-  // strictly for interactive widgets omitted from CDP AX (custom divs with cursor:pointer / <canvas>)
-  let domClickables: Array<{ role: string; label: string; x: number; y: number; area: number; priority: number }> = [];
-  try {
+  // strictly for interactive widgets omitted from CDP AX (custom divs with cursor:pointer, floating portals, or <canvas>)
+  let domClickables: Array<{
+    role: string;
+    label: string;
+    x: number;
+    y: number;
+    area: number;
+    priority: number;
+    inOverlay?: boolean;
+  }> = [];
+  if (!signal?.aborted) {
+    try {
     const allFrames = page.frames();
-    const collectedDom: Array<{ role: string; label: string; x: number; y: number; area: number; priority: number }> = [];
+    const collectedDom: Array<{
+      role: string;
+      label: string;
+      x: number;
+      y: number;
+      area: number;
+      priority: number;
+      inOverlay?: boolean;
+    }> = [];
 
     const scanFrameDomClickables = async (frame: any, offsetX: number, offsetY: number) => {
       const evalPromise = frame
         .evaluate(
-          ({ offX, offY }: { offX: number; offY: number }) => {
+          ({ offX, offY, portalSel }: { offX: number; offY: number; portalSel: string }) => {
             const vw = 1280;
             const vh = 800;
             const docVw = window.innerWidth || vw;
             const docVh = window.innerHeight || vh;
-            const results: Array<{ role: string; label: string; x: number; y: number; area: number; priority: number }> = [];
+            const results: Array<{
+              role: string;
+              label: string;
+              x: number;
+              y: number;
+              area: number;
+              priority: number;
+              inOverlay?: boolean;
+            }> = [];
             const seenCenters: Array<{ x: number; y: number; label: string; priority: number }> = [];
 
             const SKIP_DOM_TAGS: Record<string, number> = {
@@ -983,7 +1092,8 @@ export async function extractNativeAccessibilityTree(
             if (document.body) roots.push(document);
             const ancVisibleCache = new WeakMap<Element, boolean>();
             const ancAriaHiddenCache = new WeakMap<Element, boolean>();
-            const isHiddenAttrAnc = (elem: Element): boolean => {
+            const domFn: any = {};
+            domFn.isHiddenAttrAnc = (elem: Element): boolean => {
               let c: Element | null = elem;
               const chain: Element[] = [];
               let hit = false;
@@ -1042,13 +1152,9 @@ export async function extractNativeAccessibilityTree(
                 const isHugeWrapper = !isCanvas && !isEditableEl && rect.width > vw * 0.85 && rect.height > vh * 0.7;
                 if (isHugeWrapper) continue;
 
-                if (isHiddenAttrAnc(el)) continue;
+                if (domFn.isHiddenAttrAnc(el)) continue;
                 if (activeModal && !activeModal.contains(el)) {
-                  if (
-                    !el.closest(
-                      '[role="dialog"], [aria-modal="true"], [role="menu"], [role="listbox"], .notion-overlay-container, [data-radix-popper-content-wrapper], [data-floating-ui-portal], .MuiPopover-root, .ant-popover, .tippy-box'
-                    )
-                  ) {
+                  if (!el.closest(portalSel)) {
                     continue;
                   }
                 }
@@ -1065,7 +1171,14 @@ export async function extractNativeAccessibilityTree(
                   !el.querySelector('button, a, [role="button"]');
                 const isCustomBtn = tag.includes('button') || tag.endsWith('-btn');
                 const hasClickAttr =
-                  el.hasAttribute('onclick') || roleAttr === 'button' || roleAttr === 'tab' || roleAttr === 'menuitem';
+                  el.hasAttribute('onclick') ||
+                  roleAttr === 'button' ||
+                  roleAttr === 'tab' ||
+                  roleAttr === 'menuitem' ||
+                  roleAttr === 'menuitemcheckbox' ||
+                  roleAttr === 'menuitemradio' ||
+                  roleAttr === 'option' ||
+                  roleAttr === 'treeitem';
                 const hasPointer = cs.cursor === 'pointer';
                 const isEditableInput = isEditableEl && !isSubmitBtn;
                 const isButtonLike = tag === 'button' || roleAttr === 'button' || isSubmitBtn || isCustomBtn || hasClickAttr || hasBtnClass;
@@ -1166,16 +1279,32 @@ export async function extractNativeAccessibilityTree(
                   }
                   if (!isUnoccluded) continue;
 
+                  const inOverlay = Boolean(el.closest(portalSel));
                   const cx = Math.max(1, Math.min(vw - 1, Math.round(lx + offX)));
                   const cy = Math.max(1, Math.min(vh - 1, Math.round(ly + offY)));
                   const role = isCanvas
                     ? 'canvas'
                     : isEditableInput
                       ? roleAttr || (tag === 'select' ? 'combobox' : 'textbox')
-                      : isLinkLike && !isButtonLike
-                        ? 'link'
-                        : 'button';
-                  const priority = isEditableInput || isButtonLike ? 3 : isLinkLike ? 2 : isCanvas ? 0 : 1;
+                      : roleAttr === 'menuitem' ||
+                          roleAttr === 'menuitemcheckbox' ||
+                          roleAttr === 'menuitemradio' ||
+                          roleAttr === 'option'
+                        ? roleAttr === 'option'
+                          ? 'option'
+                          : 'menuitem'
+                        : isLinkLike && !isButtonLike
+                          ? 'link'
+                          : 'button';
+                  const priority = inOverlay
+                    ? 4
+                    : isEditableInput || isButtonLike
+                      ? 3
+                      : isLinkLike
+                        ? 2
+                        : isCanvas
+                          ? 0
+                          : 1;
 
                   let existingIdx = -1;
                   for (let sIdx = 0; sIdx < seenCenters.length; sIdx++) {
@@ -1193,6 +1322,7 @@ export async function extractNativeAccessibilityTree(
                       y: cy,
                       area: Math.round(rect.width * rect.height),
                       priority,
+                      inOverlay,
                     });
                   } else if (
                     priority > seenCenters[existingIdx].priority ||
@@ -1206,6 +1336,7 @@ export async function extractNativeAccessibilityTree(
                       y: cy,
                       area: Math.round(rect.width * rect.height),
                       priority,
+                      inOverlay,
                     };
                   }
                 }
@@ -1214,7 +1345,7 @@ export async function extractNativeAccessibilityTree(
 
             return { domClickables: results };
           },
-          { offX: offsetX, offY: offsetY }
+          { offX: offsetX, offY: offsetY, portalSel: PORTAL_OVERLAY_SELECTOR }
         )
         .catch(() => null);
 
@@ -1287,8 +1418,9 @@ export async function extractNativeAccessibilityTree(
       return a.area - b.area;
     });
     domClickables = collectedDom.slice(0, 110);
-  } catch (domErr: any) {
-    console.warn('[Chromium AX] DOM clickability scan warning:', domErr?.message || domErr);
+    } catch (domErr: any) {
+      console.warn('[Chromium AX] DOM clickability scan warning:', domErr?.message || domErr);
+    }
   }
 
   if (domClickables.length > 0) {
@@ -1313,7 +1445,7 @@ export async function extractNativeAccessibilityTree(
         matchedDomIndices.add(domIdx);
         const item = domClickables[domIdx];
         const id = `el-${++interactiveCounter}`;
-        runtime.axTargetMap.set(id, {
+        localAxTargetMap.set(id, {
           role: item.role,
           name: item.label,
           fallbackPoint: { x: item.x, y: item.y },
@@ -1325,7 +1457,7 @@ export async function extractNativeAccessibilityTree(
       }
     }
 
-    // Pass B: Append remaining genuinely visible & non-duplicate viewport buttons, inputs, iframe controls & canvases
+    // Pass B: Promote open floating portal/overlay controls FIRST (never truncated), then append regular extras
     const extrasToAdd = domClickables.filter((item, idx) => {
       if (matchedDomIndices.has(idx)) return false;
       const norm = item.label.toLowerCase();
@@ -1339,16 +1471,40 @@ export async function extractNativeAccessibilityTree(
       return true;
     });
 
-    if (extrasToAdd.length > 0 && lines.length < MAX_LINES) {
+    const overlayExtras = extrasToAdd.filter((item) => item.inOverlay);
+    const regularExtras = extrasToAdd.filter((item) => !item.inOverlay);
+
+    if (overlayExtras.length > 0) {
+      const overlayLinesToPrepend: string[] = ['open_overlay_controls'];
+      for (const item of overlayExtras.slice(0, 40)) {
+        const id = `el-${++interactiveCounter}`;
+        localAxTargetMap.set(id, {
+          role: item.role,
+          name: item.label,
+          fallbackPoint: { x: item.x, y: item.y },
+        });
+        keptNativeNames.add(item.label.toLowerCase());
+        keptNativePoints.push({ x: item.x, y: item.y });
+        overlayLinesToPrepend.push(`  - [${id}] ${item.role} "${item.label}" @ (${item.x}, ${item.y})`);
+      }
+      const combined = [...overlayLinesToPrepend, ...lines];
+      lines.length = 0;
+      totalChars = 0;
+      for (const cl of combined) {
+        if (!pushLine(cl)) break;
+      }
+    }
+
+    if (regularExtras.length > 0 && lines.length < MAX_LINES) {
       let addedHeader = false;
-      for (const item of extrasToAdd.slice(0, 50)) {
+      for (const item of regularExtras.slice(0, 50)) {
         if (lines.length >= MAX_LINES || totalChars >= MAX_CHARS) break;
         if (!addedHeader) {
           pushLine('visual_interactive_elements');
           addedHeader = true;
         }
         const id = `el-${++interactiveCounter}`;
-        runtime.axTargetMap.set(id, {
+        localAxTargetMap.set(id, {
           role: item.role,
           name: item.label,
           fallbackPoint: { x: item.x, y: item.y },
@@ -1360,26 +1516,30 @@ export async function extractNativeAccessibilityTree(
     }
   }
 
-  // Renumber all kept viewport-visible [el-N] targets sequentially (el-1, el-2, ...) and sync maps
-  const oldTargetMap = new Map(runtime.axTargetMap);
-  const oldLinkMap = new Map(runtime.linkMap);
-  runtime.axTargetMap.clear();
-  runtime.linkMap.clear();
+  // Renumber all kept viewport-visible [el-N] targets sequentially (el-1, el-2, ...) and commit atomically unless aborted
   let finalCounter = 0;
+  const finalTargetMap = new Map<string, any>();
+  const finalLinkMap = new Map<string, string>();
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(/^(\s*-\s*)\[(el-\d+)\](\s+.*)$/);
     if (!m) continue;
     const oldId = m[2];
     const newId = `el-${++finalCounter}`;
     lines[i] = `${m[1]}[${newId}]${m[3]}`;
-    const entry = oldTargetMap.get(oldId);
-    if (entry) runtime.axTargetMap.set(newId, entry);
-    const href = oldLinkMap.get(oldId);
-    if (href) runtime.linkMap.set(newId, href);
+    const entry = localAxTargetMap.get(oldId);
+    if (entry) finalTargetMap.set(newId, entry);
+    const href = localLinkMap.get(oldId);
+    if (href) finalLinkMap.set(newId, href);
     if (finalCounter >= MAX_INTERACTIVE) {
       lines.length = i + 1;
       break;
     }
+  }
+  if (!signal?.aborted) {
+    runtime.axTargetMap.clear();
+    runtime.linkMap.clear();
+    for (const [k, v] of finalTargetMap.entries()) runtime.axTargetMap.set(k, v);
+    for (const [k, v] of finalLinkMap.entries()) runtime.linkMap.set(k, v);
   }
   interactiveCounter = finalCounter;
   const hasCanvas = domClickables.some((d) => d.role === 'canvas' && d.area >= 1600);

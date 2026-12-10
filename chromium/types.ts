@@ -106,6 +106,7 @@ export interface AxTargetEntry {
   url?: string;
   frameOffX?: number;
   frameOffY?: number;
+  inOverlay?: boolean;
   fallbackPoint?: { x: number; y: number };
 }
 

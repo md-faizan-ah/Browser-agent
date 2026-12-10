@@ -11,6 +11,7 @@ import type {
   StreamingTurnState,
   TaskStatus,
 } from '../../src/types/browser.ts';
+import { LlmDiagnosticError } from '../../llmProvider.ts';
 import { beginAgentTask } from '../../contracts/management/activity.ts';
 import { getCoreAuthConfig } from '../../contracts/portal/auth.ts';
 import type {
@@ -506,7 +507,10 @@ export class AgentRunManager {
     return this.toPublicSnapshot(run);
   }
 
-  public async resumeRun(rawRunId?: string, target?: RunTarget): Promise<PublicAgentRunSnapshot> {
+  public async resumeRun(
+    rawRunId?: string,
+    target?: RunTarget
+  ): Promise<PublicAgentRunSnapshot> {
     const run = this.getOrCreateRun(rawRunId);
     if (run.status === 'running') {
       return this.toPublicSnapshot(run);
@@ -779,10 +783,16 @@ export class AgentRunManager {
         }
 
         const classified = classifyAgentStepError(err);
+        const userErrorText =
+          err instanceof LlmDiagnosticError &&
+          err.category === 'AUTH_OR_CONFIG_ERROR' &&
+          err.message.includes('GEMINI_API_KEY')
+            ? err.message
+            : classified.friendlyMessage;
         const errMsg: ChatMessage = {
           id: `sys-err-${Date.now()}`,
           sender: 'agent',
-          text: classified.friendlyMessage,
+          text: userErrorText,
           timestamp: new Date().toISOString(),
         };
         run.messages.push(errMsg);
@@ -791,13 +801,13 @@ export class AgentRunManager {
         }
         run.status = 'error';
         run.taskStatus = 'stop';
-        run.lastError = classified.friendlyMessage;
+        run.lastError = userErrorText;
         run.streamingTurn = null;
         run.processingRetryStatus = null;
 
         this.emitReplayable(run, 'error', {
           message: errMsg,
-          error: classified.friendlyMessage,
+          error: userErrorText,
           errorOrigin: classified.errorOrigin,
           errorCategory: classified.errorCategory,
           taskStatus: 'stop',

@@ -715,7 +715,7 @@ export default function StudioWorkbench() {
             </span>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               onClick={() =>
                 handleSwitchTarget(activeTarget === 'extension' ? 'cloud' : 'extension')
@@ -768,41 +768,43 @@ export default function StudioWorkbench() {
           </span>
         </div>
 
-        {/* Center: Clean Engine Segmented Switch */}
-        <div className="flex items-center bg-[#0a0a0b] p-0.5 rounded-lg border border-white/[0.08] shrink-0">
-          <button
-            onClick={() => handleSwitchTarget('cloud')}
-            className={`px-3 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-              activeTarget !== 'extension'
-                ? 'bg-zinc-100 text-zinc-950'
-                : 'text-zinc-400 hover:text-zinc-200'
-            }`}
-          >
-            Chromium
-          </button>
-          <button
-            onClick={() => {
-              if (isExtensionConnected) {
-                handleSwitchTarget('extension');
-              } else {
-                setShowExtensionModal(true);
-              }
-            }}
-            className={`px-3 py-1 rounded-md text-xs font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap ${
-              activeTarget === 'extension'
-                ? 'bg-zinc-100 text-zinc-950'
-                : 'text-zinc-400 hover:text-zinc-200'
-            }`}
-          >
-            <span>Firefox</span>
-            {isExtensionConnected && (
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  activeTarget === 'extension' ? 'bg-emerald-600' : 'bg-emerald-500'
-                }`}
-              />
-            )}
-          </button>
+        {/* Center: Browser Target & Agent Engine Segmented Switches */}
+        <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center bg-[#0a0a0b] p-0.5 rounded-lg border border-white/[0.08]">
+            <button
+              onClick={() => handleSwitchTarget('cloud')}
+              className={`px-3 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                activeTarget !== 'extension'
+                  ? 'bg-zinc-100 text-zinc-950'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              Chromium
+            </button>
+            <button
+              onClick={() => {
+                if (isExtensionConnected) {
+                  handleSwitchTarget('extension');
+                } else {
+                  setShowExtensionModal(true);
+                }
+              }}
+              className={`px-3 py-1 rounded-md text-xs font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap ${
+                activeTarget === 'extension'
+                  ? 'bg-zinc-100 text-zinc-950'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <span>Firefox</span>
+              {isExtensionConnected && (
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    activeTarget === 'extension' ? 'bg-emerald-600' : 'bg-emerald-500'
+                  }`}
+                />
+              )}
+            </button>
+          </div>
         </div>
 
         {/* Right: Quiet Workspace Controls */}
