@@ -360,6 +360,7 @@ export interface CustomLlmSettings {
   supportsReasoning: boolean;
   reasoningMode: ReasoningMode;
   reasoningParamFormat: ReasoningParamFormat;
+  customThoughtEnabled: boolean;
   temperature: number;
   maxTokens: number;
   timeoutMs: number;

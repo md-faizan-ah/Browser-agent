@@ -46,6 +46,10 @@ export function createDefaultCustomSettingsFromEnv(): CustomLlmSettings {
     supportsReasoning: String(process.env.CUSTOM_LLM_SUPPORTS_REASONING || '').toLowerCase() === 'true',
     reasoningMode: 'off',
     reasoningParamFormat: 'auto',
+    customThoughtEnabled:
+      String(process.env.CUSTOM_LLM_THOUGHT_ENABLED || '').toLowerCase() === 'false'
+        ? false
+        : String(process.env.CUSTOM_LLM_SUPPORTS_REASONING || '').toLowerCase() !== 'true',
     temperature: 0.2,
     maxTokens: 2400,
     timeoutMs: 25000,
@@ -90,14 +94,21 @@ export function applyPersistedConfigToSettings(
       if (saved.custom.reasoningParamFormat !== undefined) {
         target.reasoningParamFormat = normalizeReasoningParamFormat(saved.custom.reasoningParamFormat);
       }
+      if (typeof saved.custom.customThoughtEnabled === 'boolean') {
+        target.customThoughtEnabled = saved.custom.customThoughtEnabled;
+      } else {
+        target.customThoughtEnabled = !target.supportsReasoning;
+      }
       if (!target.supportsReasoning) {
         target.reasoningMode = 'off';
+      } else if (target.reasoningMode !== 'off') {
+        target.customThoughtEnabled = false;
       }
       if (typeof saved.custom.temperature === 'number' && Number.isFinite(saved.custom.temperature)) {
         target.temperature = Math.max(0, Math.min(1.5, saved.custom.temperature));
       }
       if (typeof saved.custom.maxTokens === 'number' && Number.isFinite(saved.custom.maxTokens)) {
-        target.maxTokens = Math.max(256, Math.min(8192, Math.round(saved.custom.maxTokens)));
+        target.maxTokens = Math.max(256, Math.min(32768, Math.round(saved.custom.maxTokens)));
       }
       if (typeof saved.custom.timeoutMs === 'number' && Number.isFinite(saved.custom.timeoutMs)) {
         target.timeoutMs = Math.max(3000, Math.min(120000, Math.round(saved.custom.timeoutMs)));
@@ -127,6 +138,7 @@ export function savePersistedCustomSettings(
         supportsReasoning: customSettings.supportsReasoning,
         reasoningMode: customSettings.reasoningMode,
         reasoningParamFormat: customSettings.reasoningParamFormat,
+        customThoughtEnabled: customSettings.customThoughtEnabled,
         temperature: customSettings.temperature,
         maxTokens: customSettings.maxTokens,
         timeoutMs: customSettings.timeoutMs,

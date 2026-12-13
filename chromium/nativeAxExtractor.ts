@@ -493,13 +493,19 @@ export async function extractNativeAccessibilityTree(
         }
 
         const extras: string[] = [];
+        const hasPopup = getProp(node, 'hasPopup') ?? getProp(node, 'haspopup');
         const expanded = getProp(node, 'expanded');
         const selected = getProp(node, 'selected');
         const checked = getProp(node, 'checked');
         const focused = getProp(node, 'focused');
         const disabled = getProp(node, 'disabled');
 
-        if (effectiveRole === 'combobox' && expanded === true) extras.push('expanded: true');
+        if (hasPopup !== undefined && hasPopup !== false && String(hasPopup).toLowerCase() !== 'false') {
+          const hp = String(hasPopup).trim().toLowerCase();
+          if (hp) extras.push(hp === 'true' ? 'haspopup: true' : `haspopup: ${hp}`);
+        }
+        if (expanded === true) extras.push('expanded: true');
+        else if (expanded === false) extras.push('expanded: false');
         if (selected === true) extras.push('selected: true');
         if (checked !== undefined && checked !== 'false' && checked !== false) extras.push(`checked: ${checked}`);
         if (disabled === true) extras.push('disabled: true');

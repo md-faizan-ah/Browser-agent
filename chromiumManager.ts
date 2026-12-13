@@ -29,6 +29,7 @@ import { ScreencastCoordinator } from './chromium/screencast.ts';
 import { ManualInputDispatcher, type ManualInputEvent } from './chromium/manualInput.ts';
 import { extractNativeAccessibilityTree } from './chromium/nativeAxExtractor.ts';
 import { extractFastState } from './chromium/fastStateExtractor.ts';
+import { warmUpAxtIconClassifier } from './chromium/axtIcons/index.ts';
 import * as navigationOps from './chromium/navigation.ts';
 import * as pointerActions from './chromium/actions/pointerActions.ts';
 import * as inputActions from './chromium/actions/inputActions.ts';
@@ -196,6 +197,7 @@ class ChromiumManager {
     this.initPromise = (async () => {
       try {
         console.log('[Patchright Engine] Launching persistent Patchright Chromium engine...');
+        void warmUpAxtIconClassifier();
         cleanStaleProfileLocks(this.userDataDir);
 
         const stealthProfile = getStealthProfile();

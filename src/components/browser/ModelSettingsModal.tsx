@@ -21,6 +21,7 @@ const DEFAULT_CONFIG: LlmPublicConfig = {
     supportsReasoning: false,
     reasoningMode: 'off',
     reasoningParamFormat: 'auto',
+    customThoughtEnabled: true,
     temperature: 0.2,
     maxTokens: 2400,
     timeoutMs: 25000,
@@ -45,6 +46,11 @@ function normalizeLlmConfig(raw?: LlmPublicConfig | null): LlmPublicConfig {
     typeof raw.custom?.visionFallbackEnabled === 'boolean'
       ? raw.custom.visionFallbackEnabled
       : Boolean(visionModel.trim());
+  const customThoughtEnabled = supportsReasoning
+    ? false
+    : typeof raw.custom?.customThoughtEnabled === 'boolean'
+      ? raw.custom.customThoughtEnabled
+      : true;
   return {
     ...DEFAULT_CONFIG,
     ...raw,
@@ -59,6 +65,7 @@ function normalizeLlmConfig(raw?: LlmPublicConfig | null): LlmPublicConfig {
       supportsReasoning,
       reasoningMode: supportsReasoning ? mappedMode : 'off',
       reasoningParamFormat: raw.custom?.reasoningParamFormat || 'auto',
+      customThoughtEnabled,
     },
   };
 }
@@ -70,6 +77,9 @@ export const ModelSettingsModal: React.FC<Props> = ({
   onConfigUpdated,
 }) => {
   const [config, setConfig] = useState<LlmPublicConfig>(() => normalizeLlmConfig(initialConfig));
+  const [maxTokensInput, setMaxTokensInput] = useState<string>(() =>
+    String(normalizeLlmConfig(initialConfig).custom.maxTokens ?? 2400)
+  );
 
   const [isFetching, setIsFetching] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -83,6 +93,31 @@ export const ModelSettingsModal: React.FC<Props> = ({
   } | null>(null);
   const [showGuide, setShowGuide] = useState(false);
 
+  const syncModalConfig = useCallback((next: LlmPublicConfig) => {
+    setConfig(next);
+    setMaxTokensInput(String(next.custom.maxTokens ?? 2400));
+  }, []);
+
+  const buildSanitizedCustom = useCallback(
+    (nextConfig: LlmPublicConfig) => {
+      const trimmedMax = maxTokensInput.trim();
+      const parsedMax = trimmedMax ? Number(trimmedMax) : 2400;
+      const resolvedMaxTokens =
+        Number.isFinite(parsedMax) && parsedMax > 0
+          ? Math.max(256, Math.min(32768, Math.round(parsedMax)))
+          : 2400;
+      return {
+        ...nextConfig.custom,
+        maxTokens: resolvedMaxTokens,
+        customThoughtEnabled: nextConfig.custom.supportsReasoning
+          ? false
+          : Boolean(nextConfig.custom.customThoughtEnabled),
+        reasoningMode: nextConfig.custom.supportsReasoning ? nextConfig.custom.reasoningMode : 'off',
+      };
+    },
+    [maxTokensInput]
+  );
+
   const loadStatus = useCallback(async () => {
     setIsFetching(true);
     setErrorMessage(null);
@@ -92,7 +127,7 @@ export const ModelSettingsModal: React.FC<Props> = ({
       const data = await res.json();
       if (data.config) {
         const normalized = normalizeLlmConfig(data.config);
-        setConfig(normalized);
+        syncModalConfig(normalized);
         onConfigUpdated?.(normalized);
       }
     } catch (err: any) {
@@ -100,12 +135,12 @@ export const ModelSettingsModal: React.FC<Props> = ({
     } finally {
       setIsFetching(false);
     }
-  }, [onConfigUpdated]);
+  }, [onConfigUpdated, syncModalConfig]);
 
   useEffect(() => {
     if (isOpen) {
       if (initialConfig) {
-        setConfig(normalizeLlmConfig(initialConfig));
+        syncModalConfig(normalizeLlmConfig(initialConfig));
       }
       loadStatus();
     }
@@ -116,10 +151,7 @@ export const ModelSettingsModal: React.FC<Props> = ({
     setErrorMessage(null);
     setSaveSuccess(false);
     try {
-      const sanitizedCustom = {
-        ...nextConfig.custom,
-        reasoningMode: nextConfig.custom.supportsReasoning ? nextConfig.custom.reasoningMode : 'off',
-      };
+      const sanitizedCustom = buildSanitizedCustom(nextConfig);
       const res = await fetch('/api/llm/configure', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -131,7 +163,7 @@ export const ModelSettingsModal: React.FC<Props> = ({
       const data = await res.json();
       const normalized = data.config ? normalizeLlmConfig(data.config) : null;
       if (normalized) {
-        setConfig(normalized);
+        syncModalConfig(normalized);
       }
       if (data.success) {
         setSaveSuccess(true);
@@ -155,7 +187,7 @@ export const ModelSettingsModal: React.FC<Props> = ({
       const res = await fetch('/api/llm/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ custom: config.custom, target }),
+        body: JSON.stringify({ custom: buildSanitizedCustom(config), target }),
       });
       const data = await res.json();
       const label = target === 'vision' ? 'VLM' : 'Primary model';
@@ -341,7 +373,7 @@ export const ModelSettingsModal: React.FC<Props> = ({
                 <div>
                   <div className="font-medium text-zinc-100">Internal Model Reasoning (Thinking)</div>
                   <div className="text-[11px] text-zinc-400 mt-0.5">
-                    When OFF, sends disable parameters so hybrid models skip internal thinking tokens and use JSON thought only. When ON, choose Low / Medium / High effort.
+                    When OFF, sends disable parameters so hybrid models skip internal thinking tokens. When ON, choose Low / Medium / High effort and Custom Thought turns OFF automatically.
                   </div>
                 </div>
                 <label className="relative inline-flex items-center cursor-pointer shrink-0 ml-3">
@@ -355,11 +387,46 @@ export const ModelSettingsModal: React.FC<Props> = ({
                         custom: {
                           ...config.custom,
                           supportsReasoning: enabled,
+                          customThoughtEnabled: enabled ? false : true,
                           reasoningMode: enabled
                             ? config.custom.reasoningMode === 'off'
                               ? 'low'
                               : config.custom.reasoningMode
                             : 'off',
+                        },
+                      });
+                    }}
+                    className="sr-only peer"
+                  />
+                  <div className="w-10 h-5 bg-zinc-800 rounded-full peer peer-checked:bg-zinc-100 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-zinc-400 peer-checked:after:bg-zinc-950 after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-5" />
+                </label>
+              </div>
+
+              <div className="pt-2.5 border-t border-white/[0.06] flex items-center justify-between">
+                <div>
+                  <div className="font-medium text-zinc-100">Custom JSON Thought</div>
+                  <div className="text-[11px] text-zinc-400 mt-0.5">
+                    {config.custom.supportsReasoning
+                      ? 'Automatically OFF while Internal Model Reasoning is ON to prevent duplicate thinking.'
+                      : 'When ON, asks the agent for a brief (<=35 words) JSON thought before each action. When OFF, omits thought completely for faster, lower-token replies.'}
+                  </div>
+                </div>
+                <label
+                  className={`relative inline-flex items-center shrink-0 ml-3 ${
+                    config.custom.supportsReasoning ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    disabled={Boolean(config.custom.supportsReasoning)}
+                    checked={!config.custom.supportsReasoning && Boolean(config.custom.customThoughtEnabled)}
+                    onChange={(e) => {
+                      const enabled = e.target.checked;
+                      setConfig({
+                        ...config,
+                        custom: {
+                          ...config.custom,
+                          customThoughtEnabled: enabled,
                         },
                       });
                     }}
@@ -431,8 +498,8 @@ export const ModelSettingsModal: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Timeout & Temperature */}
-          <div className="grid grid-cols-2 gap-3">
+          {/* Temperature, Max Output Tokens & Timeout */}
+          <div className="grid grid-cols-3 gap-3">
             <div>
               <label className="block font-medium text-zinc-200 mb-1.5">Temperature</label>
               <input
@@ -448,6 +515,30 @@ export const ModelSettingsModal: React.FC<Props> = ({
                   })
                 }
                 className="w-full bg-[#0a0a0b] border border-white/[0.1] focus:border-white/[0.3] rounded-lg px-3 py-2 text-xs font-mono text-zinc-100 outline-none"
+              />
+            </div>
+            <div>
+              <label className="block font-medium text-zinc-200 mb-1.5">Max Tokens</label>
+              <input
+                type="number"
+                step="256"
+                min="256"
+                max="32768"
+                placeholder="2400"
+                value={maxTokensInput}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setMaxTokensInput(raw);
+                  const parsed = raw.trim() ? Number(raw) : 2400;
+                  setConfig({
+                    ...config,
+                    custom: {
+                      ...config.custom,
+                      maxTokens: Number.isFinite(parsed) && parsed > 0 ? parsed : 2400,
+                    },
+                  });
+                }}
+                className="w-full bg-[#0a0a0b] border border-white/[0.1] focus:border-white/[0.3] rounded-lg px-3 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 outline-none"
               />
             </div>
             <div>

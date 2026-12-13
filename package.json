@@ -16,6 +16,10 @@
   },
   "dependencies": {
     "@google/genai": "^3.7.0",
+    "@huggingface/transformers": "^4.3.2",
+    "@material-design-icons/svg": "^0.14.15",
+    "@resvg/resvg-js": "^2.6.2",
+    "@tabler/icons": "^3.57.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/adm-zip": "^0.5.8",
     "@types/ws": "^8.18.1",
@@ -24,6 +28,7 @@
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "lucide-react": "^0.546.0",
+    "lucide-static": "^1.91.0",
     "patchright": "^1.63.0",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",

@@ -107,13 +107,15 @@ export async function executeAgentStep(input: ExecuteAgentStepInput) {
   const activeTabId = currentLiveState.activeTabId;
 
   const clientName = isLocalBrowser ? 'Firefox on antiX Linux' : 'Cloud Stealth Engine (Patchright)';
-  const systemInstruction = buildSystemInstruction(visionAvailable);
+  const customThoughtConfigured = llmGateway.isCustomThoughtActive(eagerScreenshotNeeded);
+  const systemInstruction = buildSystemInstruction(visionAvailable, customThoughtConfigured);
 
   const turnCtx = await buildAgentTurnContext({
     history,
     currentLiveState,
     isChromium,
     visionAvailable,
+    customThoughtEnabled: customThoughtConfigured,
     myself,
     timestamp,
     user_prompt,
@@ -124,7 +126,8 @@ export async function executeAgentStep(input: ExecuteAgentStepInput) {
   throwIfAborted(signal);
 
   const nativeReasoningActive = llmGateway.isNativeReasoningActive(turnCtx.hasScreenshot);
-  const responseSchema = buildAgentResponseSchema(nativeReasoningActive);
+  const customThoughtActive = llmGateway.isCustomThoughtActive(turnCtx.hasScreenshot);
+  const responseSchema = buildAgentResponseSchema(nativeReasoningActive, customThoughtActive);
 
   const tBeforeLlm = Date.now();
   const llmResult = await llmGateway.generate({
@@ -133,6 +136,7 @@ export async function executeAgentStep(input: ExecuteAgentStepInput) {
     responseSchema,
     hasScreenshot: turnCtx.hasScreenshot,
     nativeReasoning: nativeReasoningActive,
+    customThought: customThoughtActive,
     stream,
     signal,
     onRetry,

@@ -17,6 +17,7 @@ export interface CustomLlmSettings {
   supportsReasoning: boolean;
   reasoningMode: ReasoningMode;
   reasoningParamFormat: ReasoningParamFormat;
+  customThoughtEnabled: boolean;
   temperature: number;
   maxTokens: number;
   timeoutMs: number;
@@ -70,6 +71,13 @@ export interface LlmErrorDiagnostics {
   endpointUrl?: string;
   rawSnippet?: string;
   detail?: string;
+  phase?: 'waiting_headers' | 'streaming' | 'reading_body';
+  elapsedMs?: number;
+  timeoutMs?: number;
+  ttfbMs?: number | null;
+  ttftMs?: number | null;
+  chunksReceived?: number;
+  promptChars?: number;
 }
 
 export class LlmDiagnosticError extends Error {
@@ -109,6 +117,7 @@ export interface LlmInferenceRequest {
   responseSchema?: any;
   hasScreenshot?: boolean;
   nativeReasoning?: boolean;
+  customThought?: boolean;
   stream?: boolean;
   maxRetries?: number;
   signal?: AbortSignal;

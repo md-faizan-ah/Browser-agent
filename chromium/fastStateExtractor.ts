@@ -9,6 +9,11 @@ import type {
 import { isNoisyAdFrameUrl } from './runtimeUtils.ts';
 import { classifyUiProfile } from './uiClassifier.ts';
 import { waitForDomReady } from './cdpHelpers.ts';
+import {
+  classifyAxtIcons,
+  type AxtIconClassification,
+  type AxtIconInput,
+} from './axtIcons/index.ts';
 
 export interface FastStateExtractResult {
   title: string;
@@ -33,7 +38,11 @@ export interface FastStateExtractResult {
   suspectedClosedShadow: boolean;
 }
 
-export async function extractFastState(runtime: ChromiumRuntime, page: Page): Promise<FastStateExtractResult> {
+export async function extractFastState(
+  runtime: ChromiumRuntime,
+  page: Page,
+  options?: { waitForIconClip?: boolean }
+): Promise<FastStateExtractResult> {
   runtime.axTargetMap.clear();
   runtime.linkMap.clear();
 
@@ -369,6 +378,14 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
         }
 
         // Collect walk roots cleanly
+        type GroupTag = {
+          id: number;
+          kind: string;
+          label: string;
+          rawTitle?: string;
+          collapsible?: boolean;
+          baseDepth: number;
+        };
         const walkRoots: Array<{
           node: Node;
           depth: number;
@@ -387,6 +404,7 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
           inChrome: boolean;
           inHoverReveal: boolean;
           hasInteractiveAncestor: boolean;
+          groupStack?: GroupTag[];
         }> = [];
         const portalRootSet = new Set<Element>();
         if (activeModalEl) portalRootSet.add(activeModalEl);
@@ -687,13 +705,20 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
               inModal?: boolean;
               inSidebar?: boolean;
               extras: string[];
+              iconProbe?: { hash: string; mode: 'name' | 'trailing' | 'badge' | 'input' };
+              groupStack?: GroupTag[];
             }
           | {
               kind: 'line';
               text: string;
+              depth?: number;
               isTextLine?: boolean;
+              groupStack?: GroupTag[];
             }
         > = [];
+        let groupSeq = 0;
+        const uniqueIconSvgs: Array<{ hash: string; svg: string }> = [];
+        const seenIconHashes = new Set<string>();
 
         const seenCenters: Array<{ x: number; y: number; el: Element; nameLower: string; priority: number; entryIdx: number }> = [];
         const MAX_VIEWPORT_ELS = isMain ? 320 : 90;
@@ -870,7 +895,27 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
 
           const title = el.getAttribute('title');
           const ph = el.getAttribute('placeholder');
-          let txt = el.textContent || '';
+          let txt = '';
+          if (role === 'treeitem' && el.childElementCount > 0 && el.querySelector?.('[role="group"], [role="tree"], [role="treeitem"]')) {
+            const tParts: string[] = [];
+            for (let ci = 0; ci < el.childNodes.length; ci++) {
+              const cn = el.childNodes[ci];
+              if (cn.nodeType === 3) {
+                const nt = (cn.nodeValue || '').trim();
+                if (nt) tParts.push(nt);
+              } else if (cn.nodeType === 1) {
+                const ce = cn as HTMLElement;
+                const cRole = (ce.getAttribute('role') || '').toLowerCase();
+                if (cRole === 'group' || cRole === 'tree' || cRole === 'treeitem' || ce.querySelector?.('[role="treeitem"], [role="group"]')) continue;
+                const ct = (ce.textContent || '').trim();
+                if (ct) tParts.push(ct);
+              }
+            }
+            txt = tParts.join(' ').trim();
+          }
+          if (!txt) {
+            txt = el.textContent || '';
+          }
           if ((!txt || !txt.trim()) && el.childElementCount > 0) {
             const altImg = el.querySelector('img[alt], [aria-label], [title]');
             if (altImg) {
@@ -908,7 +953,8 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
             }
           }
           const svgEl = el.querySelector?.('svg');
-          const svgUseHref = svgEl?.querySelector?.('use')?.getAttribute('href') || svgEl?.querySelector?.('use')?.getAttribute('xlink:href') || '';
+          const svgClassRaw = typeof svgEl?.getAttribute('class') === 'string' ? svgEl.getAttribute('class') || '' : '';
+          const iconLibMatch = svgClassRaw.match(/\b(?:lucide|tabler-icon|bi|mdi|ri|hi|fa)-([a-z0-9-]+)\b/i);
           const iconHintSrc =
             el.getAttribute('data-testid') ||
             el.getAttribute('data-icon') ||
@@ -916,8 +962,7 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
             svgEl?.getAttribute('data-icon') ||
             svgEl?.getAttribute('aria-label') ||
             svgEl?.getAttribute('name') ||
-            (svgUseHref ? svgUseHref.split('#').pop() || '' : '') ||
-            (typeof svgEl?.getAttribute('class') === 'string' ? svgEl.getAttribute('class') : '') ||
+            (iconLibMatch ? iconLibMatch[1] : '') ||
             '';
           if (iconHintSrc) {
             const cleanedHint = iconHintSrc
@@ -930,6 +975,495 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
             }
           }
           return rawAria ? fn.sanitize(rawAria, 100) : '';
+        };
+
+        fn.classifyContainerGroup = (
+          el: HTMLElement,
+          tag: string,
+          roleAttr: string,
+          curStack: GroupTag[],
+          curDepth: number,
+          inModal: boolean,
+          nT: number,
+          nB: number
+        ): GroupTag | null => {
+          if (curStack.length >= 7) return null;
+
+          const top = curStack.length > 0 ? curStack[curStack.length - 1] : null;
+          const insideEntity = curStack.some((g) => g.kind === 'card' || g.kind === 'row' || g.kind === 'item' || g.kind === 'comment' || g.kind === 'reply');
+
+          // 1. Semantic landmark regions (header, footer, aside, navigation)
+          const isRegionTag =
+            tag === 'HEADER' ||
+            tag === 'FOOTER' ||
+            tag === 'ASIDE' ||
+            tag === 'NAV' ||
+            roleAttr === 'banner' ||
+            roleAttr === 'contentinfo' ||
+            roleAttr === 'complementary' ||
+            roleAttr === 'navigation';
+          if (isRegionTag && !inModal) {
+            if ((tag === 'HEADER' || tag === 'FOOTER' || roleAttr === 'banner' || roleAttr === 'contentinfo') && insideEntity) {
+              return null;
+            }
+            const rRole =
+              roleAttr === 'banner'
+                ? 'header'
+                : roleAttr === 'contentinfo'
+                  ? 'footer'
+                  : roleAttr === 'complementary'
+                    ? 'aside'
+                    : roleAttr || (tag === 'NAV' ? 'navigation' : tag.toLowerCase());
+            if (curStack.some((g) => g.kind === rRole)) return null;
+            const rr = el.getBoundingClientRect();
+            if (rr.bottom <= nT + 2 || rr.top >= nB - 2) return null;
+            if (rRole === 'header' && (rr.height < 24 || rr.height > 320 || Boolean(el.querySelector('main, [role="main"]')))) return null;
+            if (rRole === 'footer' && rr.height < 20) return null;
+            if (rRole === 'aside' && (rr.width < 80 || rr.height < 80)) return null;
+            if (rRole === 'navigation' && (rr.width < 30 || rr.height < 12)) return null;
+            const rName = fn.sanitize(el.getAttribute('aria-label') || fn.getLabelledByText(el), 60);
+            return {
+              id: ++groupSeq,
+              kind: rRole,
+              label: rName ? `${rRole} "${rName}"` : rRole,
+              rawTitle: rName || undefined,
+              collapsible: false,
+              baseDepth: curDepth,
+            };
+          }
+
+          // 2. Collections & explicit ARIA groups (toolbar, tablist, tree, group)
+          if (roleAttr === 'toolbar' || roleAttr === 'tablist' || roleAttr === 'tree' || roleAttr === 'group') {
+            if (top && top.kind === roleAttr) return null;
+            const rr = el.getBoundingClientRect();
+            if (rr.width < 24 || rr.height < 16 || rr.bottom <= nT + 2 || rr.top >= nB - 2) return null;
+            const gName = fn.sanitize(el.getAttribute('aria-label') || fn.getLabelledByText(el), 55);
+            if (roleAttr === 'group') {
+              const ctrlCount = el.querySelectorAll('a[href], button, input:not([type="hidden"]), select, textarea, [role="button"], [role="checkbox"], [role="switch"]').length;
+              if (!gName && (ctrlCount < 2 || curStack.length === 0 || rr.height > 420)) return null;
+            }
+            return {
+              id: ++groupSeq,
+              kind: roleAttr,
+              label: gName ? `${roleAttr} "${gName}"` : roleAttr,
+              rawTitle: gName || undefined,
+              collapsible: roleAttr === 'group' && !gName,
+              baseDepth: curDepth,
+            };
+          }
+
+          // 3. Sections, fieldsets, expanded <details>, and titled accordion/filter panels
+          const isDetailsOpen = tag === 'DETAILS' && el.hasAttribute('open');
+          const isFieldset = tag === 'FIELDSET';
+          const isSectionRole = tag === 'SECTION' || roleAttr === 'region';
+          const secClsId = `${typeof el.className === 'string' ? el.className : ''} ${el.id || ''} ${el.getAttribute('data-testid') || ''}`;
+          const isEntityHint = /\b(?:card|product|tile|sku|item|listing|result|widget|post|message|notification|todo|task|comment|reply|thread)\b/i.test(secClsId);
+          const insideSidebarOrNav = curStack.some((g) => g.kind === 'aside' || g.kind === 'navigation');
+          let isFilterAccordionDiv = false;
+          if (tag === 'DIV' && !roleAttr && el.childElementCount >= 2 && !insideEntity && !isEntityHint) {
+            const firstChild = el.firstElementChild as HTMLElement | null;
+            if (firstChild) {
+              const fTag = firstChild.tagName;
+              const hasExpHead = firstChild.getAttribute('aria-expanded') === 'true';
+              const hasHeadingTop = /^H[1-6]$/.test(fTag) || firstChild.getAttribute('role') === 'heading';
+              if (hasExpHead || (insideSidebarOrNav && hasHeadingTop)) {
+                isFilterAccordionDiv = true;
+              }
+            }
+          }
+
+          if ((isDetailsOpen || isFieldset || isSectionRole || isFilterAccordionDiv) && !insideEntity) {
+            const rr = el.getBoundingClientRect();
+            if (rr.width >= 80 && rr.height >= 32 && rr.bottom > nT + 2 && rr.top < nB - 2 && !el.querySelector('main, header, footer, [role="main"]')) {
+              const intControls = el.querySelectorAll(
+                'a[href], button, input:not([type="hidden"]), select, textarea, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="switch"]'
+              );
+              if (intControls.length >= 1 && intControls.length <= 45) {
+                let sTitle = fn.sanitize(el.getAttribute('aria-label') || fn.getLabelledByText(el), 55);
+                if (!sTitle && isDetailsOpen) {
+                  const sumEl = el.querySelector(':scope > summary') as HTMLElement | null;
+                  if (sumEl) sTitle = fn.sanitize(sumEl.textContent || '', 55);
+                }
+                if (!sTitle && isFieldset) {
+                  const legEl = el.querySelector(':scope > legend') as HTMLElement | null;
+                  if (legEl) sTitle = fn.sanitize(legEl.textContent || '', 55);
+                }
+                if (!sTitle) {
+                  const headCand = el.querySelector(':scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6, :scope > [role="heading"], :scope > [aria-expanded="true"], :scope > div > h2, :scope > div > h3, :scope > div > h4') as HTMLElement | null;
+                  if (headCand) {
+                    const hr = headCand.getBoundingClientRect();
+                    if (hr.top <= rr.top + 64) {
+                      sTitle = fn.sanitize(headCand.getAttribute('aria-label') || headCand.textContent || '', 55);
+                    }
+                  }
+                }
+                if (sTitle && top && top.rawTitle && top.rawTitle.toLowerCase() === sTitle.toLowerCase()) {
+                  return null;
+                }
+                if (sTitle || (isSectionRole && intControls.length >= 2 && rr.height <= 720)) {
+                  return {
+                    id: ++groupSeq,
+                    kind: 'section',
+                    label: sTitle ? `section "${sTitle}"` : 'section',
+                    rawTitle: sTitle || undefined,
+                    collapsible: !sTitle,
+                    baseDepth: curDepth,
+                  };
+                }
+              }
+            }
+          }
+
+          // 4. Repeating or nested entities (card, row, item, comment, reply)
+          const isRowTag = tag === 'TR' || roleAttr === 'row';
+          const isArticleTag = tag === 'ARTICLE' || roleAttr === 'article';
+          const isListItemTag = tag === 'LI' || roleAttr === 'listitem';
+          const isCommentRole = roleAttr === 'comment';
+          const isCandidateDiv = (tag === 'DIV' || tag === 'SECTION') && !roleAttr && el.childElementCount >= 2;
+          if (!isRowTag && !isArticleTag && !isListItemTag && !isCommentRole && !isCandidateDiv) return null;
+          if (isRowTag && el.closest && el.closest('thead')) return null;
+
+          const rr = el.getBoundingClientRect();
+          if (rr.bottom <= nT + 2 || rr.top >= nB - 2) return null;
+          if (isRowTag) {
+            if (rr.height < 20 || rr.height > 420 || rr.width < 80) return null;
+          } else {
+            if (rr.width < 90 || rr.width > docVw * 0.88 || rr.height < 36 || rr.height > 680) return null;
+          }
+
+          if (el.querySelector('main, header, footer, nav, aside, [role="main"]')) return null;
+          const intControls = el.querySelectorAll(
+            'a[href], button, input:not([type="hidden"]), select, textarea, [role="button"], [role="link"], [role="checkbox"], [role="switch"]'
+          );
+          const ctrlCount = intControls.length;
+          if (ctrlCount === 0 || ctrlCount > 16) return null;
+
+          if (ctrlCount === 1 && !isRowTag) {
+            const c0 = intControls[0] as HTMLElement;
+            const c0Txt = fn.sanitize(c0.getAttribute('aria-label') || c0.textContent || '', 80).toLowerCase();
+            const boxTxt = fn.sanitize(el.textContent || '', 120).toLowerCase();
+            const hasIconOnlyCtrl = !c0Txt || Boolean(c0.querySelector('svg') && !(c0.textContent || '').trim());
+            if (!hasIconOnlyCtrl && (!boxTxt || boxTxt === c0Txt || boxTxt.length <= c0Txt.length + 4)) {
+              return null;
+            }
+          }
+
+          const clsId = `${typeof el.className === 'string' ? el.className : ''} ${el.id || ''} ${el.getAttribute('data-testid') || ''}`;
+          const hasCommentHint = isCommentRole || /\b(?:comment|reply|thread)\b/i.test(clsId);
+
+          if (isCandidateDiv) {
+            const checkInputs = el.querySelectorAll('input[type="checkbox"], input[type="radio"]').length;
+            if (checkInputs >= 2 && checkInputs === ctrlCount) return null;
+
+            const hasCardHint = hasCommentHint || /\b(?:card|product|tile|sku|item|listing|result|widget|post|message|notification|todo|task)\b/i.test(clsId);
+            let sameTagSiblings = 0;
+            if (!hasCardHint && el.parentElement && el.parentElement.children.length >= 2) {
+              const pKids = el.parentElement.children;
+              for (let sk = 0; sk < pKids.length && sk < 24; sk++) {
+                const sib = pKids[sk] as HTMLElement;
+                if (sib === el || sib.tagName !== el.tagName) continue;
+                const sr = sib.getBoundingClientRect();
+                if (sr.width >= 90 && sr.height >= 36) {
+                  sameTagSiblings++;
+                  if (sameTagSiblings >= 1) break;
+                }
+              }
+            }
+            if (!hasCardHint && sameTagSiblings === 0) return null;
+            if (!hasCardHint && ctrlCount === 1) {
+              const c0 = intControls[0] as HTMLElement;
+              const hasIconOnlyCtrl = Boolean(c0.querySelector('svg') && !(c0.textContent || '').trim());
+              if (!hasIconOnlyCtrl) return null;
+            }
+          }
+
+          const hasParentComment = curStack.some((g) => g.kind === 'comment' || g.kind === 'reply');
+          const kind = isRowTag
+            ? 'row'
+            : hasCommentHint
+              ? (hasParentComment ? 'reply' : 'comment')
+              : isListItemTag
+                ? 'item'
+                : 'card';
+
+          let lbl = fn.sanitize(el.getAttribute('aria-label') || fn.getLabelledByText(el), 55);
+          if (!lbl) {
+            const headingEl = el.querySelector('h1, h2, h3, h4, h5, h6, [role="heading"]') as HTMLElement | null;
+            if (headingEl && headingEl.textContent) {
+              lbl = fn.sanitize(headingEl.textContent, 55);
+            }
+          }
+          if (!lbl) {
+            const titleCands = el.querySelectorAll('a[href], strong, b, [class*="title" i], [class*="name" i], [class*="author" i]');
+            for (let ti = 0; ti < titleCands.length; ti++) {
+              const tc = titleCands[ti] as HTMLElement;
+              if (tc.closest && tc.closest('button')) continue;
+              const tt = fn.sanitize(tc.textContent || '', 55);
+              if (tt && tt.length >= 2) {
+                lbl = tt;
+                break;
+              }
+            }
+          }
+          if (!lbl) {
+            const rawLines = (el.innerText || el.textContent || '')
+              .split(/\n+/)
+              .map((s: string) => fn.sanitize(s, 55))
+              .filter((s: string) => s.length >= 2);
+            if (rawLines.length > 0) {
+              lbl = rawLines[0];
+            }
+          }
+
+          if (top && top.rawTitle && lbl && top.rawTitle.toLowerCase() === lbl.toLowerCase() && top.kind === kind) {
+            return null;
+          }
+
+          return {
+            id: ++groupSeq,
+            kind,
+            label: lbl ? `${kind} "${lbl}"` : kind,
+            rawTitle: lbl || undefined,
+            collapsible: false,
+            baseDepth: curDepth,
+          };
+        };
+
+        fn.collectIconProbe = (
+          el: HTMLElement,
+          mode: 'name' | 'trailing' | 'badge' | 'input'
+        ): { hash: string; mode: 'name' | 'trailing' | 'badge' | 'input' } | undefined => {
+          if (uniqueIconSvgs.length >= 56) return undefined;
+
+          let targetSvg: SVGSVGElement | null = null;
+          if (mode === 'name') {
+            if (el.tagName && el.tagName.toUpperCase() === 'SVG') {
+              const sr = el.getBoundingClientRect();
+              if (sr.width >= 8 && sr.height >= 8 && sr.width <= 64 && sr.height <= 64) {
+                targetSvg = el as unknown as SVGSVGElement;
+              }
+            } else {
+              const svgs = el.querySelectorAll('svg');
+              for (let si = 0; si < svgs.length; si++) {
+                const cand = svgs[si] as SVGSVGElement;
+                const scs = window.getComputedStyle(cand);
+                if (!scs || scs.display === 'none' || scs.visibility === 'hidden' || Number(scs.opacity) <= 0) continue;
+                const sr = cand.getBoundingClientRect();
+                if (sr.width >= 8 && sr.height >= 8 && sr.width <= 64 && sr.height <= 64) {
+                  targetSvg = cand;
+                  break;
+                }
+              }
+            }
+          } else if (mode === 'input') {
+            let wrap: HTMLElement | null = el.parentElement;
+            for (let up = 0; up < 2 && wrap && wrap !== body; up++) {
+              const wr = wrap.getBoundingClientRect();
+              if (wr.height > 72 || wr.width > 760) break;
+              if (wrap.querySelectorAll('input:not([type="hidden"]), textarea, select').length !== 1) break;
+              const svgs = wrap.querySelectorAll('svg');
+              for (let si = 0; si < svgs.length; si++) {
+                const cand = svgs[si] as SVGSVGElement;
+                if (cand.closest && cand.closest('button, a, [role="button"], [role="link"]')) continue;
+                const scs = window.getComputedStyle(cand);
+                if (!scs || scs.display === 'none' || scs.visibility === 'hidden' || Number(scs.opacity) <= 0) continue;
+                const sr = cand.getBoundingClientRect();
+                if (sr.width >= 8 && sr.height >= 8 && sr.width <= 32 && sr.height <= 32) {
+                  targetSvg = cand;
+                  break;
+                }
+              }
+              if (targetSvg) break;
+              wrap = wrap.parentElement;
+            }
+          } else if (mode === 'badge') {
+            const svgs = el.querySelectorAll('svg');
+            if (svgs.length === 0 || svgs.length > 2) return undefined;
+            for (let si = 0; si < svgs.length; si++) {
+              const cand = svgs[si] as SVGSVGElement;
+              const scs = window.getComputedStyle(cand);
+              if (!scs || scs.display === 'none' || scs.visibility === 'hidden' || Number(scs.opacity) <= 0) continue;
+              const sr = cand.getBoundingClientRect();
+              if (sr.width >= 8 && sr.height >= 8 && sr.width <= 36 && sr.height <= 36) {
+                targetSvg = cand;
+                break;
+              }
+            }
+          } else {
+            const svgs = el.querySelectorAll('svg');
+            if (svgs.length === 0 || svgs.length > 2) return undefined;
+            const btnRect = el.getBoundingClientRect();
+            let bestRight = -Infinity;
+            for (let si = 0; si < svgs.length; si++) {
+              const cand = svgs[si] as SVGSVGElement;
+              const scs = window.getComputedStyle(cand);
+              if (!scs || scs.display === 'none' || scs.visibility === 'hidden' || Number(scs.opacity) <= 0) continue;
+              const sr = cand.getBoundingClientRect();
+              if (sr.width < 6 || sr.height < 6 || sr.width > 28 || sr.height > 28) continue;
+              // Skip leading icon on multi-icon buttons unless this SVG is right-of-center
+              if (svgs.length > 1 && sr.left + sr.width * 0.5 < btnRect.left + btnRect.width * 0.45) continue;
+              if (sr.right >= bestRight) {
+                bestRight = sr.right;
+                targetSvg = cand;
+              }
+            }
+          }
+
+          if (!targetSvg) return undefined;
+
+          try {
+            const clone = targetSvg.cloneNode(true) as SVGSVGElement;
+            const noiseNodes = clone.querySelectorAll('title, desc, script, style, animate, animateTransform, animateMotion');
+            for (let ni = noiseNodes.length - 1; ni >= 0; ni--) {
+              noiseNodes[ni].parentNode?.removeChild(noiseNodes[ni]);
+            }
+
+            // Resolve <use href="#id" /> symbol references against DOM/ShadowRoot
+            const rootNode = targetSvg.getRootNode ? (targetSvg.getRootNode() as Document | ShadowRoot) : document;
+            const useNodes = clone.querySelectorAll('use');
+            for (let ui = useNodes.length - 1; ui >= 0; ui--) {
+              const useEl = useNodes[ui];
+              const rawRef = useEl.getAttribute('href') || useEl.getAttribute('xlink:href') || '';
+              const hashIdx = rawRef.indexOf('#');
+              if (hashIdx === -1) continue;
+              const symId = rawRef.slice(hashIdx + 1).trim();
+              if (!symId) continue;
+              const symEl =
+                (rootNode && typeof (rootNode as ShadowRoot).getElementById === 'function'
+                  ? (rootNode as ShadowRoot).getElementById(symId)
+                  : null) || document.getElementById(symId);
+              if (!symEl) continue;
+              if (!clone.getAttribute('viewBox') && symEl.getAttribute('viewBox')) {
+                clone.setAttribute('viewBox', symEl.getAttribute('viewBox')!);
+              }
+              const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+              for (const attr of ['fill', 'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin', 'transform', 'x', 'y']) {
+                const av = useEl.getAttribute(attr);
+                if (av) g.setAttribute(attr, av);
+              }
+              const symKids = symEl.childNodes;
+              for (let sk = 0; sk < symKids.length; sk++) {
+                g.appendChild(symKids[sk].cloneNode(true));
+              }
+              useEl.parentNode?.replaceChild(g, useEl);
+            }
+
+            // Preserve CSS-driven stroke/fill styling (e.g. Tailwind fill-none stroke-current)
+            const shapeSel = 'path, circle, rect, line, polygon, polyline, ellipse';
+            const origShapes = targetSvg.querySelectorAll(shapeSel);
+            const cloneShapes = clone.querySelectorAll(shapeSel);
+            if (origShapes.length === cloneShapes.length) {
+              for (let pi = 0; pi < cloneShapes.length; pi++) {
+                const oShape = origShapes[pi];
+                const cShape = cloneShapes[pi];
+                const pcs = window.getComputedStyle(oShape);
+                if (pcs.display === 'none' || pcs.visibility === 'hidden') {
+                  cShape.setAttribute('display', 'none');
+                  continue;
+                }
+                const fillVal = (pcs.fill || '').trim().toLowerCase();
+                if (fillVal === 'none' || fillVal === 'transparent' || fillVal === 'rgba(0, 0, 0, 0)') {
+                  cShape.setAttribute('fill', 'none');
+                } else if (fillVal && !fillVal.startsWith('url(')) {
+                  cShape.setAttribute('fill', 'currentColor');
+                }
+                const strokeVal = (pcs.stroke || '').trim().toLowerCase();
+                const swPx = parseFloat(pcs.strokeWidth || '0');
+                if (!strokeVal || strokeVal === 'none' || strokeVal === 'transparent' || strokeVal === 'rgba(0, 0, 0, 0)' || !(swPx > 0)) {
+                  cShape.setAttribute('stroke', 'none');
+                } else {
+                  cShape.setAttribute('stroke', 'currentColor');
+                  cShape.setAttribute('stroke-width', String(Number(swPx.toFixed(2))));
+                  if (pcs.strokeLinecap) cShape.setAttribute('stroke-linecap', pcs.strokeLinecap);
+                  if (pcs.strokeLinejoin) cShape.setAttribute('stroke-linejoin', pcs.strokeLinejoin);
+                }
+                if (pcs.fillRule && pcs.fillRule !== 'nonzero') cShape.setAttribute('fill-rule', pcs.fillRule);
+                if (pcs.clipRule && pcs.clipRule !== 'nonzero') cShape.setAttribute('clip-rule', pcs.clipRule);
+                cShape.removeAttribute('class');
+                cShape.removeAttribute('style');
+                cShape.removeAttribute('id');
+              }
+            }
+
+            const svgCs = window.getComputedStyle(targetSvg);
+            let vb = (clone.getAttribute('viewBox') || '').trim();
+            if (!vb) {
+              const baseVal = targetSvg.viewBox?.baseVal;
+              if (baseVal && baseVal.width > 0 && baseVal.height > 0) {
+                vb = `${baseVal.x} ${baseVal.y} ${baseVal.width} ${baseVal.height}`;
+              } else {
+                const sr = targetSvg.getBoundingClientRect();
+                const vwAttr = parseFloat(clone.getAttribute('width') || '0');
+                const vhAttr = parseFloat(clone.getAttribute('height') || '0');
+                const vbW = vwAttr > 0 ? vwAttr : Math.max(16, Math.round(sr.width || 24));
+                const vbH = vhAttr > 0 ? vhAttr : Math.max(16, Math.round(sr.height || 24));
+                vb = `0 0 ${vbW} ${vbH}`;
+              }
+              clone.setAttribute('viewBox', vb);
+            }
+
+            // Bake CSS 2D transform (e.g. rotate(180deg) / rotate(90deg) chevrons) into SVG coordinates
+            const cssTf = (svgCs.transform || '').trim();
+            if (cssTf && cssTf !== 'none' && cssTf.startsWith('matrix(')) {
+              const parts = cssTf
+                .slice(7, -1)
+                .split(',')
+                .map((v) => parseFloat(v.trim()));
+              if (
+                parts.length === 6 &&
+                parts.every((n) => Number.isFinite(n)) &&
+                (Math.abs(parts[0] - 1) > 0.02 ||
+                  Math.abs(parts[1]) > 0.02 ||
+                  Math.abs(parts[2]) > 0.02 ||
+                  Math.abs(parts[3] - 1) > 0.02)
+              ) {
+                const vbNums = vb.split(/[\s,]+/).map(Number);
+                const cx = vbNums.length === 4 && vbNums.every(Number.isFinite) ? vbNums[0] + vbNums[2] / 2 : 12;
+                const cy = vbNums.length === 4 && vbNums.every(Number.isFinite) ? vbNums[1] + vbNums[3] / 2 : 12;
+                const gRot = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+                gRot.setAttribute(
+                  'transform',
+                  `translate(${cx} ${cy}) matrix(${parts[0]} ${parts[1]} ${parts[2]} ${parts[3]} 0 0) translate(${-cx} ${-cy})`
+                );
+                while (clone.firstChild) {
+                  gRot.appendChild(clone.firstChild);
+                }
+                clone.appendChild(gRot);
+              }
+            }
+
+            clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+            clone.removeAttribute('class');
+            clone.removeAttribute('style');
+            clone.removeAttribute('id');
+            clone.removeAttribute('width');
+            clone.removeAttribute('height');
+            for (let ai = clone.attributes.length - 1; ai >= 0; ai--) {
+              const aName = clone.attributes[ai].name;
+              if (aName.startsWith('data-') || aName.startsWith('aria-') || aName === 'focusable') {
+                clone.removeAttribute(aName);
+              }
+            }
+
+            const markup = new XMLSerializer().serializeToString(clone).replace(/\s+/g, ' ').trim();
+            if (!markup || markup.length > 12000 || !/<(?:path|circle|rect|line|polygon|polyline|ellipse)\b/i.test(markup)) {
+              return undefined;
+            }
+
+            let h = 2166136261;
+            for (let hi = 0; hi < markup.length; hi++) {
+              h ^= markup.charCodeAt(hi);
+              h = Math.imul(h, 16777619);
+            }
+            const hash = (h >>> 0).toString(36);
+            if (!seenIconHashes.has(hash)) {
+              seenIconHashes.add(hash);
+              uniqueIconSvgs.push({ hash, svg: markup });
+            }
+            return { hash, mode };
+          } catch {
+            return undefined;
+          }
         };
 
         fn.isElementUnoccluded = (
@@ -1051,7 +1585,7 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
         const BLOCK_SEL =
           'p, div, li, h1, h2, h3, h4, h5, h6, tr, section, article, header, footer, blockquote, pre, dd, dt, summary, figcaption, main, aside';
         const INTERACTIVE_DESC_SEL =
-          'a, button, input, select, textarea, [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="menuitem"], [contenteditable="true"], [contenteditable="plaintext-only"], [tabindex="0"]';
+          'a, button, input, select, textarea, [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="menuitem"], [role="treeitem"], [contenteditable="true"], [contenteditable="plaintext-only"], [tabindex="0"]';
 
         let aboveChars = 0;
         let inViewportText = '';
@@ -1102,6 +1636,7 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
                 inChrome: cur.inChrome,
                 inHoverReveal: cur.inHoverReveal,
                 hasInteractiveAncestor: cur.hasInteractiveAncestor,
+                groupStack: cur.groupStack,
               });
             }
             continue;
@@ -1478,10 +2013,12 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
           const nextInTextRoot = !nextInHoverReveal && (cur.inTextRoot || el === textRoot) && !TEXT_SKIP[tag];
           const isSvgRoot = tag === 'SVG';
           let nextHasInteractiveAncestor = cur.hasInteractiveAncestor;
+          let nextGroupStack: GroupTag[] = cur.groupStack || [];
 
           let nextInChrome = cur.inChrome;
           if (tag === 'MAIN' || roleAttr === 'main') {
             nextInChrome = false;
+            nextGroupStack = [];
           } else if (
             tag === 'HEADER' ||
             tag === 'NAV' ||
@@ -1556,10 +2093,97 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
               tag === 'OL' ||
               tag === 'TABLE' ||
               tag === 'TBODY';
+            const isOverlayContainerRoot =
+              openOverlayRootSet.has(el) ||
+              el === activeModalEl ||
+              roleAttr === 'dialog' ||
+              roleAttr === 'alertdialog' ||
+              roleAttr === 'menu' ||
+              roleAttr === 'listbox';
+            const hasFormDesc =
+              !isInputTag &&
+              tag !== 'TEXTAREA' &&
+              tag !== 'SELECT' &&
+              !isContentEditable &&
+              el.childElementCount > 0 &&
+              Boolean(
+                el.querySelector(
+                  'input:not([type="hidden"]), textarea, select, [role="textbox"], [role="searchbox"], [role="combobox"], [contenteditable="true"], [contenteditable="plaintext-only"]'
+                )
+              );
+            const isCompositeControlHost =
+              !isInputTag &&
+              tag !== 'TEXTAREA' &&
+              tag !== 'SELECT' &&
+              !isContentEditable &&
+              ((isOverlayContainerRoot && (el.childElementCount > 0 || tag === 'DIALOG' || roleAttr === 'dialog' || roleAttr === 'alertdialog')) ||
+                (!isNativeControl && hasFormDesc));
+
+            let isPointerMultiItemContainer = false;
+            if (
+              (cs.cursor === 'pointer' || hasAriaTrigger || hasBtnClass || hasPositiveOrZeroTab || roleAttr === 'button') &&
+              !isPointerSkipTag &&
+              !isNativeControl &&
+              !isSvgRoot &&
+              !isCompositeControlHost &&
+              el.childElementCount >= 2
+            ) {
+              const explicitDescCount = el.querySelectorAll ? el.querySelectorAll(INTERACTIVE_DESC_SEL).length : 0;
+              if (explicitDescCount >= 2) {
+                isPointerMultiItemContainer = true;
+              } else if (
+                tag === 'DIV' ||
+                tag === 'SECTION' ||
+                tag === 'ARTICLE' ||
+                tag === 'ASIDE' ||
+                tag === 'NAV' ||
+                tag === 'HEADER' ||
+                tag === 'FOOTER'
+              ) {
+                const oySelf = (cs.overflowY || '').toLowerCase();
+                if ((oySelf === 'auto' || oySelf === 'scroll' || oySelf === 'overlay') && el.scrollHeight > el.clientHeight + 8) {
+                  isPointerMultiItemContainer = true;
+                } else {
+                  const rrCheck = rectCache || (rectCache = el.getBoundingClientRect());
+                  const rawContainerTextLen = (el.textContent || '').trim().length;
+                  if (rrCheck.height >= 85 && rawContainerTextLen > 90) {
+                    let pointerItemCount = 0;
+                    let nestedBlockChildren = 0;
+                    const kidsCheck = el.children;
+                    const maxKidsCheck = Math.min(kidsCheck.length, 12);
+                    for (let kc = 0; kc < maxKidsCheck; kc++) {
+                      const kEl = kidsCheck[kc] as HTMLElement;
+                      const kTag = kEl.tagName;
+                      if (!kTag || kTag === 'SVG' || kTag === 'IMG' || kTag === 'PICTURE' || kTag === 'HR' || kTag === 'BR') continue;
+                      const kTxt = (kEl.textContent || '').trim();
+                      if (!kTxt) continue;
+                      const kr = kEl.getBoundingClientRect();
+                      if (kr.width < 20 || kr.height < 16) continue;
+                      const kCs = window.getComputedStyle(kEl);
+                      if (!kCs || kCs.display === 'none' || kCs.visibility === 'hidden') continue;
+                      if (kTag === 'LI' || kTag === 'A' || kTag === 'BUTTON' || kCs.cursor === 'pointer') {
+                        pointerItemCount++;
+                        if (kEl.childElementCount > 0) nestedBlockChildren++;
+                      }
+                    }
+                    if (pointerItemCount >= 3 || (pointerItemCount >= 2 && nestedBlockChildren >= 1)) {
+                      isPointerMultiItemContainer = true;
+                    }
+                  }
+                }
+              }
+            }
+
+            const allowModalPointerChild =
+              cur.inModal &&
+              !isPointerMultiItemContainer &&
+              cs.display !== 'inline' &&
+              tag !== 'SPAN';
             const hasPointer =
               cs.cursor === 'pointer' &&
-              !cur.hasInteractiveAncestor &&
-              !isPointerSkipTag;
+              (!cur.hasInteractiveAncestor || allowModalPointerChild) &&
+              !isPointerSkipTag &&
+              !isPointerMultiItemContainer;
 
             const isLabelEl = tag === 'LABEL' && Boolean((el as HTMLLabelElement).control);
 
@@ -1567,7 +2191,9 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
             let priority = 1;
 
             const allowInteractiveNode = isHoverHiddenNode ? !isLabelEl : !selfVisHidden && !isLabelEl && cs.pointerEvents !== 'none';
-            if (allowInteractiveNode && isHoverHiddenNode) {
+            if (isCompositeControlHost || isPointerMultiItemContainer) {
+              // Keep overlay/form/multi-item wrappers structural so nested inputs and pointer options are extracted cleanly
+            } else if (allowInteractiveNode && isHoverHiddenNode) {
               if (
                 roleAttr === 'button' ||
                 roleAttr === 'menuitem' ||
@@ -1860,6 +2486,9 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
                       if (!isCanvas) {
                         for (let s = 0; s < seenCenters.length; s++) {
                           const sc = seenCenters[s];
+                          if (effectiveRole === 'treeitem' && sc.el !== el && (sc.el.getAttribute('role') || '').toLowerCase() === 'treeitem') {
+                            continue;
+                          }
                           const dx = Math.abs(sc.x - occ.cx);
                           const dy = Math.abs(sc.y - occ.cy);
                           if ((dx <= 4 && dy <= 4) || (dx <= 12 && dy <= 12 && (sc.el.contains(el) || el.contains(sc.el) || (nameLow.length > 0 && sc.nameLower === nameLow)))) {
@@ -1885,8 +2514,13 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
                         refMap.set(refKey, el);
 
                         const extras: string[] = [];
-                        const expAttr = el.getAttribute('aria-expanded');
-                        if (effectiveRole === 'combobox' && expAttr === 'true') extras.push('expanded: true');
+                        const hasPopupAttr = (el.getAttribute('aria-haspopup') || '').trim().toLowerCase();
+                        if (hasPopupAttr && hasPopupAttr !== 'false') {
+                          extras.push(hasPopupAttr === 'true' ? 'haspopup: true' : `haspopup: ${hasPopupAttr}`);
+                        }
+                        const expAttr = (el.getAttribute('aria-expanded') || '').trim().toLowerCase();
+                        if (expAttr === 'true') extras.push('expanded: true');
+                        else if (expAttr === 'false') extras.push('expanded: false');
                         if (el.getAttribute('aria-selected') === 'true') extras.push('selected: true');
                         const chkAttr = el.getAttribute('aria-checked');
                         if (inputType === 'checkbox' || inputType === 'radio') {
@@ -1995,6 +2629,31 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
                           }
                         }
 
+                        let iconProbe: { hash: string; mode: 'name' | 'trailing' | 'badge' | 'input' } | undefined;
+                        if (safeName === 'icon button' || safeName === 'link') {
+                          iconProbe = fn.collectIconProbe(el, 'name');
+                        } else if (
+                          effectiveRole === 'button' &&
+                          safeName.length > 0 &&
+                          safeName.length <= 45 &&
+                          !hasPopupAttr &&
+                          !expAttr
+                        ) {
+                          iconProbe = fn.collectIconProbe(el, 'trailing');
+                        } else if (
+                          (effectiveRole === 'link' || effectiveRole === 'button') &&
+                          safeName.length > 0 &&
+                          safeName.length <= 24
+                        ) {
+                          iconProbe = fn.collectIconProbe(el, 'badge');
+                        } else if (
+                          effectiveRole === 'textbox' ||
+                          effectiveRole === 'searchbox' ||
+                          effectiveRole === 'combobox'
+                        ) {
+                          iconProbe = fn.collectIconProbe(el, 'input');
+                        }
+
                         const elEntry = {
                           kind: 'el' as const,
                           depth: cur.depth,
@@ -2011,6 +2670,8 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
                           inModal: nInModal,
                           inSidebar: isSidebarEl,
                           extras,
+                          ...(iconProbe ? { iconProbe } : {}),
+                          ...(cur.groupStack && cur.groupStack.length > 0 ? { groupStack: cur.groupStack } : {}),
                         };
 
                         if (dupIdx !== -1) {
@@ -2030,15 +2691,22 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
                           if (nextInChrome) chromeInteractive++;
                         }
 
-                        if (!isContentEditable) nextHasInteractiveAncestor = true;
+                        if (!isContentEditable && !hasFormDesc && !isOverlayContainerRoot) nextHasInteractiveAncestor = true;
                         if (safeName) nextSuppressed = nameLow;
-                        if (roleAttr === 'combobox' || roleAttr === 'listbox' || roleAttr === 'menu' || nInModal) {
-                          nextDepth = Math.min(4, cur.depth + 1);
+                        if (roleAttr === 'combobox' || roleAttr === 'listbox' || roleAttr === 'menu' || roleAttr === 'treeitem' || nInModal) {
+                          nextDepth = Math.min(6, cur.depth + 1);
                         }
                       }
                       if (
                         !isContentEditable &&
-                        (isInputTag || tag === 'TEXTAREA' || tag === 'SELECT' || isCanvas || (LEAF_INTERACTIVE_ROLES[effectiveRole] && !el.querySelector(INTERACTIVE_DESC_SEL)))
+                        (isInputTag ||
+                          tag === 'TEXTAREA' ||
+                          tag === 'SELECT' ||
+                          isCanvas ||
+                          (LEAF_INTERACTIVE_ROLES[effectiveRole] &&
+                            !el.querySelector(INTERACTIVE_DESC_SEL) &&
+                            !isPointerMultiItemContainer &&
+                            !isOverlayContainerRoot))
                       ) {
                         skipDescendants = true;
                       }
@@ -2055,12 +2723,10 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
                 roleAttr === 'alertdialog' ||
                 el.getAttribute('aria-modal') === 'true';
               const isLandmark =
-                roleAttr === 'navigation' ||
                 roleAttr === 'main' ||
                 roleAttr === 'alert' ||
                 roleAttr === 'status' ||
                 roleAttr === 'form' ||
-                tag === 'NAV' ||
                 tag === 'MAIN';
 
               if (isListboxContainer) {
@@ -2069,9 +2735,11 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
                   const lbName = fn.sanitize(el.getAttribute('aria-label') || fn.getLabelledByText(el), 70);
                   entries.push({
                     kind: 'line',
-                    text: `${'  '.repeat(Math.min(cur.depth, 4))}listbox${lbName ? ` "${lbName}"` : ''}`,
+                    text: `listbox${lbName ? ` "${lbName}"` : ''}`,
+                    depth: cur.depth,
+                    ...(cur.groupStack && cur.groupStack.length > 0 ? { groupStack: cur.groupStack } : {}),
                   });
-                  nextDepth = Math.min(4, cur.depth + 1);
+                  nextDepth = Math.min(6, cur.depth + 1);
                 }
               } else if (
                 isModalContainer &&
@@ -2084,9 +2752,11 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
                   const mName = fn.sanitize(el.getAttribute('aria-label') || fn.getLabelledByText(el), 80);
                   entries.push({
                     kind: 'line',
-                    text: `${'  '.repeat(Math.min(cur.depth, 4))}${roleAttr || 'dialog'}${mName ? ` "${mName}"` : ''} [modal]`,
+                    text: `${roleAttr || 'dialog'}${mName ? ` "${mName}"` : ''} [modal]`,
+                    depth: cur.depth,
                   });
-                  nextDepth = Math.min(4, cur.depth + 1);
+                  nextDepth = Math.min(6, cur.depth + 1);
+                  nextGroupStack = [];
                 }
               } else if (isHeading) {
                 const hr = rectCache || (rectCache = el.getBoundingClientRect());
@@ -2094,11 +2764,16 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
                   const hasInnerInteractive = el.childElementCount > 0 && Boolean(el.querySelector('a, button, input, select, textarea, [role="button"], [role="link"]'));
                   const hText = fn.sanitize(el.textContent || '', 100);
                   if (hText && !hasInnerInteractive && entries.length < MAX_FRAME_ENTRIES) {
-                    const lvl = el.getAttribute('aria-level') || (/^H([1-6])$/.test(tag) ? tag.slice(1) : '');
-                    entries.push({
-                      kind: 'line',
-                      text: `${'  '.repeat(Math.min(cur.depth, 4))}heading${lvl ? ` [${lvl}]` : ''} "${hText}"`,
-                    });
+                    const stackTopTitle = nextGroupStack.length > 0 ? nextGroupStack[nextGroupStack.length - 1].rawTitle : '';
+                    if (!stackTopTitle || stackTopTitle.toLowerCase() !== hText.toLowerCase()) {
+                      const lvl = el.getAttribute('aria-level') || (/^H([1-6])$/.test(tag) ? tag.slice(1) : '');
+                      entries.push({
+                        kind: 'line',
+                        text: `heading${lvl ? ` [${lvl}]` : ''} "${hText}"`,
+                        depth: cur.depth,
+                        ...(cur.groupStack && cur.groupStack.length > 0 ? { groupStack: cur.groupStack } : {}),
+                      });
+                    }
                     nextSuppressed = hText.toLowerCase();
                     skipDescendants = true;
                   }
@@ -2108,37 +2783,56 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
                 if (lName || roleAttr === 'alert' || roleAttr === 'status') {
                   const lr = rectCache || (rectCache = el.getBoundingClientRect());
                   if (lr.bottom > nT + 2 && lr.top < nB - 2 && entries.length < MAX_FRAME_ENTRIES) {
-                    const lRole = roleAttr || (tag === 'NAV' ? 'navigation' : 'main');
+                    const lRole = roleAttr || 'main';
                     entries.push({
                       kind: 'line',
-                      text: `${'  '.repeat(Math.min(cur.depth, 4))}${lRole}${lName ? ` "${lName}"` : ''}`,
+                      text: `${lRole}${lName ? ` "${lName}"` : ''}`,
+                      depth: cur.depth,
+                      ...(nextGroupStack.length > 0 ? { groupStack: nextGroupStack } : {}),
                     });
-                    nextDepth = Math.min(4, cur.depth + 1);
+                    nextDepth = Math.min(6, cur.depth + 1);
                     if (lName) nextSuppressed = lName.toLowerCase();
                   }
                 }
-              } else if (
-                !nextInChrome &&
-                textLineCount < 20 &&
-                entries.length < MAX_FRAME_ENTRIES - 60 &&
-                el.childElementCount === 0 &&
-                !isSvgRoot
-              ) {
-                const rawTxt = fn.sanitize(el.textContent || '', 180);
-                const norm = rawTxt.toLowerCase();
-                if (
-                  rawTxt.length > 0 &&
-                  !/^[\s|/\-•·›»<>:;,.()\[\]{}—–]+$/.test(rawTxt) &&
-                  !(cur.suppressed && (cur.suppressed === norm || cur.suppressed.includes(norm)))
+              } else {
+                const pushedGroup = fn.classifyContainerGroup(
+                  el,
+                  tag,
+                  roleAttr,
+                  nextGroupStack,
+                  cur.depth,
+                  nInModal,
+                  nT,
+                  nB
+                );
+                if (pushedGroup) {
+                  nextGroupStack = [...nextGroupStack, pushedGroup];
+                  if (pushedGroup.rawTitle) nextSuppressed = pushedGroup.rawTitle.toLowerCase();
+                } else if (
+                  !nextInChrome &&
+                  textLineCount < 20 &&
+                  entries.length < MAX_FRAME_ENTRIES - 60 &&
+                  el.childElementCount === 0 &&
+                  !isSvgRoot
                 ) {
-                  const tr = rectCache || (rectCache = el.getBoundingClientRect());
-                  if (tr.width >= 4 && tr.height >= 4 && tr.bottom > nT + 2 && tr.top < nB - 2 && tr.right > nL + 2 && tr.left < nR - 2) {
-                    textLineCount++;
-                    entries.push({
-                      kind: 'line',
-                      text: `${'  '.repeat(Math.min(cur.depth, 4))}text "${rawTxt}"`,
-                      isTextLine: true,
-                    });
+                  const rawTxt = fn.sanitize(el.textContent || '', 180);
+                  const norm = rawTxt.toLowerCase();
+                  if (
+                    rawTxt.length > 0 &&
+                    !/^[\s|/\-•·›»<>:;,.()\[\]{}—–]+$/.test(rawTxt) &&
+                    !(cur.suppressed && (cur.suppressed === norm || cur.suppressed.includes(norm)))
+                  ) {
+                    const tr = rectCache || (rectCache = el.getBoundingClientRect());
+                    if (tr.width >= 4 && tr.height >= 4 && tr.bottom > nT + 2 && tr.top < nB - 2 && tr.right > nL + 2 && tr.left < nR - 2) {
+                      textLineCount++;
+                      entries.push({
+                        kind: 'line',
+                        text: `text "${rawTxt}"`,
+                        depth: cur.depth,
+                        isTextLine: true,
+                        ...(cur.groupStack && cur.groupStack.length > 0 ? { groupStack: cur.groupStack } : {}),
+                      });
+                    }
                   }
                 }
               }
@@ -2181,6 +2875,7 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
                 inChrome: nextInChrome,
                 inHoverReveal: nextInHoverReveal,
                 hasInteractiveAncestor: nextHasInteractiveAncestor,
+                groupStack: nextGroupStack,
               });
             }
           }
@@ -2204,6 +2899,7 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
               inChrome: nextInChrome,
               inHoverReveal: nextInHoverReveal,
               hasInteractiveAncestor: nextHasInteractiveAncestor,
+              groupStack: nextGroupStack,
             });
           }
         }
@@ -2364,13 +3060,20 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
           let jSort = iSort + 1;
           let minY = first.y;
           let maxY = first.y;
+          const firstStack = first.groupStack || [];
+          const firstTopId = firstStack.length > 0 ? firstStack[firstStack.length - 1].id : 0;
+          const firstStackLen = firstStack.length;
           while (jSort < entries.length) {
             const cand = entries[jSort];
+            if (cand.kind !== 'el') break;
+            const candStack = cand.groupStack || [];
+            const candTopId = candStack.length > 0 ? candStack[candStack.length - 1].id : 0;
             if (
-              cand.kind !== 'el' ||
               cand.area > 40000 ||
               cand.depth !== first.depth ||
               Boolean(cand.inModal) !== Boolean(first.inModal) ||
+              candStack.length !== firstStackLen ||
+              candTopId !== firstTopId ||
               Math.max(maxY, cand.y) - Math.min(minY, cand.y) > 10
             ) {
               break;
@@ -2436,6 +3139,7 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
           },
           scrollablePanes: cleanPanes,
           suspectedClosedShadow,
+          uniqueIconSvgs,
         };
       },
       { offX, offY, vw: frameVw, vh: frameVh, isMain: isMainFrame, wantText: extractText }
@@ -2500,79 +3204,21 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
   let firstModalElId: string | undefined;
   let firstSidebarElId: string | undefined;
 
-  const appendFrameEntries = (frame: any, offX: number, offY: number, entries: any[], baseIndent = 0) => {
-    for (const item of entries) {
-      if (lines.length >= MAX_LINES || totalChars >= MAX_CHARS) break;
-      if (item.kind === 'line') {
-        const line = `${'  '.repeat(baseIndent)}${item.text}`;
-        if (totalChars + line.length + 1 > MAX_CHARS) break;
-        lines.push(line);
-        totalChars += line.length + 1;
-        continue;
-      }
-      if (interactiveCounter >= MAX_INTERACTIVE) continue;
-      const id = `el-${++interactiveCounter}`;
-      if (!firstModalElId && item.inModal) firstModalElId = id;
-      if (!firstSidebarElId && item.inSidebar) firstSidebarElId = id;
-      runtime.axTargetMap.set(id, {
-        frame,
-        refKey: item.refKey,
-        role: item.role,
-        name: item.name,
-        value: item.value,
-        url: item.url,
-        frameOffX: offX,
-        frameOffY: offY,
-        inOverlay: Boolean(item.inModal),
-        fallbackPoint: { x: item.x, y: item.y },
-      });
-      if (typeof item.url === 'string' && item.url.startsWith('http')) {
-        runtime.linkMap.set(id, item.url);
-        runtime.recordObservedUrl(item.url);
-      }
-      if (item.isCanvas && Number(item.area) >= 1600) hasCanvas = true;
-      if (item.isCanvas && Number(item.area) >= 90000) hasWorkspaceCanvas = true;
-
-      const indent = '  '.repeat(Math.min(baseIndent + Number(item.depth || 0), 4));
-      let line = `${indent}- [${id}] ${item.role} "${item.name}"`;
-      if (item.role === 'link' && typeof item.url === 'string' && item.url.startsWith('http')) {
-        try {
-          const host = new URL(item.url).hostname.replace(/^www\./, '');
-          if (host) line += ` (-> ${host})`;
-        } catch {}
-      }
-      if (item.value && item.value !== item.name) {
-        line += ` (value: "${item.value}")`;
-      }
-      if (Array.isArray(item.extras) && item.extras.length > 0) {
-        line += ` [${item.extras.join(', ')}]`;
-      }
-      line += ` @ (${item.x}, ${item.y})`;
-      if (totalChars + line.length + 1 > MAX_CHARS) break;
-      lines.push(line);
-      totalChars += line.length + 1;
-    }
-  };
-
-  appendFrameEntries(page.mainFrame(), 0, 0, mainRes.entries || [], 0);
-  if (Array.isArray((mainRes as any).collectedHrefs)) {
-    for (const h of (mainRes as any).collectedHrefs) runtime.recordObservedUrl(h);
-  }
-
   const scrollablePanes: ScrollablePaneInfo[] = Array.isArray(mainRes.scrollablePanes) ? [...mainRes.scrollablePanes] : [];
   let pageText: string = mainRes.pageText || '';
   let pageTextMeta: NonNullable<RealBrowserState['pageTextMeta']> = mainRes.pageTextMeta;
   let scrollProgress: NonNullable<RealBrowserState['scrollProgress']> = mainRes.scrollProgress;
 
-  // Only probe child frames when the main-frame DFS actually saw at least one visible viewport <iframe>
-  if (Number(mainRes.visibleIframeCount || 0) > 0 && (interactiveCounter < MAX_INTERACTIVE || scrollablePanes.length < 8)) {
+  // Probe child frames before assembling AXT lines so all unique SVGs can be classified in a single batch
+  let childResults: Array<{ frame: any; box: any; frameRes: any } | null> = [];
+  if (Number(mainRes.visibleIframeCount || 0) > 0) {
     const childFrames = page
       .frames()
       .filter((f) => f !== page.mainFrame() && !f.isDetached() && !isNoisyAdFrameUrl(f.url()))
       .slice(0, 6);
     if (childFrames.length > 0) {
       const needIframeText = pageTextMeta.inViewportChars < 120;
-      const childResults = await Promise.all(
+      childResults = await Promise.all(
         childFrames.map((frame) => {
           const inspectFrame = async () => {
             try {
@@ -2643,57 +3289,246 @@ export async function extractFastState(runtime: ChromiumRuntime, page: Page): Pr
           ]);
         })
       );
+    }
+  }
 
-      for (const item of childResults) {
-        if (!item) continue;
-        const { frame, box, frameRes } = item;
-        const hasInteractive = Array.isArray(frameRes.entries) && frameRes.entries.some((e: any) => e.kind === 'el');
-        if (hasInteractive && interactiveCounter < MAX_INTERACTIVE && lines.length < MAX_LINES && totalChars < MAX_CHARS) {
-          const fTitle = (box.title || frameRes.title || '').replace(/"/g, "'").trim().slice(0, 70);
-          const header = `iframe${fTitle ? ` "${fTitle}"` : ''}`;
-          if (totalChars + header.length + 1 <= MAX_CHARS) {
-            lines.push(header);
-            totalChars += header.length + 1;
-            appendFrameEntries(frame, box.x, box.y, frameRes.entries, 1);
+  // Hybrid 3-stage SVG icon classification (cache -> Material/Lucide/Tabler bitmaps -> CLIP ONNX)
+  const allIconSvgs: AxtIconInput[] = [];
+  if (Array.isArray(mainRes.uniqueIconSvgs)) {
+    for (const ic of mainRes.uniqueIconSvgs) allIconSvgs.push(ic);
+  }
+  for (const item of childResults) {
+    if (item && Array.isArray(item.frameRes?.uniqueIconSvgs)) {
+      for (const ic of item.frameRes.uniqueIconSvgs) allIconSvgs.push(ic);
+    }
+  }
+  const iconMatches: Map<string, AxtIconClassification> =
+    allIconSvgs.length > 0
+      ? await classifyAxtIcons(allIconSvgs, {
+          waitForClip: Boolean(options?.waitForIconClip),
+          maxClipWaitMs: options?.waitForIconClip ? 15000 : 0,
+        })
+      : new Map();
+
+  const appendFrameEntries = (frame: any, offX: number, offY: number, entries: any[], baseIndent = 0) => {
+    // 1. Pre-scan interactive entries for liveness & single-child unlabeled wrapper collapsing
+    const groupsWithInteractive = new Set<number>();
+    const directElCount = new Map<number, number>();
+    const childGroupMap = new Map<number, Set<number>>();
+    for (const item of entries) {
+      if (item.kind !== 'el' || !Array.isArray(item.groupStack) || item.groupStack.length === 0) continue;
+      const gs = item.groupStack;
+      const topId = gs[gs.length - 1].id;
+      directElCount.set(topId, (directElCount.get(topId) || 0) + 1);
+      for (let gi = 0; gi < gs.length; gi++) {
+        groupsWithInteractive.add(gs[gi].id);
+        if (gi > 0) {
+          let kids = childGroupMap.get(gs[gi - 1].id);
+          if (!kids) {
+            kids = new Set<number>();
+            childGroupMap.set(gs[gi - 1].id, kids);
           }
-        }
-        if (frameRes.hasCanvas) hasCanvas = true;
-        if (frameRes.hasWorkspaceCanvas) hasWorkspaceCanvas = true;
-        if (Array.isArray((frameRes as any).collectedHrefs)) {
-          for (const h of (frameRes as any).collectedHrefs) runtime.recordObservedUrl(h);
-        }
-        offscreenAboveCount += Number(frameRes.offscreenAboveCount || 0);
-        offscreenBelowCount += Number(frameRes.offscreenBelowCount || 0);
-        if (Array.isArray(frameRes.scrollablePanes)) {
-          for (const fp of frameRes.scrollablePanes) {
-            if (scrollablePanes.length < 8) scrollablePanes.push(fp);
-          }
-        }
-        if (scrollablePanes.length < 8 && box.width >= 110 && box.height >= 75) {
-          const alreadyHasIframePane = scrollablePanes.some((p) => p.inIframe && Math.abs(p.x - (box.x + box.width / 2)) < 40);
-          if (!alreadyHasIframePane && frameRes.scrollProgress?.maxScrollY > 15) {
-            const sp = frameRes.scrollProgress;
-            scrollablePanes.push({
-              label: (box.title || frameRes.title || 'Iframe pane').slice(0, 42),
-              x: Math.round(box.x + box.width / 2),
-              y: Math.round(box.y + box.height / 2),
-              width: box.width,
-              height: box.height,
-              scrollY: sp.scrollY,
-              maxScrollY: sp.maxScrollY,
-              percent: sp.percent,
-              canScrollUp: sp.canScrollUp,
-              canScrollDown: sp.canScrollDown,
-              inModal: false,
-              inIframe: true,
-            });
-          }
-        }
-        if (frameRes.pageText && frameRes.pageText.length > pageText.length) {
-          pageText = frameRes.pageText;
-          pageTextMeta = frameRes.pageTextMeta;
+          kids.add(gs[gi].id);
         }
       }
+    }
+
+    const collapsedGroupIds = new Set<number>();
+    for (const item of entries) {
+      if (!Array.isArray(item.groupStack)) continue;
+      for (const g of item.groupStack) {
+        if (
+          g.collapsible &&
+          (directElCount.get(g.id) || 0) === 0 &&
+          (childGroupMap.get(g.id)?.size || 0) <= 1
+        ) {
+          collapsedGroupIds.add(g.id);
+        }
+      }
+    }
+
+    const getEffectiveStack = (rawStack: any): any[] => {
+      if (!Array.isArray(rawStack) || rawStack.length === 0) return [];
+      const filtered = rawStack.filter((g: any) => groupsWithInteractive.has(g.id) && !collapsedGroupIds.has(g.id));
+      if (filtered.length <= 5) return filtered;
+      // Preserve outermost region + innermost 4 nested semantic groups when unusually deep
+      return [filtered[0], ...filtered.slice(-4)];
+    };
+
+    let activeStack: any[] = [];
+
+    const pushGroupLine = (line: string) => {
+      if (lines.length >= MAX_LINES || totalChars + line.length + 1 > MAX_CHARS) return false;
+      lines.push(line);
+      totalChars += line.length + 1;
+      return true;
+    };
+
+    const syncGroupStack = (nextStack: any[]) => {
+      let lca = 0;
+      while (lca < activeStack.length && lca < nextStack.length && activeStack[lca].id === nextStack[lca].id) {
+        lca++;
+      }
+      for (let k = lca; k < nextStack.length; k++) {
+        const g = nextStack[k];
+        const gIndent = '  '.repeat(Math.min(baseIndent + Number(g.baseDepth || 0) + k, 6));
+        pushGroupLine(`${gIndent}${g.label}`);
+      }
+      activeStack = nextStack;
+    };
+
+    for (const item of entries) {
+      if (lines.length >= MAX_LINES || totalChars >= MAX_CHARS) break;
+      const effStack = getEffectiveStack(item.groupStack);
+
+      if (item.kind === 'line') {
+        if (item.isTextLine && Array.isArray(item.groupStack) && item.groupStack.length > 0 && effStack.length === 0) {
+          continue;
+        }
+        syncGroupStack(effStack);
+        const lineDepth = Math.min(baseIndent + Number(item.depth || 0) + effStack.length, 6);
+        const line = `${'  '.repeat(lineDepth)}${item.text}`;
+        if (totalChars + line.length + 1 > MAX_CHARS) break;
+        lines.push(line);
+        totalChars += line.length + 1;
+        continue;
+      }
+      if (interactiveCounter >= MAX_INTERACTIVE) continue;
+      syncGroupStack(effStack);
+
+      const id = `el-${++interactiveCounter}`;
+      if (!firstModalElId && item.inModal) firstModalElId = id;
+      if (!firstSidebarElId && item.inSidebar) firstSidebarElId = id;
+
+      let resolvedRole: string = item.role;
+      let resolvedName: string = item.name;
+      const resolvedExtras: string[] = Array.isArray(item.extras) ? [...item.extras] : [];
+      if (item.iconProbe?.hash) {
+        const iconMatch = iconMatches.get(item.iconProbe.hash);
+        if (iconMatch && iconMatch.label) {
+          if (item.iconProbe.mode === 'name') {
+            resolvedName = iconMatch.label;
+          } else if (item.iconProbe.mode === 'trailing' && iconMatch.isDropdownTrigger) {
+            if (!resolvedExtras.includes('dropdown')) {
+              resolvedExtras.push('dropdown');
+            }
+          } else if (
+            (item.iconProbe.mode === 'trailing' || item.iconProbe.mode === 'badge') &&
+            !iconMatch.directional
+          ) {
+            const lblLow = iconMatch.label.toLowerCase();
+            const nameLow = resolvedName.toLowerCase();
+            const isShortOrNumeric = /^\d/.test(resolvedName) || resolvedName.length <= 16;
+            if (isShortOrNumeric && !nameLow.includes(lblLow)) {
+              resolvedExtras.push(`icon: ${iconMatch.label}`);
+            }
+          } else if (item.iconProbe.mode === 'input' && !iconMatch.directional) {
+            const lblLow = iconMatch.label.toLowerCase();
+            if (lblLow === 'search' && resolvedRole === 'textbox') {
+              resolvedRole = 'searchbox';
+            }
+            if (!resolvedName.toLowerCase().includes(lblLow)) {
+              resolvedExtras.push(`icon: ${iconMatch.label}`);
+            }
+          }
+        }
+      }
+
+      const treePath = effStack.length > 0 ? effStack.map((g: any) => String(g.label)) : undefined;
+      runtime.axTargetMap.set(id, {
+        frame,
+        refKey: item.refKey,
+        role: resolvedRole,
+        name: resolvedName,
+        value: item.value,
+        url: item.url,
+        frameOffX: offX,
+        frameOffY: offY,
+        inOverlay: Boolean(item.inModal),
+        fallbackPoint: { x: item.x, y: item.y },
+        ...(treePath ? { treePath } : {}),
+      });
+      if (typeof item.url === 'string' && item.url.startsWith('http')) {
+        runtime.linkMap.set(id, item.url);
+        runtime.recordObservedUrl(item.url);
+      }
+      if (item.isCanvas && Number(item.area) >= 1600) hasCanvas = true;
+      if (item.isCanvas && Number(item.area) >= 90000) hasWorkspaceCanvas = true;
+
+      const indent = '  '.repeat(Math.min(baseIndent + Number(item.depth || 0) + effStack.length, 6));
+      let line = `${indent}- [${id}] ${resolvedRole} "${resolvedName}"`;
+      if (resolvedRole === 'link' && typeof item.url === 'string' && item.url.startsWith('http')) {
+        try {
+          const host = new URL(item.url).hostname.replace(/^www\./, '');
+          if (host) line += ` (-> ${host})`;
+        } catch {}
+      }
+      if (item.value && item.value !== resolvedName) {
+        line += ` (value: "${item.value}")`;
+      }
+      if (resolvedExtras.length > 0) {
+        line += ` [${resolvedExtras.join(', ')}]`;
+      }
+      line += ` @ (${item.x}, ${item.y})`;
+      if (totalChars + line.length + 1 > MAX_CHARS) break;
+      lines.push(line);
+      totalChars += line.length + 1;
+    }
+  };
+
+  appendFrameEntries(page.mainFrame(), 0, 0, mainRes.entries || [], 0);
+  if (Array.isArray((mainRes as any).collectedHrefs)) {
+    for (const h of (mainRes as any).collectedHrefs) runtime.recordObservedUrl(h);
+  }
+
+  for (const item of childResults) {
+    if (!item) continue;
+    const { frame, box, frameRes } = item;
+    const hasInteractive = Array.isArray(frameRes.entries) && frameRes.entries.some((e: any) => e.kind === 'el');
+    if (hasInteractive && interactiveCounter < MAX_INTERACTIVE && lines.length < MAX_LINES && totalChars < MAX_CHARS) {
+      const fTitle = (box.title || frameRes.title || '').replace(/"/g, "'").trim().slice(0, 70);
+      const header = `iframe${fTitle ? ` "${fTitle}"` : ''}`;
+      if (totalChars + header.length + 1 <= MAX_CHARS) {
+        lines.push(header);
+        totalChars += header.length + 1;
+        appendFrameEntries(frame, box.x, box.y, frameRes.entries, 1);
+      }
+    }
+    if (frameRes.hasCanvas) hasCanvas = true;
+    if (frameRes.hasWorkspaceCanvas) hasWorkspaceCanvas = true;
+    if (Array.isArray((frameRes as any).collectedHrefs)) {
+      for (const h of (frameRes as any).collectedHrefs) runtime.recordObservedUrl(h);
+    }
+    offscreenAboveCount += Number(frameRes.offscreenAboveCount || 0);
+    offscreenBelowCount += Number(frameRes.offscreenBelowCount || 0);
+    if (Array.isArray(frameRes.scrollablePanes)) {
+      for (const fp of frameRes.scrollablePanes) {
+        if (scrollablePanes.length < 8) scrollablePanes.push(fp);
+      }
+    }
+    if (scrollablePanes.length < 8 && box.width >= 110 && box.height >= 75) {
+      const alreadyHasIframePane = scrollablePanes.some((p) => p.inIframe && Math.abs(p.x - (box.x + box.width / 2)) < 40);
+      if (!alreadyHasIframePane && frameRes.scrollProgress?.maxScrollY > 15) {
+        const sp = frameRes.scrollProgress;
+        scrollablePanes.push({
+          label: (box.title || frameRes.title || 'Iframe pane').slice(0, 42),
+          x: Math.round(box.x + box.width / 2),
+          y: Math.round(box.y + box.height / 2),
+          width: box.width,
+          height: box.height,
+          scrollY: sp.scrollY,
+          maxScrollY: sp.maxScrollY,
+          percent: sp.percent,
+          canScrollUp: sp.canScrollUp,
+          canScrollDown: sp.canScrollDown,
+          inModal: false,
+          inIframe: true,
+        });
+      }
+    }
+    if (frameRes.pageText && frameRes.pageText.length > pageText.length) {
+      pageText = frameRes.pageText;
+      pageTextMeta = frameRes.pageTextMeta;
     }
   }
 

@@ -44,30 +44,38 @@ https://github.com/user-attachments/assets/3e1eabc1-20f7-4df3-9ecc-c47ffed3f63a
 | --- | --- |
 | `server.ts` & `server/` | Slim composition root wiring modular route handlers (`routes/`), WebSocket screencast (`ws/`), server-owned autonomous `AgentRunManager` (`agent/runManager.ts`), step executor, durable memory, action executor, prompt builder, and stagnation guards (`agent/`) |
 | `contracts/` | Consumer-segregated Core boundary contracts: `contracts/management/` (control-plane health/activity watchdog, JWT signing/provisioning, LLM & proxy setup endpoints, `requireManagementCaller` role guard) and `contracts/portal/` (browser-client auth/cookie/WS trust boundary, `/api/ui/config`, `/ws/screencast`, and bidirectional `/ws/agent` contracts) |
-| `chromiumManager.ts` & `chromium/` | `ChromiumManager` facade delegating lifecycle, stealth (`stealth.ts`), CDP helpers (`cdpHelpers.ts`), AXT/DOM extractors (`fastStateExtractor.ts`, `nativeAxExtractor.ts`), 6-mode classifier (`uiClassifier.ts`), live screencast (`screencast.ts`), manual input (`manualInput.ts`), navigation (`navigation.ts`), and action handlers (`actions/`) |
+| `chromiumManager.ts` & `chromium/` | `ChromiumManager` facade delegating lifecycle, stealth (`stealth.ts`), CDP helpers (`cdpHelpers.ts`), hierarchical AXT/DOM extractors (`fastStateExtractor.ts`, `nativeAxExtractor.ts`), 3-stage SVG icon pipeline (`axtIcons/`), 6-mode classifier (`uiClassifier.ts`), live screencast (`screencast.ts`), manual input (`manualInput.ts`), navigation (`navigation.ts`), and action handlers (`actions/`) |
 | `actionVerification.ts` | Post-action verification receipts (`CONFIRMED_UPDATE`, `POPUP_OPENED_UNCONFIRMED`, `REVERTED_OR_UNCHANGED`, etc.) & URL provenance checks |
-| `llmProvider.ts` & `llm/` | `LlmGateway` facade delegating to OpenAI-compatible HTTP/SSE transport (`openaiAdapter.ts`), JSON/think stream parser (`streamParser.ts`), retry/error parser (`jsonParser.ts`), config store (`configStore.ts`), and shared types (`types.ts`) |
+| `llmProvider.ts` & `llm/` | `LlmGateway` facade delegating to OpenAI-compatible HTTP/SSE transport (`openaiAdapter.ts` with per-phase timeout progress logs & automatic timeout retries), JSON/think stream parser (`streamParser.ts`), retry/error parser (`jsonParser.ts`), config store (`configStore.ts`), and shared types (`types.ts`) |
 | `coreAuth.ts` & `coreActivity.ts` | Backward-compatible re-export shims over `contracts/portal/auth.ts` and `contracts/management/activity.ts` |
 | `extensionManager.ts` & `firefox-extension/` | Long-polling command bridge and sidebar integration for desktop Firefox |
 | `src/` | Monochrome workspace UI: lazy-loaded local `StudioWorkbench` (Browser + Chat + Modals + Payload Inspector) when auth is off, and locked full-bleed `ViewportOnlyBrowser` (no chat, modals, AX drawer, or inspector) when `REQUIRE_CORE_AUTH` / `CORE_SIGNING_SECRET` is active |
-| `tests/` | Deterministic unit tests (`npm test`) covering URL provenance, AXT receipt diffing, JWT auth, freeze-aware activity tracking, server-run lifecycle, boundary contracts, and production viewport lockdown |
+| `tests/` | Unit & Chromium integration tests (`npm test`) covering URL provenance, AXT receipt diffing, deep hierarchical AXT grouping, hybrid icon classification & non-blocking background CLIP, LLM timeout retries, JWT auth, freeze-aware activity tracking, server-run lifecycle, boundary contracts, and production viewport lockdown |
 
 ---
 
 ## Key Reliability Systems
 
-### 1. Low-Latency DOM Extraction & Caching
+### 1. Low-Latency DOM Extraction & Deep Hierarchical AXT
+- **Deep Semantic Tree Hierarchy**: `fastStateExtractor.ts` structures the Accessibility Tree with multi-level semantic nesting (up to 7 levels) across landmarks (`header`, `footer`, `aside`, `navigation`), ARIA collections (`toolbar`, `tablist`, `tree`, `group`), collapsible sections/accordions (`section`, `<details>`, `<fieldset>`), repeating/nested entities (`card`, `row`, `item`, `comment`, `reply`), and nested `treeitem` branches.
+- **LCA Grouping & Wrapper Collapsing**: Synchronizes container headers via lowest-common-ancestor (`syncGroupStack`) diffing, strips empty or redundant unlabeled single-child wrappers, and attaches compact `treePath` provenance to each `AxTargetEntry` so controls stay grounded inside their exact card, sidebar, or thread without bloating tokens.
 - **Dual-Epoch `MutationObserver`**: Separates minor UI noise (`__aiDomEpoch`, including lazy `<img>`/`<svg>`/non-widget CSS churn) from structural/control updates (`__aiMajorDomEpoch`) so `getState` reuses cached snapshots in ~10–50ms without missing modals, inputs, or focus changes.
 - **Viewport-Pruned Traversal**: Skips redundant layout reads on offscreen text nodes and deep subtrees, filters noisy ad/tracker iframes, and uses navigation/settle detection to avoid stalling or double-clicking on `<a href>` transitions.
 
-### 2. Action Verification & Anti-Hallucination Guards
+### 2. Hybrid 3-Stage AXT SVG Icon Pipeline (`chromium/axtIcons/`)
+Resolves unlabeled `<svg>` icon buttons, `<use href="#...">` symbol references, trailing chevron `[dropdown]` triggers (including CSS-rotated chevrons), sibling input icons, and status badges directly inside the AXT—no screenshot required:
+- **Stage 0 — Hash LRU Cache (`< 0.1ms`)**: Instant lookup by normalized SVG structure + style hash.
+- **Stage 1 — Orientation-Preserving Bitmap Matcher (`bitmapMatcher.ts`)**: Renders SVGs into tight-cropped 24×24 ink grids via `Resvg` (`loadSystemFonts: false`) and compares against Material, Lucide, and Tabler references while preserving directionality (e.g., `dropdown arrow` vs. `next arrow`).
+- **Stage 2 — Non-Blocking CLIP ONNX Fallback (`clipClassifier.ts`)**: Uses `Xenova/clip-vit-base-patch32` (`q8`) for custom SVGs that miss Stage 1. On live agent turns, Stage 2 misses are queued into a deduplicated background worker (in 8-icon chunks) so `click` and `getState` never block on CPU ONNX inference while warming Stage 0 cache for subsequent turns (`waitForIconClip: true` remains available for synchronous extraction).
+
+### 3. Action Verification & Anti-Hallucination Guards
 - **Verified Action Receipts**: Every action diffs pre/post Accessibility Tree snapshots and field values. Unconfirmed combobox inputs are flagged as `POPUP_OPENED_UNCONFIRMED` (prompting explicit option selection instead of blindly pressing Enter), and silent dropdown reverts are flagged as `REVERTED_OR_UNCHANGED`.
 - **URL Provenance Check**: Blocks guessed deep paths or query strings never observed in browser links, open tabs, memory, or the user prompt—forcing real search or UI navigation instead.
 - **Bounded Working Memory**: Tracks structured `facts`, `candidates`, `working_notes`, and auto-captured `failed_routes` (403/404, CAPTCHAs, dead domains, stalled loops) across turns.
 
-### 3. Heavy UI & Spatial Controls
+### 4. Heavy UI, Spatial Controls & Execution Resilience
 - **Nested Scrollable Panes**: Detects and targets independent scrollable containers (sidebars, modals, split tables, iframes) alongside document scrolling and `scroll_to_text`.
-- **Coordinate & Path Actions**: Supports `click_visual`, `click_at`, `select_option`, `hover`, `hover_at`, `right_click`, `double_click`, `zoom_inspect`, `paste_data` (`tsv`/`html`/`svg`), `copy_read`, `run_macro`, and multi-point `drag_and_drop` paths.
+- **Coordinate & Path Actions**: Supports `click_visual`, `click_at`, `select_option`, `hover`, `hover_at`, `right_click`, `double_click`, `zoom_inspect`, `paste_data` (`tsv`/`html`/`svg`), `copy_read`, `run_macro`, and multi-point `drag_and_drop` paths, using `behavior: 'instant'` scroll-into-view to avoid smooth-scroll coordinate drift before pointer events.
 - **Native Stealth**: Uses Patchright's C++/CDP-level stealth with full Chromium (`channel: 'chromium'`), host-consistent `User-Agent`/WebGL, and automatic egress-IP timezone synchronization.
 
 ---

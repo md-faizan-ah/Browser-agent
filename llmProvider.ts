@@ -117,6 +117,13 @@ export class LlmGateway {
     return Boolean(this.customSettings.supportsReasoning && this.customSettings.reasoningMode !== 'off');
   }
 
+  public isCustomThoughtActive(hasScreenshot: boolean = false): boolean {
+    if (this.isNativeReasoningActive(hasScreenshot)) {
+      return false;
+    }
+    return Boolean(this.customSettings.customThoughtEnabled);
+  }
+
   public configure(next: {
     provider?: LlmProviderType;
     custom?: Partial<CustomLlmSettings> & { apiKey?: string; visionApiKey?: string };
@@ -124,6 +131,7 @@ export class LlmGateway {
     visionApiKey?: string;
   }): LlmPublicConfig {
     const candidate: CustomLlmSettings = { ...this.customSettings };
+    const wasSupportsReasoning = this.customSettings.supportsReasoning;
 
     if (next.custom) {
       if (typeof next.custom.baseUrl === 'string') {
@@ -161,14 +169,24 @@ export class LlmGateway {
           next.custom.reasoningParamFormat
         );
       }
+      if (typeof next.custom.customThoughtEnabled === 'boolean') {
+        candidate.customThoughtEnabled = next.custom.customThoughtEnabled;
+      }
       if (!candidate.supportsReasoning) {
         candidate.reasoningMode = 'off';
+        if (wasSupportsReasoning && next.custom.customThoughtEnabled === undefined) {
+          candidate.customThoughtEnabled = true;
+        }
+      } else if (candidate.reasoningMode !== 'off') {
+        candidate.customThoughtEnabled = false;
       }
       if (typeof next.custom.temperature === 'number' && Number.isFinite(next.custom.temperature)) {
         candidate.temperature = Math.max(0, Math.min(1.5, next.custom.temperature));
       }
-      if (typeof next.custom.maxTokens === 'number' && Number.isFinite(next.custom.maxTokens)) {
-        candidate.maxTokens = Math.max(256, Math.min(8192, Math.round(next.custom.maxTokens)));
+      if (next.custom.maxTokens === null) {
+        candidate.maxTokens = 2400;
+      } else if (typeof next.custom.maxTokens === 'number' && Number.isFinite(next.custom.maxTokens)) {
+        candidate.maxTokens = Math.max(256, Math.min(32768, Math.round(next.custom.maxTokens)));
       }
       if (typeof next.custom.timeoutMs === 'number' && Number.isFinite(next.custom.timeoutMs)) {
         candidate.timeoutMs = Math.max(3000, Math.min(120000, Math.round(next.custom.timeoutMs)));
@@ -222,9 +240,11 @@ export class LlmGateway {
   public async generate(request: LlmInferenceRequest): Promise<LlmInferenceResult> {
     const useVlmFallback = this.isVisionFallbackActive(Boolean(request.hasScreenshot));
     const nativeReasoning = this.isNativeReasoningActive(Boolean(request.hasScreenshot));
+    const customThought = request.customThought ?? this.isCustomThoughtActive(Boolean(request.hasScreenshot));
     const reqWithReasoning: LlmInferenceRequest = {
       ...request,
       nativeReasoning: request.nativeReasoning ?? nativeReasoning,
+      customThought,
     };
 
     if (useVlmFallback) {

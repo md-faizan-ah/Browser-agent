@@ -108,6 +108,7 @@ export interface AxTargetEntry {
   frameOffY?: number;
   inOverlay?: boolean;
   fallbackPoint?: { x: number; y: number };
+  treePath?: string[];
 }
 
 export interface StateSnapshotCache {

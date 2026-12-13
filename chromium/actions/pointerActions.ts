@@ -118,7 +118,7 @@ export async function clickUnsafe(
               }
               let r = rawEl.getBoundingClientRect();
               if (r.width <= 0 || r.height <= 0 || r.bottom <= 4 || r.top >= docVh - 4 || r.right <= 4 || r.left >= docVw - 4) {
-                rawEl.scrollIntoView({ block: 'center', inline: 'nearest' });
+                rawEl.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior });
                 r = rawEl.getBoundingClientRect();
               }
               if (r.width <= 0 || r.height <= 0) return { canMouseClick: false, isLinkOrCheck, needsHoverWake: isHoverHidden };
@@ -445,7 +445,7 @@ export async function clickUnsafe(
                 const inIframe = doc !== document;
                 let r = rawEl.getBoundingClientRect();
                 if (r.width <= 0 || r.height <= 0 || r.bottom <= 4 || r.top >= docVh - 4 || r.right <= 4 || r.left >= docVw - 4) {
-                  rawEl.scrollIntoView({ block: 'center', inline: 'nearest' });
+                  rawEl.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior });
                   r = rawEl.getBoundingClientRect();
                 }
                 if (r.width <= 0 || r.height <= 0) return { canMouseClick: false, inIframe };
@@ -1352,7 +1352,7 @@ export async function clickVisualUnsafe(
           const vh = win.innerHeight || 800;
           let r = target.getBoundingClientRect();
           if (r.top < 4 || r.bottom > vh - 4 || r.left < 4 || r.right > vw - 4) {
-            target.scrollIntoView({ block: 'center', inline: 'nearest' });
+            target.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior });
             r = target.getBoundingClientRect();
           }
           const lx = Math.max(1, Math.min(vw - 1, Math.round(r.left + r.width / 2)));

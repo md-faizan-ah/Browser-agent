@@ -82,7 +82,7 @@ export async function resolveCdpTarget(
           const vw = window.innerWidth || 1280;
           const vh = window.innerHeight || 800;
           if (r.width <= 0 || r.height <= 0 || r.bottom <= 4 || r.top >= vh - 4 || r.right <= 4 || r.left >= vw - 4) {
-            el.scrollIntoView({ block: 'center', inline: 'nearest' });
+            el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior });
             r = el.getBoundingClientRect();
           }
           return { x: r.left, y: r.top, width: r.width, height: r.height };
@@ -114,7 +114,7 @@ export async function resolveAxEntryBox(
           const vw = window.innerWidth || 1280;
           let r = el.getBoundingClientRect();
           if (r.width <= 0 || r.height <= 0 || r.bottom <= 4 || r.top >= vh - 4 || r.right <= 4 || r.left >= vw - 4) {
-            el.scrollIntoView({ block: 'center', inline: 'nearest' });
+            el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior });
             r = el.getBoundingClientRect();
           }
           if (r.width <= 0 || r.height <= 0) return null;

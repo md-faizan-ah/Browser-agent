@@ -40,6 +40,14 @@ import {
   updateTaskProgressAndCaptureFailedRoutes,
 } from '../server/agent/decisionGuardrails.ts';
 import { extractNativeAccessibilityTree, findPriorityOverlayRootIds } from '../chromium/nativeAxExtractor.ts';
+import { extractFastState } from '../chromium/fastStateExtractor.ts';
+import {
+  classifyAxtIcons,
+  clearAxtIconCacheForTests,
+  waitForBackgroundClipIdleForTests,
+  warmUpAxtIconClassifier,
+} from '../chromium/axtIcons/index.ts';
+import { chromium } from 'patchright';
 import { transformSync as esbuildTransformSync } from 'esbuild';
 import { parseAst } from 'vite';
 import fs from 'node:fs';
@@ -52,9 +60,11 @@ import {
   parseModelJsonResponse,
 } from '../llmProvider.ts';
 import {
+  OpenAiCompatibleAdapter,
   buildEndpointUrls,
   resolveReasoningParams,
 } from '../llm/openaiAdapter.ts';
+import { buildRetryFeedbackMessage } from '../llm/jsonParser.ts';
 import {
   applyPersistedConfigToSettings,
   createDefaultCustomSettingsFromEnv,
@@ -1627,4 +1637,846 @@ test('extractNativeAccessibilityTree aborts cleanly without overwriting existing
   assert.equal(runtime.axTargetMap.get('el-1'), sentinelTarget);
   assert.equal(runtime.axTargetMap.size, 1);
   assert.equal(runtime.linkMap.get('el-1'), 'https://example.com');
+});
+
+test('Prompt builder enforces word-level thought guidance and nudges when prior thought drifted over budget', async () => {
+  const sys = buildSystemInstruction(false);
+  assert.ok(sys.includes('under 35 words / <= 250 chars'));
+
+  const baseLiveState: any = {
+    url: 'https://example.com/',
+    title: 'Example',
+    activeTabId: 'tab-1',
+    tabs: [{ id: 'tab-1', title: 'Example', url: 'https://example.com/' }],
+    accessibilityTree: '- [el-1] button "Continue" @ (100, 100)',
+    pageText: 'Example page',
+  };
+
+  const conciseCtx = await buildAgentTurnContext({
+    history: [
+      {
+        role: 'agent',
+        thought: 'Page ready; clicking Continue.',
+        visual_summary: 'Button visible.',
+        agent_text: 'Clicking Continue.',
+        action: { type: 'click', target: 'el-1', summary: 'Click Continue' },
+        task_status: 'processing',
+        should_call_myself: true,
+      },
+    ],
+    currentLiveState: baseLiveState,
+    isChromium: true,
+    visionAvailable: false,
+    myself: true,
+    timestamp: new Date().toISOString(),
+    user_prompt: '',
+    active_task: null,
+    agent_memory: null,
+  });
+  assert.ok(!conciseCtx.currentTurnPrompt.includes('[THOUGHT BUDGET EXCEEDED]'));
+  assert.ok(conciseCtx.currentTurnPrompt.includes('under 35 words (<= 250 chars)'));
+
+  const bloatedCtx = await buildAgentTurnContext({
+    history: [
+      {
+        role: 'agent',
+        thought: 'Long rambling explanation. '.repeat(20),
+        visual_summary: 'Button visible.',
+        agent_text: 'Clicking Continue.',
+        action: { type: 'click', target: 'el-1', summary: 'Click Continue' },
+        task_status: 'processing',
+        should_call_myself: true,
+      },
+    ],
+    currentLiveState: baseLiveState,
+    isChromium: true,
+    visionAvailable: false,
+    myself: true,
+    timestamp: new Date().toISOString(),
+    user_prompt: '',
+    active_task: null,
+    agent_memory: null,
+  });
+  assert.ok(bloatedCtx.currentTurnPrompt.includes('[THOUGHT BUDGET EXCEEDED]'));
+});
+
+test('Custom Thought toggle auto-disables with Native Reasoning and omits thought cleanly when OFF', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'custom-thought-test-'));
+  const cfgFile = path.join(tmpDir, 'llm-cfg.json');
+  try {
+    const gateway = new LlmGateway(cfgFile);
+    gateway.configure({
+      custom: {
+        baseUrl: 'https://openrouter.ai/api/v1',
+        model: 'test-model',
+        supportsReasoning: false,
+        customThoughtEnabled: true,
+      },
+    });
+    assert.equal(gateway.isCustomThoughtActive(false), true);
+
+    // Explicitly turning Custom Thought OFF while Native Reasoning is OFF
+    gateway.configure({
+      custom: {
+        supportsReasoning: false,
+        customThoughtEnabled: false,
+      },
+    });
+    assert.equal(gateway.getPublicConfig().custom.customThoughtEnabled, false);
+    assert.equal(gateway.isCustomThoughtActive(false), false);
+
+    // Turning Native Reasoning ON forces Custom Thought OFF cleanly
+    gateway.configure({
+      custom: {
+        supportsReasoning: true,
+        reasoningMode: 'low',
+        customThoughtEnabled: true,
+      },
+    });
+    assert.equal(gateway.getPublicConfig().custom.customThoughtEnabled, false);
+    assert.equal(gateway.isNativeReasoningActive(false), true);
+    assert.equal(gateway.isCustomThoughtActive(false), false);
+
+    // Turning Native Reasoning back OFF restores Custom Thought ON by default if not explicitly overridden
+    gateway.configure({
+      custom: {
+        supportsReasoning: false,
+      },
+    });
+    assert.equal(gateway.getPublicConfig().custom.customThoughtEnabled, true);
+    assert.equal(gateway.isCustomThoughtActive(false), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // Prompt, schema, history, retry feedback, and decision normalization omit thought cleanly when OFF
+  const sysNoThought = buildSystemInstruction(false, false);
+  assert.ok(!sysNoThought.includes("Write 'thought'"));
+
+  const schemaWithThought = buildAgentResponseSchema(false, true);
+  assert.deepEqual(Object.keys(schemaWithThought.properties).slice(0, 3), [
+    'thought',
+    'action',
+    'visual_summary',
+  ]);
+  assert.deepEqual(schemaWithThought.required.slice(0, 3), ['thought', 'action', 'visual_summary']);
+
+  const schemaNoThought = buildAgentResponseSchema(false, false);
+  assert.equal((schemaNoThought.properties as any).thought, undefined);
+  assert.ok(!schemaNoThought.required.includes('thought'));
+  assert.deepEqual(Object.keys(schemaNoThought.properties).slice(0, 2), ['action', 'visual_summary']);
+  assert.deepEqual(schemaNoThought.required.slice(0, 2), ['action', 'visual_summary']);
+
+  const noThoughtCtx = await buildAgentTurnContext({
+    history: [
+      {
+        role: 'agent',
+        thought: 'Long prior thought '.repeat(25),
+        visual_summary: 'Home loaded.',
+        agent_text: 'Clicking Search.',
+        action: { type: 'click', target: 'el-1', summary: 'Click Search' },
+        task_status: 'processing',
+        should_call_myself: true,
+      },
+    ],
+    currentLiveState: {
+      url: 'https://example.com/',
+      title: 'Example',
+      activeTabId: 'tab-1',
+      tabs: [{ id: 'tab-1', title: 'Example', url: 'https://example.com/' }],
+      accessibilityTree: '- [el-1] button "Search" @ (100, 100)',
+      pageText: 'Example',
+    },
+    isChromium: true,
+    visionAvailable: false,
+    customThoughtEnabled: false,
+    myself: true,
+    timestamp: new Date().toISOString(),
+    user_prompt: '',
+    active_task: null,
+    agent_memory: null,
+  });
+
+  const histJson = JSON.parse(noThoughtCtx.llmMessages[0].text);
+  assert.equal('thought' in histJson, false);
+  assert.deepEqual(Object.keys(histJson).slice(0, 2), ['action', 'visual_summary']);
+  assert.ok(!noThoughtCtx.currentTurnPrompt.includes('[THOUGHT BUDGET EXCEEDED]'));
+  assert.ok(!noThoughtCtx.currentTurnPrompt.includes("Keep 'thought'"));
+
+  const retryMsg = buildRetryFeedbackMessage(
+    1,
+    2,
+    new LlmDiagnosticError('truncated', {
+      origin: 'inference',
+      category: 'INFERENCE_TRUNCATED_LENGTH',
+      retryable: true,
+      diagnostics: {
+        provider: 'custom',
+        model: 'test-model',
+        attempt: 1,
+        maxRetries: 2,
+        finishReason: 'length',
+      },
+    }),
+    { includeThought: false }
+  );
+  assert.ok(!retryMsg.includes('"thought"'));
+
+  const normalized = normalizeAgentDecision({
+    llmResult: {
+      parsed: {
+        visual_summary: 'Search page',
+        agent_text: 'Clicking Search.',
+        action: { type: 'click', target: 'el-1', summary: 'Click Search' },
+        task_status: 'processing',
+        should_call_myself: true,
+      },
+    },
+    active_task: null,
+    agent_memory: null,
+    incomingMemoryState: normalizeAndBoundAgentMemory(null),
+    visionAvailable: false,
+    hasScreenshot: false,
+    myself: false,
+    preAccessibilityTree: '- [el-1] button "Search" @ (100, 100)',
+    currentUrl: 'https://example.com/',
+  });
+  assert.equal(normalized.decision.thought, '');
+  assert.equal(typeof OpenAiCompatibleAdapter, 'function');
+});
+
+test('extractFastState extracts nested cursor:pointer location options inside open_overlay wrappers in real Chromium', async () => {
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    await page.setContent(`
+      <!doctype html>
+      <html>
+        <body style="margin:0; font-family: sans-serif;">
+          <main style="padding: 40px;">
+            <button type="button">Shop now</button>
+            <button type="button" aria-haspopup="listbox" aria-expanded="false">1 kg</button>
+            <button type="button" aria-haspopup="menu" aria-expanded="true">Sort</button>
+          </main>
+          <!-- Simulate BigBasket floating location overlay wrapped in a clickable/expanded portal container -->
+          <div
+            role="button"
+            tabindex="0"
+            aria-expanded="true"
+            aria-label="Delivery in 10 mins Select Location"
+            style="position: fixed; top: 64px; right: 40px; width: 420px; z-index: 999; background: #fff; border: 1px solid #ddd; padding: 16px; cursor: pointer;"
+          >
+            <div>Select a location for delivery</div>
+            <div>Choose your address location to see product availability and delivery options</div>
+            <input
+              type="search"
+              placeholder="Search for area or street name"
+              value="Mumbai Central"
+              style="width: 100%; height: 36px; margin: 8px 0;"
+            />
+            <div style="max-height: 220px; overflow-y: auto; cursor: pointer;">
+              <div class="loc-opt" style="padding: 10px; cursor: pointer;">
+                Mumbai Central, Mumbai, Maharashtra, India
+              </div>
+              <div class="loc-opt" style="padding: 10px; cursor: pointer;">
+                <span style="display: block; font-weight: 600;">Mumbai Central</span>
+                <span style="display: block; font-size: 12px;">Jehangir Boman Behram Road, RBI Staff Colony, Mumbai Central, Mumbai, Maharashtra, India</span>
+              </div>
+              <div class="loc-opt" style="padding: 10px; cursor: pointer;">
+                <span style="display: block; font-weight: 600;">Mumbai Central</span>
+                <span style="display: block; font-size: 12px;">Mumbai Central, Mumbai, Maharashtra, India</span>
+              </div>
+            </div>
+          </div>
+        </body>
+      </html>
+    `);
+
+    const runtime: any = {
+      axTargetMap: new Map(),
+      linkMap: new Map(),
+      recordObservedUrl: () => {},
+    };
+    const res = await extractFastState(runtime, page);
+    const tree = res.accessibilityTree;
+
+    assert.ok(tree.includes('open_overlay "Delivery in 10 mins Select Location"'), tree);
+    assert.ok(!tree.includes('button "Delivery in 10 mins Select Location"'), tree);
+    assert.ok(tree.includes('searchbox "Search for area or street name"'), tree);
+    assert.ok(tree.includes('button "1 kg" [haspopup: listbox, expanded: false]'), tree);
+    assert.ok(tree.includes('button "Sort" [haspopup: menu, expanded: true]'), tree);
+    const parsedSnap = parseAxtSnapshot(tree);
+    assert.ok(parsedSnap.nodes.some((n) => n.role === 'button' && n.name === '1 kg' && n.extras.includes('haspopup: listbox')));
+
+    const optLines = tree
+      .split('\n')
+      .filter((line) => line.includes('Mumbai Central') && /\bbutton\b/.test(line));
+    assert.equal(optLines.length, 3, `Expected 3 clickable suggestion rows, got:\n${tree}`);
+    assert.ok(optLines.some((l) => l.includes('Jehangir Boman Behram Road')), tree);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('axtIcons hybrid pipeline handles Stage 0 cache, Stage 1 directional bitmaps, and Stage 2 CLIP ONNX fallback', async () => {
+  clearAxtIconCacheForTests();
+
+  const chevronDownSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
+  const chevronRightSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>';
+  // Custom double-ring / off-axis shopping cart SVG styled distinctly enough to miss tight Stage 1 bitmap thresholds and route to CLIP ONNX
+  const stylizedCartSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="currentColor">' +
+    '<path d="M2 5h4.5l3.1 14.2a2 2 0 0 0 2 1.6h12.2a2 2 0 0 0 1.9-1.4l2.8-9.4H9.2l-.6-2.8A2 2 0 0 0 6.6 5H2zm8.8 7h15.1l-2.1 7H11.9l-1.1-7z"/>' +
+    '<circle cx="13" cy="26" r="2.6"/><circle cx="24" cy="26" r="2.6"/>' +
+    '</svg>';
+
+  const firstPass = await classifyAxtIcons(
+    [
+      { hash: 'chev-down', svg: chevronDownSvg },
+      { hash: 'chev-right', svg: chevronRightSvg },
+      { hash: 'custom-cart', svg: stylizedCartSvg },
+    ],
+    { waitForClip: true, maxClipWaitMs: 30000 }
+  );
+
+  const downHit = firstPass.get('chev-down');
+  assert.ok(downHit);
+  assert.equal(downHit.stage, 'bitmap');
+  assert.equal(downHit.label, 'dropdown arrow');
+  assert.equal(downHit.isDropdownTrigger, true);
+
+  const rightHit = firstPass.get('chev-right');
+  assert.ok(rightHit);
+  assert.equal(rightHit.stage, 'bitmap');
+  assert.equal(rightHit.label, 'next arrow');
+  assert.equal(rightHit.isDropdownTrigger, false);
+
+  const cartHit = firstPass.get('custom-cart');
+  assert.ok(cartHit);
+  assert.equal(cartHit.label, 'shopping cart');
+  assert.ok(cartHit.stage === 'bitmap' || cartHit.stage === 'clip', `Unexpected stage: ${cartHit.stage}`);
+  assert.equal(cartHit.isDropdownTrigger, false);
+
+  // Stage 0 cache verification on second call
+  const secondPass = await classifyAxtIcons([{ hash: 'chev-down', svg: chevronDownSvg }]);
+  assert.equal(secondPass.get('chev-down')?.stage, 'cache');
+  assert.equal(secondPass.get('chev-down')?.isDropdownTrigger, true);
+});
+
+test('extractFastState resolves unlabeled icon buttons, <use> SVG symbols, and non-ARIA chevron dropdown buttons in Chromium', async () => {
+  clearAxtIconCacheForTests();
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    await page.setContent(`
+      <!doctype html>
+      <html>
+        <head>
+          <style>
+            .tw-stroke { fill: none; stroke: #222; }
+            .rot-down { transform: rotate(90deg); }
+          </style>
+        </head>
+        <body style="margin:0; padding:32px; font-family: sans-serif;">
+          <svg style="display:none" aria-hidden="true">
+            <symbol id="sym-search" viewBox="0 0 24 24">
+              <circle cx="11" cy="11" r="8" fill="none" stroke="currentColor" stroke-width="2"/>
+              <path d="m21 21-4.3-4.3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            </symbol>
+          </svg>
+
+          <!-- BigBasket-style pack selector with visual down chevron only, zero aria-haspopup/aria-expanded -->
+          <button type="button" style="display:inline-flex; align-items:center; gap:8px; padding:6px 12px;">
+            <span>500 g</span>
+            <svg class="tw-stroke" width="16" height="16" viewBox="0 0 24 24">
+              <path stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m6 9 6 6 6-6"/>
+            </svg>
+          </button>
+
+          <!-- Labeled button whose right-chevron is rotated 90deg via CSS into a down chevron -->
+          <button type="button" style="display:inline-flex; align-items:center; gap:8px; padding:6px 12px;">
+            <span>Category</span>
+            <svg class="tw-stroke rot-down" width="16" height="16" viewBox="0 0 24 24">
+              <path stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m9 18 6-6-6-6"/>
+            </svg>
+          </button>
+
+          <!-- Labeled button with right arrow: must NOT be flagged [dropdown] -->
+          <button type="button" style="display:inline-flex; align-items:center; gap:8px; padding:6px 12px;">
+            <span>Continue</span>
+            <svg class="tw-stroke" width="16" height="16" viewBox="0 0 24 24">
+              <path stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m9 18 6-6-6-6"/>
+            </svg>
+          </button>
+
+          <!-- Unlabeled icon-only buttons (inline close + <use> search) -->
+          <button type="button" style="padding:8px;">
+            <svg class="tw-stroke" width="20" height="20" viewBox="0 0 24 24">
+              <path stroke-width="2" stroke-linecap="round" d="M18 6 6 18"/><path stroke-width="2" stroke-linecap="round" d="m6 6 12 12"/>
+            </svg>
+          </button>
+          <button type="button" style="padding:8px;">
+            <svg width="20" height="20"><use href="#sym-search"/></svg>
+          </button>
+        </body>
+      </html>
+    `);
+
+    const runtime: any = {
+      axTargetMap: new Map(),
+      linkMap: new Map(),
+      recordObservedUrl: () => {},
+    };
+    const res = await extractFastState(runtime, page, { waitForIconClip: true });
+    const tree = res.accessibilityTree;
+
+    assert.ok(tree.includes('button "500 g" [dropdown]'), tree);
+    assert.ok(tree.includes('button "Category" [dropdown]'), tree);
+    assert.ok(tree.includes('button "Continue" @'), tree);
+    assert.ok(!tree.includes('button "Continue" [dropdown]'), tree);
+    assert.ok(tree.includes('button "close" @'), tree);
+    assert.ok(tree.includes('button "search" @'), tree);
+    assert.ok(!tree.includes('button "icon button"'), tree);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('extractFastState groups icons inside header/navigation/card tree nodes and binds sibling input/badge icons', async () => {
+  clearAxtIconCacheForTests();
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    await page.setContent(`
+      <!doctype html>
+      <html>
+        <head>
+          <style>
+            .tw-stroke { fill: none; stroke: #222; }
+            .grid { display: flex; gap: 24px; margin-top: 24px; }
+            .product-card { width: 240px; border: 1px solid #ddd; padding: 12px; }
+          </style>
+        </head>
+        <body style="margin:0; font-family: sans-serif;">
+          <header style="display:flex; align-items:center; justify-content:space-between; padding:12px 24px; border-bottom:1px solid #eee;">
+            <nav>
+              <ul style="display:flex; gap:16px; list-style:none; margin:0; padding:0;">
+                <li><a href="https://example.com/deals">Deals</a></li>
+                <li><a href="https://example.com/fresh">Fresh</a></li>
+              </ul>
+            </nav>
+            <div class="search-box" style="display:flex; align-items:center; gap:6px; border:1px solid #ccc; padding:4px 8px;">
+              <svg class="tw-stroke" width="16" height="16" viewBox="0 0 24 24">
+                <circle cx="11" cy="11" r="8" stroke-width="2"/><path d="m21 21-4.3-4.3" stroke-width="2" stroke-linecap="round"/>
+              </svg>
+              <input type="text" placeholder="Type product name" style="border:0; outline:none;" />
+            </div>
+            <a href="https://example.com/cart" style="display:inline-flex; align-items:center; gap:6px;">
+              <svg class="tw-stroke" width="20" height="20" viewBox="0 0 24 24">
+                <circle cx="8" cy="21" r="1" stroke-width="2"/><circle cx="19" cy="21" r="1" stroke-width="2"/>
+                <path d="M2.05 2.05h2l2.66 12.42a2 2 0 0 0 2 1.58h9.78a2 2 0 0 0 1.95-1.57l1.65-7.43H5.12" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span>3</span>
+            </a>
+          </header>
+
+          <main style="padding:24px;">
+            <div class="grid">
+              <div class="product-card">
+                <h3>Fresho Tomato</h3>
+                <div style="display:flex; gap:8px; align-items:center;">
+                  <button type="button" style="padding:6px;">
+                    <svg class="tw-stroke" width="18" height="18" viewBox="0 0 24 24">
+                      <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                  <button type="button" style="display:inline-flex; align-items:center; gap:6px; padding:6px;">
+                    <span>500 g</span>
+                    <svg class="tw-stroke" width="14" height="14" viewBox="0 0 24 24">
+                      <path stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m6 9 6 6 6-6"/>
+                    </svg>
+                  </button>
+                  <button type="button" style="padding:6px 10px;">Add</button>
+                </div>
+              </div>
+
+              <div class="product-card">
+                <h3>Fresho Onion</h3>
+                <div style="display:flex; gap:8px; align-items:center;">
+                  <button type="button" style="padding:6px;">
+                    <svg class="tw-stroke" width="18" height="18" viewBox="0 0 24 24">
+                      <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                  <button type="button" style="display:inline-flex; align-items:center; gap:6px; padding:6px;">
+                    <span>1 kg</span>
+                    <svg class="tw-stroke" width="14" height="14" viewBox="0 0 24 24">
+                      <path stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m6 9 6 6 6-6"/>
+                    </svg>
+                  </button>
+                  <button type="button" style="padding:6px 10px;">Add</button>
+                </div>
+              </div>
+            </div>
+          </main>
+        </body>
+      </html>
+    `);
+
+    const runtime: any = {
+      axTargetMap: new Map(),
+      linkMap: new Map(),
+      recordObservedUrl: () => {},
+    };
+    const res = await extractFastState(runtime, page, { waitForIconClip: true });
+    const tree = res.accessibilityTree;
+    const lines = tree.split('\n');
+
+    // Header region contains nav links (without redundant item wrappers), searchbox with sibling icon, and cart badge link
+    const headerIdx = lines.indexOf('header');
+    assert.ok(headerIdx !== -1, tree);
+    assert.ok(tree.includes('  - [el-1] link "Deals"'), tree);
+    assert.ok(!tree.includes('item "Deals"'), tree);
+    assert.ok(tree.includes('searchbox "Type product name" [icon: search]'), tree);
+    assert.ok(tree.includes('link "3" (-> example.com) [icon: shopping cart]'), tree);
+
+    // Side-by-side product cards remain grouped with their own bookmark + dropdown + Add children
+    const tomatoIdx = lines.indexOf('card "Fresho Tomato"');
+    const onionIdx = lines.indexOf('card "Fresho Onion"');
+    assert.ok(tomatoIdx > headerIdx, tree);
+    assert.ok(onionIdx > tomatoIdx + 3, tree);
+    const tomatoBlock = lines.slice(tomatoIdx, onionIdx).join('\n');
+    const onionBlock = lines.slice(onionIdx).join('\n');
+    assert.ok(tomatoBlock.includes('  - [') && tomatoBlock.includes('button "bookmark"'), tomatoBlock);
+    assert.ok(tomatoBlock.includes('button "500 g" [dropdown]'), tomatoBlock);
+    assert.ok(onionBlock.includes('button "bookmark"') && onionBlock.includes('button "1 kg" [dropdown]'), onionBlock);
+
+    // parseAxtSnapshot still parses every indented element cleanly
+    const parsed = parseAxtSnapshot(tree);
+    assert.ok(parsed.nodes.some((n) => n.role === 'searchbox' && n.name === 'Type product name'));
+  } finally {
+    await browser.close();
+  }
+});
+
+test('extractFastState builds deep hierarchical semantic trees with wrapper collapse, nested threads, treeitems, and treePath', async () => {
+  clearAxtIconCacheForTests();
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    await page.setContent(`
+      <!doctype html>
+      <html>
+        <head>
+          <style>
+            body { margin: 0; font-family: sans-serif; display: flex; gap: 24px; padding: 20px; }
+            aside { width: 240px; border-right: 1px solid #ddd; padding-right: 16px; }
+            main { flex: 1; }
+            .product-card { border: 1px solid #ccc; padding: 12px; width: 220px; margin-bottom: 16px; }
+            .comment-box { border: 1px solid #e0e0e0; padding: 12px; margin-bottom: 12px; }
+            .reply-box { border-left: 2px solid #999; padding-left: 12px; margin-top: 8px; }
+          </style>
+        </head>
+        <body>
+          <aside aria-label="Filters">
+            <section>
+              <h4>Brand</h4>
+              <label style="display:block;"><input type="checkbox" /> Organic</label>
+              <button type="button">Clear</button>
+            </section>
+            <details open>
+              <summary>Price</summary>
+              <button type="button">Reset</button>
+            </details>
+          </aside>
+
+          <main>
+            <!-- Single-child unlabeled <section> wrapper around a product card should collapse -->
+            <section>
+              <div>
+                <div class="product-card">
+                  <h3>Widget Pro</h3>
+                  <button type="button">Buy</button>
+                  <button type="button">Save</button>
+                </div>
+              </div>
+            </section>
+
+            <!-- Nested comment -> reply thread -->
+            <article class="comment-box">
+              <h4>Alex Rivera</h4>
+              <p>Great product overall.</p>
+              <button type="button">Upvote</button>
+              <article class="reply-box">
+                <h4>Sam Lee</h4>
+                <p>Agreed, works fast.</p>
+                <button type="button">Reply</button>
+              </article>
+            </article>
+
+            <!-- Nested ARIA treeview -->
+            <div role="tree" aria-label="Workspace">
+              <div role="treeitem" aria-expanded="true" tabindex="0">src
+                <div role="group">
+                  <div role="treeitem" tabindex="0">index.ts</div>
+                </div>
+              </div>
+            </div>
+          </main>
+        </body>
+      </html>
+    `);
+
+    const runtime: any = {
+      axTargetMap: new Map(),
+      linkMap: new Map(),
+      recordObservedUrl: () => {},
+    };
+    const res = await extractFastState(runtime, page, { waitForIconClip: true });
+    const tree = res.accessibilityTree;
+    const lines = tree.split('\n');
+
+    // 1. Multi-level aside -> section hierarchy
+    const asideIdx = lines.indexOf('aside "Filters"');
+    assert.ok(asideIdx !== -1, tree);
+    const brandIdx = lines.indexOf('  section "Brand"');
+    const priceIdx = lines.indexOf('  section "Price"');
+    assert.ok(brandIdx > asideIdx, tree);
+    assert.ok(priceIdx > brandIdx, tree);
+    const brandBlock = lines.slice(brandIdx, priceIdx).join('\n');
+    assert.ok(brandBlock.includes('    - [') && brandBlock.includes('checkbox "Organic"'), brandBlock);
+    assert.ok(brandBlock.includes('    - [') && brandBlock.includes('button "Clear"'), brandBlock);
+    assert.ok(lines.slice(priceIdx).join('\n').includes('    - [') && lines.slice(priceIdx).join('\n').includes('button "Reset"'), tree);
+
+    // 2. Single-child unlabeled <section> wrapper collapsed cleanly above card "Widget Pro"
+    const widgetCardIdx = lines.indexOf('card "Widget Pro"');
+    assert.ok(widgetCardIdx !== -1, tree);
+    assert.notEqual(lines[widgetCardIdx - 1]?.trim(), 'section', tree);
+
+    // 3. Nested comment -> reply thread
+    const commentIdx = lines.indexOf('comment "Alex Rivera"');
+    const replyIdx = lines.indexOf('  reply "Sam Lee"');
+    assert.ok(commentIdx !== -1, tree);
+    assert.ok(replyIdx > commentIdx, tree);
+    const commentHeadBlock = lines.slice(commentIdx, replyIdx).join('\n');
+    const replyBlock = lines.slice(replyIdx).join('\n');
+    assert.ok(commentHeadBlock.includes('\n  - [') && commentHeadBlock.includes('button "Upvote"'), commentHeadBlock);
+    assert.ok(replyBlock.includes('\n    - [') && replyBlock.includes('button "Reply"'), replyBlock);
+
+    // 4. Nested ARIA tree -> treeitem controls
+    const treeHeaderIdx = lines.indexOf('tree "Workspace"');
+    assert.ok(treeHeaderIdx !== -1, tree);
+    const treeBlock = lines.slice(treeHeaderIdx).join('\n');
+    assert.ok(treeBlock.includes('treeitem "src"'), treeBlock);
+    assert.ok(treeBlock.includes('treeitem "index.ts"'), treeBlock);
+
+    // 5. Verify treePath metadata on runtime.axTargetMap
+    const targets = Array.from(runtime.axTargetMap.values()) as Array<{ name: string; role: string; treePath?: string[] }>;
+    const clearBtn = targets.find((t) => t.role === 'button' && t.name === 'Clear');
+    assert.deepEqual(clearBtn?.treePath, ['aside "Filters"', 'section "Brand"']);
+    const replyBtn = targets.find((t) => t.role === 'button' && t.name === 'Reply');
+    assert.deepEqual(replyBtn?.treePath, ['comment "Alex Rivera"', 'reply "Sam Lee"']);
+
+    // 6. parseAxtSnapshot remains compatible across deep indentation
+    const parsed = parseAxtSnapshot(tree);
+    assert.ok(parsed.nodes.some((n) => n.role === 'button' && n.name === 'Clear'));
+    assert.ok(parsed.nodes.some((n) => n.role === 'button' && n.name === 'Reply'));
+  } finally {
+    await browser.close();
+  }
+});
+
+test('OpenAiCompatibleAdapter logs timeout/stream progress and retries on timeouts without retrying caller aborts', async () => {
+  const origFetch = globalThis.fetch;
+  const origAbortTimeout = AbortSignal.timeout;
+  const origWarn = console.warn;
+  const origError = console.error;
+  const warnLogs: string[] = [];
+  console.warn = (...args: any[]) => {
+    warnLogs.push(args.map((a) => String(a)).join(' '));
+  };
+  console.error = () => {};
+  const testTimers: NodeJS.Timeout[] = [];
+  (AbortSignal as any).timeout = (_ms: number) => {
+    const ac = new AbortController();
+    const t = setTimeout(() => {
+      ac.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+    }, 45);
+    testTimers.push(t);
+    return ac.signal;
+  };
+
+  const mkAdapter = () =>
+    new OpenAiCompatibleAdapter(
+      () => ({
+        baseUrl: 'https://openrouter.ai/api/v1',
+        model: 'nvidia/nemotron-3.5-lightning:free',
+        supportsVision: false,
+        visionFallbackEnabled: false,
+        visionBaseUrl: '',
+        visionModel: '',
+        supportsReasoning: false,
+        reasoningMode: 'off',
+        reasoningParamFormat: 'openrouter',
+        customThoughtEnabled: false,
+        temperature: 0.2,
+        maxTokens: 4096,
+        timeoutMs: 25000,
+      }),
+      () => 'test-key'
+    );
+
+  try {
+    // 1. Mid-stream stall timeout logs streamed reasoning/content counts and retries cleanly to succeed on attempt 2
+    let callNum = 0;
+    const retriesSeen: Array<{ retryNumber: number; category: string; reason: string }> = [];
+    globalThis.fetch = (async () => {
+      callNum++;
+      if (callNum === 1) {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'data: {"choices":[{"delta":{"reasoning":"silent think","content":"{\\"action\\":{\\"type\\":\\"wait\\""}}]}\n\n'
+              )
+            );
+            // Intentionally leave stream open so timeoutSignal triggers mid-stream
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          model: 'nvidia/nemotron-3.5-lightning:free',
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  action: { type: 'click', target: 'el-1', summary: 'Click item' },
+                  visual_summary: 'Clicked item.',
+                  agent_text: 'Clicking item.',
+                  should_call_myself: true,
+                  task: { title: 'Test', summary: 'Step', approach: 'Direct', status: 'processing' },
+                  task_status: 'processing',
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const adapter = mkAdapter();
+    const res = await adapter.generate({
+      systemInstruction: 'sys',
+      messages: [{ role: 'user', text: 'click el-1' }],
+      responseSchema: { properties: { action: { type: 'object' } } },
+      maxRetries: 2,
+      onRetry: (evt) => retriesSeen.push({ retryNumber: evt.retryNumber, category: evt.category, reason: evt.reason }),
+    });
+
+    assert.equal(callNum, 2);
+    assert.equal(res.attemptsUsed, 2);
+    assert.equal(res.routeReason, 'custom_endpoint:retry_1');
+    assert.equal(res.parsed.action.target, 'el-1');
+    assert.equal(retriesSeen.length, 1);
+    assert.equal(retriesSeen[0].category, 'INFERENCE_UPSTREAM_HTTP_ERROR');
+
+    const progressLog = warnLogs.find((l) => l.includes('[LLM Timeout Progress]'));
+    assert.ok(progressLog, warnLogs.join('\n'));
+    assert.ok(progressLog.includes('phase=streaming'), progressLog);
+    assert.ok(progressLog.includes('chunks=1'), progressLog);
+    assert.ok(progressLog.includes('reasoningChars=12'), progressLog);
+    assert.ok(progressLog.includes('contentChars=24'), progressLog);
+
+    // 2. Exhausted waiting_headers timeouts throw retryable LlmDiagnosticError with phase diagnostics
+    warnLogs.length = 0;
+    let stallCalls = 0;
+    globalThis.fetch = ((_url: any, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        stallCalls++;
+        init?.signal?.addEventListener('abort', () => {
+          reject(init.signal?.reason || new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+        });
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        adapter.generate({
+          systemInstruction: 'sys',
+          messages: [{ role: 'user', text: 'hi' }],
+          maxRetries: 1,
+        }),
+      (err: unknown) =>
+        err instanceof LlmDiagnosticError &&
+        err.category === 'INFERENCE_UPSTREAM_HTTP_ERROR' &&
+        err.retryable === true &&
+        err.diagnostics.phase === 'waiting_headers' &&
+        err.diagnostics.chunksReceived === 0
+    );
+    assert.equal(stallCalls, 2);
+    assert.ok(warnLogs.some((l) => l.includes('[LLM Timeout Progress]') && l.includes('phase=waiting_headers')));
+
+    // 3. Caller abort signal aborts immediately without retrying
+    let abortCalls = 0;
+    const callerAc = new AbortController();
+    globalThis.fetch = ((_url: any, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        abortCalls++;
+        setTimeout(() => callerAc.abort(), 10);
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted by caller', 'AbortError'));
+        });
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        adapter.generate({
+          systemInstruction: 'sys',
+          messages: [{ role: 'user', text: 'hi' }],
+          maxRetries: 2,
+          signal: callerAc.signal,
+        }),
+      (err: any) => err?.name === 'AbortError'
+    );
+    assert.equal(abortCalls, 1);
+  } finally {
+    for (const t of testTimers) clearTimeout(t);
+    globalThis.fetch = origFetch;
+    (AbortSignal as any).timeout = origAbortTimeout;
+    console.warn = origWarn;
+    console.error = origError;
+  }
+});
+
+test('live classifyAxtIcons returns immediately without blocking on CLIP ONNX and warms cache in background', async () => {
+  clearAxtIconCacheForTests();
+  const clipReady = await warmUpAxtIconClassifier();
+
+  const batch = Array.from({ length: 15 }, (_, i) => ({
+    hash: `bg-miss-${i}`,
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="${2 + (i % 5)}" y="2" width="3" height="20" fill="currentColor"/><rect x="11" y="${12 - (i % 6)}" width="11" height="2" fill="currentColor"/><circle cx="19" cy="5" r="2" fill="currentColor"/></svg>`,
+  }));
+
+  const t0 = Date.now();
+  const livePass = await classifyAxtIcons(batch, { waitForClip: false, maxClipWaitMs: 0 });
+  const elapsedMs = Date.now() - t0;
+
+  // Must not stall live click / getState (~2000ms+ before fix)
+  assert.ok(elapsedMs < 100, `Expected non-blocking live classification (<100ms), took ${elapsedMs}ms`);
+  assert.equal(livePass.get('bg-miss-0')?.stage, 'none');
+
+  if (clipReady) {
+    await waitForBackgroundClipIdleForTests();
+    const cachedPass = await classifyAxtIcons([{ hash: 'bg-miss-0', svg: batch[0].svg }]);
+    assert.equal(cachedPass.get('bg-miss-0')?.stage, 'cache');
+  }
 });

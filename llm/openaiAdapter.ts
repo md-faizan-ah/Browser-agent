@@ -116,18 +116,26 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
     this.resolveApiKey = resolveApiKey;
   }
 
-  private buildJsonSchemaInstruction(schema: any, nativeReasoningActive: boolean): string {
+  private buildJsonSchemaInstruction(
+    schema: any,
+    nativeReasoningActive: boolean,
+    customThoughtActive: boolean
+  ): string {
     if (!schema) return '';
+    const includeThought =
+      customThoughtActive && !nativeReasoningActive && Boolean(schema?.properties?.thought);
     return [
       '',
       '### REQUIRED STRICT JSON OUTPUT FORMAT:',
       'Respond with ONLY a single valid JSON object (no markdown fences, no commentary outside JSON) containing:',
-      nativeReasoningActive
-        ? '- thought (string, optional): native reasoning is enabled, so leave "" or 1 ultra-brief verification line (<= 150 chars) to avoid duplicate thinking'
-        : '- thought (string): STRICTLY MAX 1-2 short sentences (<= 250 chars) before selecting the action — NEVER ramble or repeat sentences',
-      '- visual_summary (string): 1-2 short sentences digesting the current page state',
+      ...(includeThought
+        ? [
+            '- thought (string): STRICTLY 1-2 short sentences (under 35 words / <= 250 chars max). State ONLY the immediate gap + next move; NEVER enumerate elements or ramble. Example: "Menu opened; clicking [el-12] Blank page."',
+          ]
+        : []),
       '- action (object): { "type": string, "summary": string, plus action-specific fields: "target" ("el-X" for primary click/double_click/type/select_option/hover/right_click/drag_and_drop; OMIT target on type to type directly into currently focused cell/editor), "text" (visible label for secondary click_visual NEVER "el-X", OR query text for scroll_to_text), "x"/"y" (for double_click coords, secondary click_at, click_visual disambiguation, pane scroll, OR drag_and_drop end coords), "from_x"/"from_y" (drag_and_drop start coords on <canvas>/sliders), "path" (array of {x,y} waypoints for drawing continuous strokes/shapes on <canvas>), "value" (text for type — supports "\\t" for Tab/next column and "\\n" for Enter/next row — or option for select_option), "submit", "clear" (for type, default true when target given, false when target omitted), "url", "direction", "amount", "key" (supports combos like "Control+a", "Shift+Enter"), "source" ("el-X" for drag_and_drop start), "tab_id" (exact tab_id like "tab-2" without brackets for switch_tab/close_tab) }',
-      '- agent_text (string): clear short explanation for the user',
+      '- visual_summary (string): 1 short sentence (under 25 words / <= 180 chars) summarizing key visible state AFTER choosing action (for history context)',
+      '- agent_text (string): 1 short sentence under 20 words during mid-task steps (save detailed explanations ONLY for final action.type="finish")',
       '- should_call_myself (boolean): Autonomous loop flag. Set TRUE on every mid-task browser action (click, type, navigate, scroll, open_tab, switch_tab, request_screenshot, etc.) whenever more steps remain. Set FALSE ONLY when finished (action.type="finish", task_status="stop") OR pausing to wait for user reply, choice, confirmation, or login (action.type="wait", task_status="pause").',
       '- task (object): { "title": string, "summary": string, "approach": string, "status": "processing"|"pause"|"stop" }',
       '- task_status ("processing"|"pause"|"stop"): "processing" whenever should_call_myself=true; "pause" when waiting for human input/reply/login; "stop" when finished',
@@ -160,6 +168,10 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
     const nativeReasoningActive = Boolean(
       request.nativeReasoning ?? (cfg.supportsReasoning && cfg.reasoningMode !== 'off')
     );
+    const customThoughtActive = Boolean(
+      !nativeReasoningActive &&
+        (request.customThought ?? Boolean(request.responseSchema?.properties?.thought))
+    );
     const wantStreaming = request.stream !== false;
 
     const apiKey = this.resolveApiKey
@@ -174,7 +186,8 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
 
     const systemText = `${request.systemInstruction}${this.buildJsonSchemaInstruction(
       request.responseSchema,
-      nativeReasoningActive
+      nativeReasoningActive,
+      customThoughtActive
     )}`;
     const baseUserAndAssistantMessages = request.messages.map((m) => ({ ...m }));
     const retryMessages: LlmTurnMessage[] = [];
@@ -239,6 +252,7 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
         throw abortErr;
       }
 
+      const callStartedAt = Date.now();
       const timeoutMs = Math.max(3000, Number(cfg.timeoutMs) || 25000);
       const timeoutSignal = AbortSignal.timeout(timeoutMs);
       const combinedSignal = request.signal
@@ -247,22 +261,71 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
           : request.signal
         : timeoutSignal;
 
-      let res: Response;
-      try {
-        res = await fetch(targetUrl, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(payload),
-          signal: combinedSignal,
-        });
-      } catch (networkErr: any) {
-        if (request.signal?.aborted || networkErr?.name === 'AbortError') {
+      const bodyJson = JSON.stringify(payload);
+      const promptChars = bodyJson.length;
+      let phase: 'waiting_headers' | 'streaming' | 'reading_body' = 'waiting_headers';
+      let httpStatus: number | undefined;
+      let firstByteAt: number | null = null;
+      let firstDeltaAt: number | null = null;
+      let chunksReceived = 0;
+      let rawText = '';
+      let reasoningText = '';
+
+      const createTimeoutOrNetworkError = (err: any): Error => {
+        if (request.signal?.aborted) {
           const abortErr = new Error('LLM request aborted');
           abortErr.name = 'AbortError';
-          throw abortErr;
+          return abortErr;
         }
-        throw new LlmDiagnosticError(
-          `Custom LLM network/timeout error (${targetUrl}): ${networkErr?.message || networkErr}`,
+        const errMsg = String(err?.message || err || '');
+        const isTimeout =
+          timeoutSignal.aborted ||
+          err?.name === 'TimeoutError' ||
+          err?.name === 'AbortError' ||
+          /timed?\s*out|timeout/i.test(errMsg);
+        const elapsedMs = Date.now() - callStartedAt;
+        const ttfbMs = firstByteAt !== null ? firstByteAt - callStartedAt : null;
+        const ttftMs = firstDeltaAt !== null ? firstDeltaAt - callStartedAt : null;
+        const hadThinkTag = /<think>/i.test(rawText);
+
+        if (isTimeout) {
+          console.warn(
+            `[LLM Timeout Progress][custom:${modelName}] attempt=${attempt}/${maxRetries + 1} phase=${phase} elapsed=${elapsedMs}ms timeoutMs=${timeoutMs}ms httpStatus=${httpStatus ?? 'none'} ttfb=${ttfbMs !== null ? `${ttfbMs}ms` : 'none'} ttft=${ttftMs !== null ? `${ttftMs}ms` : 'none'} chunks=${chunksReceived} contentChars=${rawText.length} reasoningChars=${reasoningText.length} hadThinkTag=${hadThinkTag} promptChars=${promptChars}`
+          );
+          return new LlmDiagnosticError(
+            `Custom LLM timed out after ${elapsedMs}ms during ${phase} (${targetUrl})`,
+            {
+              origin: 'inference',
+              category: 'INFERENCE_UPSTREAM_HTTP_ERROR',
+              retryable: true,
+              diagnostics: {
+                provider: 'custom',
+                model: modelName,
+                attempt,
+                maxRetries,
+                httpStatus,
+                endpointUrl: targetUrl,
+                configuredMaxTokens: maxTokens,
+                usedResponseFormat: includeResponseFormat,
+                contentLength: rawText.length,
+                reasoningLength: reasoningText.length,
+                hadThinkTag,
+                phase,
+                elapsedMs,
+                timeoutMs,
+                ttfbMs,
+                ttftMs,
+                chunksReceived,
+                promptChars,
+                rawSnippet: (rawText || reasoningText).slice(0, 260) || undefined,
+                detail: `Timeout after ${elapsedMs}ms (${phase}, chunks=${chunksReceived}, contentChars=${rawText.length}, reasoningChars=${reasoningText.length})`,
+              },
+            }
+          );
+        }
+
+        return new LlmDiagnosticError(
+          `Custom LLM network error (${targetUrl}): ${errMsg}`,
           {
             origin: 'inference',
             category: 'INFERENCE_UPSTREAM_HTTP_ERROR',
@@ -272,13 +335,35 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
               model: modelName,
               attempt,
               maxRetries,
+              httpStatus,
               endpointUrl: targetUrl,
               configuredMaxTokens: maxTokens,
               usedResponseFormat: includeResponseFormat,
-              detail: String(networkErr?.message || networkErr),
+              phase,
+              elapsedMs,
+              timeoutMs,
+              ttfbMs,
+              ttftMs,
+              chunksReceived,
+              promptChars,
+              detail: errMsg,
             },
           }
         );
+      };
+
+      let res: Response;
+      try {
+        res = await fetch(targetUrl, {
+          method: 'POST',
+          headers,
+          body: bodyJson,
+          signal: combinedSignal,
+        });
+        firstByteAt = Date.now();
+        httpStatus = res.status;
+      } catch (networkErr: any) {
+        throw createTimeoutOrNetworkError(networkErr);
       }
 
       if (!res.ok) {
@@ -308,11 +393,10 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
 
       const contentType = String(res.headers.get('content-type') || '').toLowerCase();
       if (wantStreaming && res.body && contentType.includes('text/event-stream')) {
+        phase = 'streaming';
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
-        let rawText = '';
-        let reasoningText = '';
         let finishReason: string | null = null;
         let refusal: string | null = null;
         let toolCallsCount = 0;
@@ -321,7 +405,7 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
 
         const streamParser = new ThinkAndJsonStreamParser({
           onDelta: request.onStreamDelta,
-          emitJsonThought: !nativeReasoningActive,
+          emitJsonThought: customThoughtActive,
         });
 
         const processLine = (line: string) => {
@@ -343,6 +427,7 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
             }
             const rChunk = delta.reasoning_content ?? delta.reasoning;
             if (typeof rChunk === 'string' && rChunk) {
+              if (firstDeltaAt === null) firstDeltaAt = Date.now();
               reasoningText += rChunk;
               streamParser.markNativeThinkingSeen();
               request.onStreamDelta?.({ kind: 'thinking', text: rChunk });
@@ -354,6 +439,7 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
                 ? cVal
                 : '';
             if (cText) {
+              if (firstDeltaAt === null) firstDeltaAt = Date.now();
               rawText += cText;
               const tagThink = streamParser.push(cText);
               if (tagThink) reasoningText += tagThink;
@@ -363,21 +449,54 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
           }
         };
 
-        while (true) {
-          if (request.signal?.aborted) {
-            await reader.cancel().catch(() => {});
-            const abortErr = new Error('LLM stream aborted');
-            abortErr.name = 'AbortError';
-            throw abortErr;
+        const readNextWithAbort = (): Promise<ReadableStreamReadResult<Uint8Array>> =>
+          new Promise((resolve, reject) => {
+            if (combinedSignal.aborted) {
+              reject(combinedSignal.reason || new DOMException('Aborted', timeoutSignal.aborted ? 'TimeoutError' : 'AbortError'));
+              return;
+            }
+            const onAbort = () => {
+              reject(combinedSignal.reason || new DOMException('Aborted', timeoutSignal.aborted ? 'TimeoutError' : 'AbortError'));
+            };
+            combinedSignal.addEventListener('abort', onAbort, { once: true });
+            reader.read().then(
+              (resChunk) => {
+                combinedSignal.removeEventListener('abort', onAbort);
+                resolve(resChunk);
+              },
+              (err) => {
+                combinedSignal.removeEventListener('abort', onAbort);
+                reject(err);
+              }
+            );
+          });
+
+        try {
+          while (true) {
+            if (request.signal?.aborted) {
+              await reader.cancel().catch(() => {});
+              const abortErr = new Error('LLM stream aborted');
+              abortErr.name = 'AbortError';
+              throw abortErr;
+            }
+            if (timeoutSignal.aborted) {
+              await reader.cancel().catch(() => {});
+              throw timeoutSignal.reason || new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+            }
+            const { value, done } = await readNextWithAbort();
+            if (done) break;
+            chunksReceived++;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+            for (const ln of lines) {
+              processLine(ln);
+            }
           }
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-          for (const ln of lines) {
-            processLine(ln);
-          }
+        } catch (streamErr: any) {
+          await reader.cancel().catch(() => {});
+          if (streamErr instanceof LlmDiagnosticError) throw streamErr;
+          throw createTimeoutOrNetworkError(streamErr);
         }
         if (buffer.trim()) {
           processLine(buffer);
@@ -404,7 +523,33 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
       }
 
       // Non-streaming JSON envelope (or server ignored stream=true)
-      const bodyText = await res.text();
+      phase = 'reading_body';
+      let bodyText = '';
+      try {
+        bodyText = await new Promise<string>((resolve, reject) => {
+          if (combinedSignal.aborted) {
+            reject(combinedSignal.reason || new DOMException('Aborted', timeoutSignal.aborted ? 'TimeoutError' : 'AbortError'));
+            return;
+          }
+          const onAbort = () => {
+            reject(combinedSignal.reason || new DOMException('Aborted', timeoutSignal.aborted ? 'TimeoutError' : 'AbortError'));
+          };
+          combinedSignal.addEventListener('abort', onAbort, { once: true });
+          res.text().then(
+            (txt) => {
+              combinedSignal.removeEventListener('abort', onAbort);
+              resolve(txt);
+            },
+            (err) => {
+              combinedSignal.removeEventListener('abort', onAbort);
+              reject(err);
+            }
+          );
+        });
+        rawText = bodyText;
+      } catch (bodyErr: any) {
+        throw createTimeoutOrNetworkError(bodyErr);
+      }
       let data: any;
       try {
         data = JSON.parse(bodyText);
@@ -434,19 +579,19 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
       const msg = choice?.message || {};
       const finishReason = choice?.finish_reason ? String(choice.finish_reason) : null;
       const rawContent = msg?.content;
-      const rawText = Array.isArray(rawContent)
+      rawText = Array.isArray(rawContent)
         ? rawContent.map((part: any) => (typeof part === 'string' ? part : part?.text || '')).join('\n')
         : rawContent === null || rawContent === undefined
           ? ''
           : String(rawContent);
-      const reasoningText = String(msg?.reasoning_content ?? msg?.reasoning ?? '');
+      reasoningText = String(msg?.reasoning_content ?? msg?.reasoning ?? '');
       if (reasoningText && request.onStreamDelta) {
         request.onStreamDelta({ kind: 'thinking', text: reasoningText });
       }
       if (rawText && request.onStreamDelta) {
         const p = new ThinkAndJsonStreamParser({
           onDelta: request.onStreamDelta,
-          emitJsonThought: !nativeReasoningActive,
+          emitJsonThought: customThoughtActive,
         });
         if (reasoningText) p.markNativeThinkingSeen();
         p.push(rawText);
@@ -533,7 +678,7 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
       }
 
       if (httpErr || !remoteRes) {
-        if (request.signal?.aborted || httpErr?.name === 'AbortError') {
+        if (request.signal?.aborted || (httpErr?.name === 'AbortError' && !(httpErr instanceof LlmDiagnosticError))) {
           const abortErr = new Error('LLM request aborted');
           abortErr.name = 'AbortError';
           throw abortErr;
@@ -553,6 +698,37 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
                   detail: String(httpErr?.message || httpErr),
                 },
               });
+        lastError = diagErr;
+
+        if (diagErr.retryable && retryIndex < maxRetries) {
+          console.warn(
+            `[LLM Retry ${retryIndex + 1}/${maxRetries}][custom:${modelName}] origin=${diagErr.origin} category=${diagErr.category} message="${diagErr.message}" diagnostics=${formatDiagnosticsForLog(diagErr.diagnostics)}`
+          );
+          const evt: LlmRetryEvent = {
+            retryNumber: retryIndex + 1,
+            maxRetries,
+            category: diagErr.category,
+            reason: diagErr.diagnostics.detail || diagErr.message,
+          };
+          retryEvents.push(evt);
+          request.onRetry?.(evt);
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, Math.min(400, 150 * (retryIndex + 1)));
+            if (request.signal) {
+              request.signal.addEventListener('abort', () => {
+                clearTimeout(t);
+                resolve();
+              }, { once: true });
+            }
+          });
+          if (request.signal?.aborted) {
+            const abortErr = new Error('LLM request aborted');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
+          continue;
+        }
+
         console.error(
           `[LLM Fatal Error] origin=${diagErr.origin.toUpperCase()} category=${diagErr.category} provider=custom model=${modelName} message="${diagErr.message}" diagnostics=${formatDiagnosticsForLog(diagErr.diagnostics)}`
         );
@@ -632,7 +808,7 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
             diagErr.category === 'INFERENCE_TRUNCATED_LENGTH' ||
             reasoningText.length > 0
           ) {
-            attemptMaxTokens = Math.min(8192, Math.max(attemptMaxTokens * 2, 4096));
+            attemptMaxTokens = Math.min(32768, Math.max(attemptMaxTokens * 2, 4096));
           }
           // 2) Some reasoning/vLLM servers return empty content when json_object grammar collides with thinking tags
           if (retryIndex >= 1 && useResponseFormat) {
@@ -647,7 +823,9 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
           }
           retryMessages.push({
             role: 'user',
-            text: buildRetryFeedbackMessage(retryIndex + 1, maxRetries, diagErr),
+            text: buildRetryFeedbackMessage(retryIndex + 1, maxRetries, diagErr, {
+              includeThought: customThoughtActive,
+            }),
           });
           continue;
         }

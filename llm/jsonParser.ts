@@ -8,8 +8,10 @@ import {
 export function buildRetryFeedbackMessage(
   retryIndex: number,
   maxRetries: number,
-  err: LlmDiagnosticError
+  err: LlmDiagnosticError,
+  options?: { includeThought?: boolean }
 ): string {
+  const includeThought = options?.includeThought !== false;
   const diag = err.diagnostics || ({} as LlmErrorDiagnostics);
   const reasons: string[] = [];
   if (err.category === 'INFERENCE_EMPTY_RESPONSE') {
@@ -24,7 +26,9 @@ export function buildRetryFeedbackMessage(
     }
   } else if (err.category === 'INFERENCE_TRUNCATED_LENGTH') {
     reasons.push(
-      `your previous response hit finish_reason=${diag.finishReason || 'length'} before completing a valid JSON object (keep "thought" under 25 words with zero repetition so "action" completes cleanly)`
+      includeThought
+        ? `your previous response hit finish_reason=${diag.finishReason || 'length'} before completing a valid JSON object (keep "thought" under 25 words with zero repetition so "action" completes cleanly)`
+        : `your previous response hit finish_reason=${diag.finishReason || 'length'} before completing a valid JSON object (keep "visual_summary" and "agent_text" brief with zero repetition so "action" completes cleanly)`
     );
   } else if (err.category === 'INFERENCE_INVALID_JSON') {
     reasons.push(`your previous response failed JSON/schema validation (${diag.detail || err.message})`);
@@ -35,7 +39,9 @@ export function buildRetryFeedbackMessage(
   return [
     `[RETRY ${retryIndex}/${maxRetries}] Your previous output failed because ${reasons.join('; ')}.`,
     'Respond NOW with ONLY a single complete, syntactically valid JSON object matching the required schema.',
-    'Keep "thought" ultra-brief (1 short sentence, under 200 chars; NEVER repeat phrases or emit <think> tags outside JSON).',
+    includeThought
+      ? 'Keep "thought" to 1 short sentence under 25 words (<= 180 chars; NEVER repeat phrases or emit <think> tags outside JSON).'
+      : 'Keep "visual_summary" to 1 short sentence under 25 words and mid-task "agent_text" under 20 words (NEVER emit <think> tags outside JSON).',
     'Ensure "action" is a valid object with a non-empty "type" string.',
   ].join(' ');
 }

@@ -16,7 +16,10 @@ export function normalizePathKey(rawUrl: string): string {
   }
 }
 
-export function buildSystemInstruction(visionAvailable: boolean): string {
+export function buildSystemInstruction(
+  visionAvailable: boolean,
+  customThoughtEnabled: boolean = true
+): string {
   return `
 You are the Autonomous Brain Operator of an UNRESTRICTED Browser Agent running a REAL, PERSISTENT, LOGGED-IN Desktop Browser.
 You operate in **SMART-HYBRID AXT-FIRST MODE**:
@@ -130,9 +133,14 @@ ${visionAvailable ? `- request_screenshot: attaches the live viewport screenshot
 - finish: completes task and delivers final 'agent_text'
 
 ### STRICT JSON RULES:
-1. Write 'thought' and 'visual_summary' first, grounded in '[COMPACT ACCESSIBILITY TREE]', '[SCROLL & OFFSCREEN ELEMENTS]', '[EXTRACTED PAGE TEXT]'${visionAvailable ? ', and the screenshot (when attached)' : ''}.
-2. Perform ONE immediate 'action' per turn, preferring primary 'click' with existing [el-X] IDs when available, 'scroll'${visionAvailable ? `, 'request_screenshot'` : ''}, workspace batch tools ('paste_data'/'run_macro'), secondary clicks, or navigation/route-pivot actions.
-3. Return strict valid JSON matching the schema.
+${
+  customThoughtEnabled
+    ? `1. Write 'thought' (STRICTLY 1–2 short sentences under 35 words / <= 250 chars max; state ONLY the immediate gap + next move; NEVER enumerate menus/elements or repeat prior steps — example: "Flights form visible; clicking [el-4] From input to enter Pune."), then immediately pick ONE 'action', then write a brief 'visual_summary' (1 short sentence under 25 words) grounded in '[COMPACT ACCESSIBILITY TREE]', '[SCROLL & OFFSCREEN ELEMENTS]', '[EXTRACTED PAGE TEXT]'${visionAvailable ? ', and the screenshot (when attached)' : ''}.`
+    : `1. Decide and output your ONE immediate 'action' FIRST, then write a brief 'visual_summary' (1 short sentence under 25 words) grounded in '[COMPACT ACCESSIBILITY TREE]', '[SCROLL & OFFSCREEN ELEMENTS]', '[EXTRACTED PAGE TEXT]'${visionAvailable ? ', and the screenshot (when attached)' : ''}.`
+}
+2. Keep mid-task 'agent_text' to 1 brief sentence under 20 words (save detailed answers ONLY for final action.type="finish").
+3. Perform ONE immediate 'action' per turn, preferring primary 'click' with existing [el-X] IDs when available, 'scroll'${visionAvailable ? `, 'request_screenshot'` : ''}, workspace batch tools ('paste_data'/'run_macro'), secondary clicks, or navigation/route-pivot actions.
+4. Return strict valid JSON matching the schema.
 `;
 }
 
@@ -183,6 +191,7 @@ export interface AgentTurnContextInput {
   currentLiveState: any;
   isChromium: boolean;
   visionAvailable: boolean;
+  customThoughtEnabled?: boolean;
   myself: boolean;
   timestamp: string;
   user_prompt: string;
@@ -217,6 +226,7 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
     currentLiveState,
     isChromium,
     visionAvailable,
+    customThoughtEnabled = true,
     myself,
     timestamp,
     user_prompt,
@@ -224,6 +234,7 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
     agent_memory,
   } = input;
 
+  const customThoughtActive = customThoughtEnabled !== false;
   const currentUrl = currentLiveState.url;
   const currentTitle = currentLiveState.title;
   const activeTabId = currentLiveState.activeTabId;
@@ -244,10 +255,10 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
         });
       } else if (turn.role === 'agent') {
         const textVal = JSON.stringify({
-          thought: turn.thought || '',
+          ...(customThoughtActive ? { thought: turn.thought || '' } : {}),
+          action: turn.action,
           visual_summary: turn.visual_summary || '',
           agent_text: turn.agent_text || '',
-          action: turn.action,
           ...(turn.action_receipt
             ? { outcome: `[${turn.action_receipt.tag}] ${turn.action_receipt.summary}` }
             : {}),
@@ -506,13 +517,22 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
           ? `\n[MEMORY UNUSED NOTICE]: You are ${historyLengthCount}+ turns into this task with an empty 'agent_memory'. Chat history drops turns older than 10 — store any important context, findings, drafts, progress, or dead routes you may need later.`
           : '';
 
+  const lastAgentTurn = customThoughtActive && Array.isArray(history)
+    ? [...history].reverse().find((t) => t?.role === 'agent')
+    : null;
+  const lastThoughtLen = typeof lastAgentTurn?.thought === 'string' ? lastAgentTurn.thought.trim().length : 0;
+  const thoughtBudgetBanner =
+    customThoughtActive && lastThoughtLen > 260
+      ? `\n[THOUGHT BUDGET EXCEEDED]: Your previous "thought" was ${lastThoughtLen} chars (over the ~250-char / 35-word limit). Keep "thought" STRICTLY to 1–2 crisp sentences under 35 words this turn (never list elements or ramble).\n`
+      : '';
+
   const currentTurnPrompt = `
 === CURRENT INVOCATION ===
 [myself]: ${myself ? 'true (Autonomous continuation)' : 'false (User initiated)'}
 [timestamp]: ${timestamp}
 [user_prompt]: ${user_prompt || '(None - autonomous step)'}
 [SCREENSHOT STATUS]: ${screenshotStatusLine}
-${lastOutcomeBanner}${lastErrorBanner}${workspacePlaybookBanner}${gridBatchNudgeBanner}${overVerifyNudgeBanner}${repeatWarningBanner}${failedBanner}${scrollWasteBanner}${routePivotBanner}${samePathSpinBanner}${failedRoutesBanner}
+${lastOutcomeBanner}${lastErrorBanner}${workspacePlaybookBanner}${gridBatchNudgeBanner}${overVerifyNudgeBanner}${repeatWarningBanner}${failedBanner}${scrollWasteBanner}${routePivotBanner}${samePathSpinBanner}${thoughtBudgetBanner}${failedRoutesBanner}
 [REAL BROWSER STATE]:
 - Total Open Tabs: ${tabsList.length}
 - Active Tab: ${activeTabSummary}
@@ -538,8 +558,12 @@ ${pageTextDigest ? pageTextDigest.slice(0, 4400) : '(Minimal visible text on pag
 [COMPACT ACCESSIBILITY TREE (Viewport-Visible Controls Only — check SCROLL section above for off-screen controls)]:
 ${currentLiveState?.accessibilityTree || '(No accessibility elements found in current viewport)'}
 
-Decide your immediate next 'action', updated 'task', updated 'agent_memory', 'agent_text', 'should_call_myself', and 'task_status'.
-Return valid JSON.
+Decide your immediate next 'action' FIRST, then 'visual_summary', 'agent_text', 'should_call_myself', 'task', 'task_status', and optional 'agent_memory'.
+${
+  customThoughtActive
+    ? `Keep 'thought' STRICTLY 1-2 short sentences under 35 words (<= 250 chars) and 'visual_summary' under 25 words. Return valid JSON.`
+    : `Keep 'visual_summary' strictly 1 short sentence under 25 words and mid-task 'agent_text' under 20 words. Return valid JSON.`
+}
 `;
 
   let hasScreenshot = false;
@@ -584,7 +608,11 @@ Return valid JSON.
   };
 }
 
-export function buildAgentResponseSchema(nativeReasoningActive: boolean) {
+export function buildAgentResponseSchema(
+  nativeReasoningActive: boolean,
+  customThoughtEnabled: boolean = !nativeReasoningActive
+) {
+  const includeThought = customThoughtEnabled && !nativeReasoningActive;
   const actionSchema = {
     type: 'object',
     properties: {
@@ -717,20 +745,23 @@ export function buildAgentResponseSchema(nativeReasoningActive: boolean) {
   return {
     type: 'object',
     properties: {
-      thought: {
-        type: 'string',
-        description: nativeReasoningActive
-          ? 'Optional ultra-brief check (leave empty "" or <= 150 chars when native reasoning is enabled to avoid duplicate thinking)'
-          : 'STRICTLY MAX 1-2 short sentences (<= 250 chars) BEFORE deciding action — NEVER repeat sentences or loop',
-      },
+      ...(includeThought
+        ? {
+            thought: {
+              type: 'string',
+              description:
+                'STRICTLY MAX 1-2 short sentences (under 35 words / <= 250 chars). State ONLY immediate gap + next action; NEVER list UI elements or repeat history. Example: "Dropdown opened; clicking [el-12] Blank page."',
+            },
+          }
+        : {}),
+      action: actionSchema,
       visual_summary: {
         type: 'string',
-        description: 'Concise 1-2 sentence digest of the current page state from AXT/text (and screenshot if attached) to preserve in history',
+        description: 'Concise 1 short sentence (under 25 words / <= 180 chars) digesting key visible page state after choosing action (for history context)',
       },
-      action: actionSchema,
       agent_text: {
         type: 'string',
-        description: 'Direct message to the user explaining what you did, found, or what happens next',
+        description: '1 short sentence under 20 words during mid-task steps (save detailed summaries ONLY for final action.type="finish")',
       },
       should_call_myself: {
         type: 'boolean',
@@ -808,10 +839,10 @@ export function buildAgentResponseSchema(nativeReasoningActive: boolean) {
       },
     },
     required: [
-      ...(nativeReasoningActive ? [] : ['thought']),
+      ...(includeThought ? ['thought'] : []),
+      'action',
       'visual_summary',
       'agent_text',
-      'action',
       'should_call_myself',
       'task',
       'task_status',
