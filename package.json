@@ -3,6 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "description": "Autonomous AI browser agent built on Patchright Chromium, live Accessibility Tree extraction, verified action receipts, and a local Firefox extension bridge.",
+  "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",

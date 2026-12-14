@@ -208,3 +208,10 @@ Use the **Proxy** modal in the top bar (`/api/proxy/*`) to route Chromium throug
 1. Click **Extension** in the top bar and download `firefox-agent-bridge.zip` (pre-configured with your active server origin).
 2. Open `about:debugging#/runtime/this-firefox` in Firefox, click **Load Temporary Add-on...**, and select the `.zip` (or extracted `manifest.json`).
 3. Open the extension sidebar and switch the target toggle to **Local Firefox**.
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](./LICENSE).
+
