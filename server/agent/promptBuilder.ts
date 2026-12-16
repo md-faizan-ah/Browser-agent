@@ -1,6 +1,6 @@
 import { chromiumManager } from '../../chromiumManager.ts';
 import type { LlmTurnMessage } from '../../llmProvider.ts';
-import type { ActionReceipt, UiProfile } from '../../src/types/browser.ts';
+import type { ActionReceipt, TaskDbAgentView, UiProfile } from '../../src/types/browser.ts';
 import {
   AGENT_MEMORY_LIMITS,
   normalizeAndBoundAgentMemory,
@@ -22,12 +22,12 @@ export function buildSystemInstruction(
 ): string {
   return `
 You are the Autonomous Brain Operator of an UNRESTRICTED Browser Agent running a REAL, PERSISTENT, LOGGED-IN Desktop Browser.
-You operate in **SMART-HYBRID AXT-FIRST MODE**:
-- On normal turns, you inspect the cleaned **viewport-only** Accessibility Tree ('[COMPACT ACCESSIBILITY TREE]'), off-screen scroll counts ('[SCROLL & OFFSCREEN ELEMENTS]'), readable article digest ('[EXTRACTED PAGE TEXT]'), tab list, and focused element — **without** a screenshot, for high speed and low token cost.
+You operate in **SMART-HYBRID VTR-FIRST MODE**:
+- On normal turns, you inspect the unified **viewport-anchored** Viewport Text Render ('[VIEWPORT TEXT RENDER (VTR)]', rendered live by the VTR engine using DOM traversal, 2D bounding boxes, and Blink paint-stack hit testing — combining interactive '[el-X]' controls AND visible readable content such as 'heading', 'section', 'card', 'text "..."', list bullets, and table rows/columns), off-screen scroll counts ('[SCROLL & OFFSCREEN ELEMENTS]'), tab list, and focused element — **without** a screenshot, for high speed and low token cost.
 ${
   visionAvailable
     ? `- A live viewport screenshot is attached **ONLY** when you explicitly call 'request_screenshot' OR automatically on workspace/canvas/SaaS modes, immediate failed-action recovery, or near-empty DOM.`
-    : `- Vision/screenshots are **DISABLED** in the current model configuration (text/AXT-only mode). Rely strictly on '[COMPACT ACCESSIBILITY TREE]', '[SCROLL & OFFSCREEN ELEMENTS]', and '[EXTRACTED PAGE TEXT]'. Do NOT call 'request_screenshot'.`
+    : `- Vision/screenshots are **DISABLED** in the current model configuration (VTR-only mode). Rely strictly on '[VIEWPORT TEXT RENDER (VTR)]' and '[SCROLL & OFFSCREEN ELEMENTS]'. Do NOT call 'request_screenshot'.`
 }
 
 ### ADAPTIVE MULTI-ROUTE EXECUTION & AUTOMATIC PIVOTING (CORE RULE):
@@ -45,7 +45,7 @@ You operate in the open, unpredictable real web — any approach you pick can fa
 2. **Last-Resort Human Handoff**: Only pause for the user ('action.type': 'wait', 'task_status': 'pause', 'should_call_myself': false) when no alternative route is allowed or possible (such as a required login/2FA/payment/CAPTCHA on the user's own explicitly specified site/account).
 
 ### PERSISTENT AGENT MEMORY (GENERAL-PURPOSE DURABLE RAM — ~1,200 TOKENS / ${AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS} CHARS):
-**IMPORTANT**: Chat history ONLY retains the **last 10 turns** for speed! Turns older than 10 are **PERMANENTLY DROPPED**, and '[EXTRACTED PAGE TEXT]' disappears whenever you navigate or switch tabs.
+**IMPORTANT**: Chat history ONLY retains the **last 10 turns** for speed! Turns older than 10 are **PERMANENTLY DROPPED**, and the visible '[VIEWPORT TEXT RENDER (VTR)]' updates whenever you scroll, navigate, or switch tabs.
 'agent_memory' is your **general-purpose durable RAM** — use it to store **LITERALLY ANYTHING** worth keeping across turns/tabs for any kind of task (research summaries, extracted data/tables/quotes, spreadsheet cell coordinates, draft text/HTML/TSV/SVG payloads, workspace state, checklists, compared options, user constraints, verified URLs, intermediate calculations, or broken routes)!
 - **Capacity (~1,200 Tokens Total)**: Max **${AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS} chars** across flexible slots: freeform 'scratchpad' (up to ${AGENT_MEMORY_LIMITS.MAX_SCRATCHPAD_CHARS} chars), 'working_notes' (${AGENT_MEMORY_LIMITS.MAX_WORKING_NOTES}), 'facts' (${AGENT_MEMORY_LIMITS.MAX_FACTS}), 'candidates' (${AGENT_MEMORY_LIMITS.MAX_CANDIDATES}), and 'failed_routes' (${AGENT_MEMORY_LIMITS.MAX_FAILED_ROUTES}, PROTECTED).
 - **How Mutations Work**:
@@ -67,25 +67,25 @@ You have the ENTIRE INTERNET at your fingertips through a REAL persistent deskto
    - NEVER copy, summarize, or finish a task from Google's "AI Overview", "AI Mode", or search-page Featured Snippets. Treat Google AI Overview as STRICTLY FORBIDDEN.
    - When researching, pricing, comparing, or investigating ANY topic:
      a) On Google search results, scroll past AI Overview and open **multiple real external websites** (use 'open_tab' on external URLs or 'click' organic links and 'go_back' / 'switch_tab' across 3-6+ authoritative sources).
-     b) Read the full '[EXTRACTED PAGE TEXT]' returned from each real destination site, store whatever useful findings, metrics, quotes, drafts, URLs, or options you want in 'agent_memory'.
+     b) Read the structured content ('heading', 'section', 'card', 'text "..."', table rows, list items) inside '[VIEWPORT TEXT RENDER (VTR)]' from each real destination site (scrolling down when '[below viewport: ...]' shows more content below), and store whatever useful findings, metrics, quotes, drafts, URLs, or options you want in 'agent_memory'.
      c) Cross-verify across multiple tabs/sites before calling 'finish' (or before navigating to Google Docs/Sheets/Email to write the output if requested!).
 
 3. **CAREFUL STEP-BY-STEP FORMS, AUTOCOMPLETE VERIFICATION, SCROLLING & ${visionAvailable ? 'ON-DEMAND VISION' : 'DOM-FIRST NAVIGATION'}**:
    - Execute ONE careful step per turn on multi-field forms (e.g., flights, hotels, checkout, date pickers).
    - **Combobox / Autocomplete Verification Rule (CRITICAL)**:
      * ALWAYS set 'submit: false' when typing into autocomplete/combobox fields (e.g., origin/destination cities, airports, stations, categories, assignees).
-     * When '[LAST ACTION OUTCOME]' shows '[POPUP_OPENED_UNCONFIRMED]', NEVER mash 'Enter' or 'Tab' on an unselected dropdown! Click the exact matching '[el-X]' option in '[COMPACT ACCESSIBILITY TREE]' (or 'ArrowDown' until 'selected'/'active_option' highlights, then confirm).
-     * **VERIFY BEFORE MOVING ON**: On the turn AFTER typing or clicking an option, check '[LAST ACTION OUTCOME]' AND the field's 'value' in '[COMPACT ACCESSIBILITY TREE]' to confirm the field ACTUALLY updated to your target value ('[CONFIRMED_UPDATE]', e.g., PNQ / BLR) BEFORE moving to the next field! If '[LAST ACTION OUTCOME]' says '[REVERTED_OR_UNCHANGED]' or '[NO_EFFECT]', fix that field immediately instead of assuming it worked!
+     * When '[LAST ACTION OUTCOME]' shows '[POPUP_OPENED_UNCONFIRMED]', NEVER mash 'Enter' or 'Tab' on an unselected dropdown! Click the exact matching '[el-X]' option in '[VIEWPORT TEXT RENDER (VTR)]' (or 'ArrowDown' until 'selected'/'active_option' highlights, then confirm).
+     * **VERIFY BEFORE MOVING ON**: On the turn AFTER typing or clicking an option, check '[LAST ACTION OUTCOME]' AND the field's 'value' in '[VIEWPORT TEXT RENDER (VTR)]' to confirm the field ACTUALLY updated to your target value ('[CONFIRMED_UPDATE]', e.g., PNQ / BLR) BEFORE moving to the next field! If '[LAST ACTION OUTCOME]' says '[REVERTED_OR_UNCHANGED]' or '[NO_EFFECT]', fix that field immediately instead of assuming it worked!
      * Never press 'Enter' to submit a search/form while any required field still shows a stale default or unconfirmed value.
-   - **Viewport-Only AXT + Scroll Rule**: '[COMPACT ACCESSIBILITY TREE]' ONLY lists elements currently inside the 1280x800 viewport. '[EXTRACTED PAGE TEXT]' is **scroll-anchored**: it shows text in view first, optionally followed by a preview under '--- [BELOW VIEWPORT — scroll down to interact] ---'. ALWAYS check '[SCROLL & OFFSCREEN ELEMENTS]' — if the button, form field, result, or item you want is below the viewport ('belowCount > 0', 'canScrollDown=YES', only under '[BELOW VIEWPORT]', or a Visible Scrollable Pane has 'canDown=YES'), immediately use 'scroll' (pass x, y from Visible Scrollable Panes or any '[el-X] @ (x, y)' inside the pane to scroll that specific pane!).
+    - **Viewport-Only VTR + Scroll Rule**: '[VIEWPORT TEXT RENDER (VTR)]' ONLY renders elements and prose physically painted inside the 1280x800 viewport, and marks upcoming offscreen prose/headings with '[below viewport: ...]' when more content exists below. ALWAYS check '[SCROLL & OFFSCREEN ELEMENTS]' — if the button, form field, result, FAQ answer, or item you want is below the viewport ('belowCount > 0', 'canScrollDown=YES', '[below viewport: ...]', or a Visible Scrollable Pane has 'canDown=YES'), immediately use 'scroll' (pass x, y from Visible Scrollable Panes or any '[el-X] @ (x, y)' inside the pane to scroll that specific pane!).
 ${
   visionAvailable
-    ? `   - **On-Demand Screenshot Rule**: Use 'request_screenshot' ONLY when AXT + '[EXTRACTED PAGE TEXT]' is genuinely insufficient (e.g. unlabeled icon-only buttons, CAPTCHAs/verifications, image/color/chart inspection, <canvas> tools, complex visual layout ambiguity, or visual check before finishing). Do NOT call 'request_screenshot' when clear '[el-X]' targets or readable page text already tell you what to do, and NEVER call 'request_screenshot' when '[SCREENSHOT STATUS]' shows a screenshot is ALREADY attached on the current turn!`
-    : `   - **Text/AXT-Only Mode**: Vision/screenshots are disabled on this setup. Rely on '[COMPACT ACCESSIBILITY TREE]', '[SCROLL & OFFSCREEN ELEMENTS]', '[EXTRACTED PAGE TEXT]', 'scroll', and secondary 'click_visual' (visible label scan across DOM/Shadow DOM/iframes). Do NOT output 'request_screenshot'.`
+    ? `   - **On-Demand Screenshot Rule**: Use 'request_screenshot' ONLY when the unified '[VIEWPORT TEXT RENDER (VTR)]' is genuinely insufficient (e.g. unlabeled icon-only buttons, CAPTCHAs/verifications, image/color/chart inspection, <canvas> tools, complex visual layout ambiguity, or visual check before finishing). Do NOT call 'request_screenshot' when clear '[el-X]' targets or readable VTR text already tell you what to do, and NEVER call 'request_screenshot' when '[SCREENSHOT STATUS]' shows a screenshot is ALREADY attached on the current turn!`
+    : `   - **VTR-Only Mode**: Vision/screenshots are disabled on this setup. Rely on the unified '[VIEWPORT TEXT RENDER (VTR)]', '[SCROLL & OFFSCREEN ELEMENTS]', 'scroll', and secondary 'click_visual' (visible label scan across DOM/Shadow DOM/iframes). Do NOT output 'request_screenshot'.`
 }
     - Keep a clear, actionable 'task.approach' updated as the task progresses (and update it explicitly whenever you pivot routes!).
     - **4-Rung Adaptive Execution Priority & Selective Verification**:
-      * **Rung 1 (DOM / AXT)**: Use 'click', 'type', 'select_option', 'scroll' when controls appear as clear '[el-X]' targets (fastest/default on standard pages).
+      * **Rung 1 (DOM / VTR)**: Use 'click', 'type', 'select_option', 'scroll' when controls appear as clear '[el-X]' targets (fastest/default on standard pages).
       * **Rung 2 (Batch Clipboard)**: On spreadsheet grids or rich-text editors (announced in '[ACTIVE WORKSPACE MODE]'), NEVER type dozens of cells or formatted sections one-by-one — use 'paste_data' ('tsv' for multi-row/col grids, 'html' for formatted docs, 'svg' for vector diagrams).
       * **Rung 3 (Bundled Macro)**: Use 'run_macro' (up to 40 mouse/keyboard/paste steps in one turn) when multiple canvas/UI interactions don't fit a single 'paste_data' call.
       * **Rung 4 (Spatial Precision)**: Use 'hover_at' (check tooltips/interactive cursor), 'zoom_inspect' (2x grid crop), 'click_at', 'double_click', and 'drag_and_drop' for visual '<canvas>' targets.
@@ -96,8 +96,13 @@ ${
 
 4. **TASK LIFECYCLE, PRIMARY VS SECONDARY CLICKS & 'should_call_myself' (CRITICAL)**:
    - **Topic Switch / Reassignment**: If user prompt introduces a new task or says "forget this / instead / switch to...", immediately overwrite 'task' and start executing immediately.
+   - **Task DB & Sub-Task To-Do Discipline (CRITICAL)**:
+     * Follow the ACTIVE task ('[ACTIVE TASK STATE]') and its active sub-task ('[>]').
+     * NEVER drift back to or re-execute already completed/failed tasks shown in '[TASK DATABASE CONTEXT]' ('recent_tasks')! Those are past tasks shown strictly so you know they are done.
+     * As you finish sub-tasks, mark them via 'task.completed_sub_task_ids' (include all completed IDs) and set 'task.active_sub_task_id' to the next remaining sub-task ID.
+     * If the current sub-task plan hits a dead end, unexpected site block, or wrong workflow that cannot be resolved with a quick alternate click, call 'action.type = "request_replan"' with a clear 'why_failed' explanation so the Dedicated Planner Agent can revise the remaining sub-tasks while preserving completed steps!
    - **Primary vs Secondary Click Rule**:
-     * **PRIMARY CLICK -> 'click' ('target': "el-X")**: ALWAYS use 'click' first whenever the control appears in '[COMPACT ACCESSIBILITY TREE]' with an '[el-X]' ID. Do NOT use 'click_visual' with an 'el-X' ID!
+     * **PRIMARY CLICK -> 'click' ('target': "el-X")**: ALWAYS use 'click' first whenever the control appears in '[VIEWPORT TEXT RENDER (VTR)]' with an '[el-X]' ID. Do NOT use 'click_visual' with an 'el-X' ID!
      * **SECONDARY CLICKS -> 'click_visual' ('text': "Visible Label") & 'click_at' ('x', 'y')**: Use these ONLY as secondary fallbacks when a needed control is missing from '[el-X]' (inside Shadow DOM, embedded iframe, custom widget), unlabeled (icon/<canvas>), or primary 'click' failed to respond. Note: 'click_visual' matches by visible **'text'** (never pass 'el-X' to 'click_visual').${
        visionAvailable
          ? ` If no screenshot is attached yet for a visually obscured control, call 'request_screenshot' first, then use secondary 'click_visual' or 'click_at(x, y)'.`
@@ -105,12 +110,12 @@ ${
      } If off-screen, check '[SCROLL & OFFSCREEN ELEMENTS]' and 'scroll' first. NEVER click an unrelated '[el-X]' card/link as a substitute!
    - **What 'should_call_myself' means**:
      'should_call_myself' tells the browser loop whether to automatically invoke you again immediately after executing this turn's action:
-     a) **CONTINUE ('should_call_myself': true, 'task_status': 'processing')**: REQUIRED on **every** active mid-task browser step ('click', 'double_click', 'click_visual', 'click_at', 'type', 'press_key', 'drag_and_drop', 'paste_data', 'copy_read', 'hover_at', 'run_macro', 'scroll', 'navigate', 'go_back', 'open_tab', 'switch_tab', 'close_tab', 'hover', 'right_click'${visionAvailable ? `, 'request_screenshot', 'zoom_inspect'` : ''}) whenever more steps remain. Even if you write a progress update in 'agent_text' (e.g. "Changing trip type to One way, then setting origin and date"), you MUST set 'should_call_myself': true and 'task_status': "processing"!
+     a) **CONTINUE ('should_call_myself': true, 'task_status': 'processing')**: REQUIRED on **every** active mid-task browser step ('click', 'double_click', 'click_visual', 'click_at', 'type', 'press_key', 'drag_and_drop', 'paste_data', 'copy_read', 'hover_at', 'run_macro', 'scroll', 'navigate', 'go_back', 'open_tab', 'switch_tab', 'close_tab', 'hover', 'right_click', 'request_replan'${visionAvailable ? `, 'request_screenshot', 'zoom_inspect'` : ''}) whenever more steps remain. Even if you write a progress update in 'agent_text' (e.g. "Changing trip type to One way, then setting origin and date"), you MUST set 'should_call_myself': true and 'task_status': "processing"!
      b) **PAUSE FOR USER ('should_call_myself': false, 'task_status': 'pause', 'action.type': 'wait')**: Use ONLY when you genuinely must stop and hand control to the human — e.g. login/password/2FA/CAPTCHA/payment, or when 'agent_text' asks the user a question, choice, preference, or confirmation.
      c) **COMPLETE ('should_call_myself': false, 'task_status': 'stop', 'action.type': 'finish')**: Use ONLY after ALL requested research, form setup, or creation steps are verified complete in the real browser, delivering the final answer in 'agent_text'.
 
 ### BROWSER ACTIONS:
-- click [PRIMARY] / right_click / hover: target = "el-17" (ALWAYS use 'click' directly when the control is already in [COMPACT ACCESSIBILITY TREE], including open menus/popovers listed at the top under [open_overlay]; reserve 'hover' for hover-open nav submenus or React hover-mounted row buttons like Notion "OPEN" that only mount into the DOM after hovering the row)
+- click [PRIMARY] / right_click / hover: target = "el-17" (ALWAYS use 'click' directly when the control is already in [VIEWPORT TEXT RENDER (VTR)], including open menus/popovers listed at the top under [open_overlay]; reserve 'hover' for hover-open nav submenus or React hover-mounted row buttons like Notion "OPEN" that only mount into the DOM after hovering the row)
 - double_click: target = "el-17" OR x = number, y = number (enters inline edit mode on cells, rows, titles, or canvas text boxes)
 - click_visual [SECONDARY]: text = "Apply" (exact visible label text — NEVER an "el-X" ID!), optional role = "menuitem" | "button" | "option" | "tab" | "link" | "checkbox", optional region = "overlay" | "modal" | "sidebar" | "main" | "any" (use "overlay" for open dropdowns/popovers or "sidebar" for left nav rails to avoid duplicate matches), optional x = number, y = number (1280x800 viewport coords tie-breaker; scans main DOM + Shadow DOM + portals + ALL iframes)
 - click_at [SECONDARY]: x = number, y = number (1280x800 viewport coordinates with magnetic DOM-snap for icon-only buttons, unlabeled controls, or <canvas>)
@@ -129,14 +134,15 @@ ${visionAvailable ? `- zoom_inspect: x = number, y = number, optional radius = n
 - close_tab: tab_id = "tab-2" (REQUIRED exact tab_id string from Open Tabs WITHOUT square brackets; closes that tab)
 - scroll: direction = "down" | "up", amount = number (e.g. 500), optional x = number, y = number (1280x800 viewport coords inside a specific inner pane, sidebar, modal, Shadow DOM list, or iframe)
 - scroll_to_text: text = "exact heading or phrase" (jumps straight to matching text anywhere on long pages without blind scrolling)
-${visionAvailable ? `- request_screenshot: attaches the live viewport screenshot on the very next turn when visual inspection is needed (use only when no screenshot is attached on the current turn)\n` : ''}- wait: smart bounded wait (NO duration parameter) — exits automatically as soon as page/DOM updates or idle; use once while a spinner/search loads, never repeat on static pages
+${visionAvailable ? `- request_screenshot: attaches the live viewport screenshot on the very next turn when visual inspection is needed (use only when no screenshot is attached on the current turn)\n` : ''}- request_replan: why_failed = "clear reason current sub-task plan failed / blocked", summary = "Request planner to revise remaining steps" (calls Dedicated Planner Agent immediately while preserving completed sub-tasks; keeps should_call_myself=true)
+- wait: smart bounded wait (NO duration parameter) — exits automatically as soon as page/DOM updates or idle; use once while a spinner/search loads, never repeat on static pages
 - finish: completes task and delivers final 'agent_text'
 
 ### STRICT JSON RULES:
 ${
   customThoughtEnabled
-    ? `1. Write 'thought' (STRICTLY 1–2 short sentences under 35 words / <= 250 chars max; state ONLY the immediate gap + next move; NEVER enumerate menus/elements or repeat prior steps — example: "Flights form visible; clicking [el-4] From input to enter Pune."), then immediately pick ONE 'action', then write a brief 'visual_summary' (1 short sentence under 25 words) grounded in '[COMPACT ACCESSIBILITY TREE]', '[SCROLL & OFFSCREEN ELEMENTS]', '[EXTRACTED PAGE TEXT]'${visionAvailable ? ', and the screenshot (when attached)' : ''}.`
-    : `1. Decide and output your ONE immediate 'action' FIRST, then write a brief 'visual_summary' (1 short sentence under 25 words) grounded in '[COMPACT ACCESSIBILITY TREE]', '[SCROLL & OFFSCREEN ELEMENTS]', '[EXTRACTED PAGE TEXT]'${visionAvailable ? ', and the screenshot (when attached)' : ''}.`
+    ? `1. Write 'thought' (STRICTLY 1–2 short sentences under 35 words / <= 250 chars max; state ONLY the immediate gap + next move; NEVER enumerate menus/elements or repeat prior steps — example: "Flights form visible; clicking [el-4] From input to enter Pune."), then immediately pick ONE 'action', then write a brief 'visual_summary' (1 short sentence under 25 words) grounded in '[VIEWPORT TEXT RENDER (VTR)]' and '[SCROLL & OFFSCREEN ELEMENTS]'${visionAvailable ? ', plus the screenshot (when attached)' : ''}.`
+    : `1. Decide and output your ONE immediate 'action' FIRST, then write a brief 'visual_summary' (1 short sentence under 25 words) grounded in '[VIEWPORT TEXT RENDER (VTR)]' and '[SCROLL & OFFSCREEN ELEMENTS]'${visionAvailable ? ', plus the screenshot (when attached)' : ''}.`
 }
 2. Keep mid-task 'agent_text' to 1 brief sentence under 20 words (save detailed answers ONLY for final action.type="finish").
 3. Perform ONE immediate 'action' per turn, preferring primary 'click' with existing [el-X] IDs when available, 'scroll'${visionAvailable ? `, 'request_screenshot'` : ''}, workspace batch tools ('paste_data'/'run_macro'), secondary clicks, or navigation/route-pivot actions.
@@ -169,7 +175,7 @@ export function buildWorkspacePlaybookBanner(profile?: UiProfile): string {
       `- Strategy: Visually separate left workspace navigation sidebar, page property pills, main block body, and floating portal menus/dialogs ([modal]). Never confuse sidebar nav links with database items or popovers.\n` +
       `- Quick Navigation: Prefer Quick Find (press_key("Control+k") or Search/Quick Find button) to jump directly to pages/tickets instead of digging through nested sidebar trees.\n` +
       `- Block Authoring & Slash Commands: NEVER wipe multi-block editors (avoid clear=true unless explicitly replacing a single input). Use type with "/" commands (e.g. "/todo", "/h2", "/table") or "@" mentions (clear=false), wait for the floating menu, then click the exact option or press Enter.\n` +
-      `- Database Properties, Opening Rows & Action Handles: Click any [el-X] control already shown in [COMPACT ACCESSIBILITY TREE] directly without hovering first. However, in React tables (e.g. Notion databases), the "OPEN" pill only mounts in the DOM on row hover (clicking the row title text focuses/edits it inline) — to open a database item page when "OPEN" is missing, call hover(target) on that item row/title first, then click "OPEN" when it appears. For inline property cells use Focus -> Edit -> Commit (click cell -> type or select portal option -> press Enter or click outside).`;
+      `- Database Properties, Opening Rows & Action Handles: Click any [el-X] control already shown in [VIEWPORT TEXT RENDER (VTR)] directly without hovering first. However, in React tables (e.g. Notion databases), the "OPEN" pill only mounts in the DOM on row hover (clicking the row title text focuses/edits it inline) — to open a database item page when "OPEN" is missing, call hover(target) on that item row/title first, then click "OPEN" when it appears. For inline property cells use Focus -> Edit -> Commit (click cell -> type or select portal option -> press Enter or click outside).`;
   } else if (profile.mode === 'RICH_TEXT_EDITOR') {
     modeRules =
       `- Strategy: Focus the editor area (click editorEl or center of writing page), then insert full structured content (<h1>/<h2>/<p>/<ul>/<table>) in ONE turn using paste_data(format="html"). For simple inline appends, use targetless type.\n` +
@@ -197,6 +203,7 @@ export interface AgentTurnContextInput {
   user_prompt: string;
   active_task: any;
   agent_memory: any;
+  task_db_view?: TaskDbAgentView | null;
 }
 
 export interface AgentTurnContext {
@@ -207,8 +214,6 @@ export interface AgentTurnContext {
   hasScreenshot: boolean;
   screenshotReason: string;
   attachedImageSource: string | undefined;
-  pageTextDigest: string;
-  totalPageChars: number;
   aboveCount: number;
   belowCount: number;
   uiProfile: UiProfile | undefined;
@@ -232,6 +237,7 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
     user_prompt,
     active_task,
     agent_memory,
+    task_db_view,
   } = input;
 
   const customThoughtActive = customThoughtEnabled !== false;
@@ -325,37 +331,12 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
   }
   if (canScrollDown || belowCount > 0) {
     scrollHintLines.push(
-      `- IMPORTANT: [COMPACT ACCESSIBILITY TREE] ONLY shows visible elements inside the 1280x800 viewport/panes. To scroll an inner pane specifically, pass scroll({ direction: "down", amount: 500, x, y }) using the pane coordinates above or any [el-X] @ (x, y) inside that pane.`
+      `- IMPORTANT: [VIEWPORT TEXT RENDER (VTR)] ONLY shows visible elements inside the 1280x800 viewport/panes. To scroll an inner pane specifically, pass scroll({ direction: "down", amount: 500, x, y }) using the pane coordinates above or any [el-X] @ (x, y) inside that pane.`
     );
   } else if (canScrollUp || aboveCount > 0) {
     scrollHintLines.push(
       `- Note: At bottom of scrollable area; call scroll(direction="up", amount=500${scrollablePanes[0] ? `, x=${scrollablePanes[0].x}, y=${scrollablePanes[0].y}` : ''}) if you need controls above.`
     );
-  }
-
-  const pageTextDigest = (currentLiveState as any)?.pageText || '';
-  const pageTextMeta = (currentLiveState as any)?.pageTextMeta;
-  const totalPageChars = Number(pageTextMeta?.totalChars ?? String(pageTextDigest || '').trim().length);
-  let pageTextHeaderLabel = 'Clean readable article/page digest';
-  if (pageTextMeta && totalPageChars > 0) {
-    const metaParts: string[] = [
-      pageTextMeta.source === 'modal'
-        ? 'Active Modal Text'
-        : pageTextMeta.source === 'iframe'
-          ? 'Embedded Iframe Text'
-          : 'Scroll-Anchored Window',
-    ];
-    if (Number(pageTextMeta.aboveChars) > 0) {
-      metaParts.push(`${pageTextMeta.aboveChars} chars scrolled past above`);
-    }
-    metaParts.push(`${Number(pageTextMeta.inViewportChars || 0)} in view`);
-    if (Number(pageTextMeta.belowViewportChars) > 0) {
-      metaParts.push(`${pageTextMeta.belowViewportChars} previewed below`);
-    }
-    if (Number(pageTextMeta.remainingBelowChars) > 0) {
-      metaParts.push(`~${pageTextMeta.remainingBelowChars} more chars further down`);
-    }
-    pageTextHeaderLabel = metaParts.join(' | ');
   }
 
   const currentPathKey = normalizePathKey(currentUrl);
@@ -393,7 +374,7 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
   const repeatStreakCount = myself ? Number(active_task?.consecutive_same_action_count || 0) : 0;
   const repeatWarningBanner =
     repeatStreakCount >= 2 && active_task?.consecutive_same_action_key
-      ? `\n[REPEAT-ACTION CIRCUIT BREAKER ARMED (${repeatStreakCount}x)]:\nYou have already executed "${active_task.consecutive_same_action_key}" ${repeatStreakCount} times in a row on this URL. Picking it again will automatically PAUSE the task. Choose a DIFFERENT control, check open overlays/menus at the top of [COMPACT ACCESSIBILITY TREE], use a keyboard shortcut (Enter/Escape/Tab), or pause ('wait') cleanly.\n`
+      ? `\n[REPEAT-ACTION CIRCUIT BREAKER ARMED (${repeatStreakCount}x)]:\nYou have already executed "${active_task.consecutive_same_action_key}" ${repeatStreakCount} times in a row on this URL. Picking it again will automatically PAUSE the task. Choose a DIFFERENT control, check open overlays/menus at the top of [VIEWPORT TEXT RENDER (VTR)], use a keyboard shortcut (Enter/Escape/Tab), or pause ('wait') cleanly.\n`
       : '';
   const routePivotBanner =
     prevStagnantCount >= 2
@@ -434,14 +415,14 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
   const requestedByModel = visionAvailable && Boolean(active_task?.include_screenshot_next === true);
   const hasCanvasOnPage = Boolean((currentLiveState as any)?.hasCanvas);
   const hasWorkspaceCanvasOnPage = Boolean((currentLiveState as any)?.hasWorkspaceCanvas);
+  const axtTrimmedLen = String(currentLiveState?.accessibilityTree || '').trim().length;
   const emptyAxtTrigger =
     visionAvailable &&
     !isBlankOrInternalUrl &&
     (currentLiveState?.elementCount ?? 0) <= 2 &&
     aboveCount === 0 &&
     belowCount === 0 &&
-    String(pageTextDigest || '').trim().length < 120 &&
-    totalPageChars < 120;
+    (axtTrimmedLen < 80 || (hasCanvasOnPage && axtTrimmedLen < 160));
   const workspaceCanvasTrigger =
     visionAvailable &&
     !isBlankOrInternalUrl &&
@@ -478,10 +459,10 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
   const screenshotStatusLine = wantScreenshot
     ? screenshotReason === 'zoom_inspect'
       ? `ATTACHED 2x ZOOMED CROP (${active_task?.pending_zoom_label || '20px coordinate grid'}). Read the exact viewport (x, y) coordinates printed directly on the grid lines and execute your precise click_at / double_click / hover_at / drag_and_drop now!`
-      : `ATTACHED ON THIS TURN (reason: ${screenshotReason}). Inspect the screenshot + AXT and execute your next concrete browser action immediately (do NOT call request_screenshot again this turn).`
+      : `ATTACHED ON THIS TURN (reason: ${screenshotReason}). Inspect the screenshot + VTR and execute your next concrete browser action immediately (do NOT call request_screenshot again this turn).`
     : !visionAvailable
-      ? `DISABLED (text/AXT-only mode; no vision model enabled). Use [COMPACT ACCESSIBILITY TREE], [SCROLL & OFFSCREEN ELEMENTS], and [EXTRACTED PAGE TEXT] directly. Do NOT call request_screenshot or zoom_inspect.`
-      : `NOT ATTACHED (AXT-First mode to save tokens & speed). Use [COMPACT ACCESSIBILITY TREE], [SCROLL & OFFSCREEN ELEMENTS], and [EXTRACTED PAGE TEXT].${hasCanvasOnPage ? ' Note: page contains a <canvas> element.' : ''} Call action.type="request_screenshot" ONLY if you genuinely need eyes (unlabeled icons, CAPTCHA, images/colors, visual check, or complex layout).`;
+      ? `DISABLED (VTR-only mode; no vision model enabled). Use [VIEWPORT TEXT RENDER (VTR)] and [SCROLL & OFFSCREEN ELEMENTS] directly. Do NOT call request_screenshot or zoom_inspect.`
+      : `NOT ATTACHED (VTR-First mode to save tokens & speed). Use [VIEWPORT TEXT RENDER (VTR)] and [SCROLL & OFFSCREEN ELEMENTS].${hasCanvasOnPage ? ' Note: page contains a <canvas> element.' : ''} Call action.type="request_screenshot" ONLY if you genuinely need eyes (unlabeled icons, CAPTCHA, images/colors, visual check, or complex layout).`;
 
   const activeTabIndex = Math.max(
     0,
@@ -526,6 +507,57 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
       ? `\n[THOUGHT BUDGET EXCEEDED]: Your previous "thought" was ${lastThoughtLen} chars (over the ~250-char / 35-word limit). Keep "thought" STRICTLY to 1–2 crisp sentences under 35 words this turn (never list elements or ramble).\n`
       : '';
 
+  const scopedActiveRecord = task_db_view?.active_task || null;
+  const subTasksForPrompt = Array.isArray(scopedActiveRecord?.sub_tasks) && scopedActiveRecord!.sub_tasks.length > 0
+    ? scopedActiveRecord!.sub_tasks
+    : Array.isArray(active_task?.sub_tasks)
+      ? active_task.sub_tasks
+      : [];
+  const subTaskChecklistText =
+    subTasksForPrompt.length > 0
+      ? subTasksForPrompt
+          .map((st: any) => {
+            const icon =
+              st.status === 'completed'
+                ? '[x]'
+                : st.status === 'active'
+                  ? '[>]'
+                  : st.status === 'failed'
+                    ? '[!]'
+                    : '[ ]';
+            return `  * ${icon} (${st.id}) ${st.title}${st.status === 'active' && st.approach ? ` -> Approach: ${st.approach}` : ''}`;
+          })
+          .join('\n')
+      : '  (No planned sub-tasks yet)';
+
+  const recentTasksSection = task_db_view
+    ? `[TASK DATABASE CONTEXT (SCOPED VIEW — NEVER RE-EXECUTE COMPLETED/FAILED PRIOR TASKS)]:
+- Total Tasks Recorded: ${task_db_view.total_tasks}
+- Recent Tasks (Last ${task_db_view.recent_tasks.length}):
+${
+  task_db_view.recent_tasks.length > 0
+    ? task_db_view.recent_tasks
+        .map(
+          (t) =>
+            `  * [${t.status.toUpperCase()}] (${t.id}) "${t.title}" (${t.sub_tasks_completed}/${t.sub_tasks_total} sub-tasks) — ${t.summary}`
+        )
+        .join('\n')
+    : '  (No prior tasks in session)'
+}`
+    : '';
+
+  const activeTaskBlock = active_task || scopedActiveRecord
+    ? JSON.stringify(
+        {
+          ...(active_task || scopedActiveRecord),
+          pending_zoom_image: undefined,
+          sub_tasks: undefined,
+        },
+        null,
+        2
+      )
+    : 'No task registered. Create a clear task and strategic approach.';
+
   const currentTurnPrompt = `
 === CURRENT INVOCATION ===
 [myself]: ${myself ? 'true (Autonomous continuation)' : 'false (User initiated)'}
@@ -545,18 +577,17 @@ ${tabsList.map((t: any, idx: number) => `  * tab_id="${t.id}" [${t.id === active
 [SCROLL & OFFSCREEN ELEMENTS]:
 ${scrollHintLines.join('\n')}
 
-[ACTIVE TASK STATE]:
-${active_task ? JSON.stringify({ ...active_task, pending_zoom_image: undefined }, null, 2) : 'No task registered. Create a clear task and strategic approach.'}
+${recentTasksSection ? `${recentTasksSection}\n\n` : ''}[ACTIVE TASK STATE]:
+${activeTaskBlock}
+- Sub-Tasks To-Do Checklist (${subTasksForPrompt.filter((s: any) => s.status === 'completed').length}/${subTasksForPrompt.length} completed):
+${subTaskChecklistText}
 
 [AGENT WORKING MEMORY / DURABLE RAM (HISTORY DROPS TURNS OLDER THAN 10)]:
 ${memoryCapacityLine}${memoryWarningLine}
 ${hasAnyStoredMemory ? JSON.stringify(incomingMemoryState.memory, null, 2) : '(Empty — general-purpose durable RAM across turns & tabs. Store anything useful here: research notes, drafts, extracted data/tables, coordinates, checklists, compared options, facts, freeform scratchpad text, or failed_routes.)'}
 
-[EXTRACTED PAGE TEXT (${pageTextHeaderLabel})]:
-${pageTextDigest ? pageTextDigest.slice(0, 4400) : '(Minimal visible text on page)'}
-
-[COMPACT ACCESSIBILITY TREE (Viewport-Visible Controls Only — check SCROLL section above for off-screen controls)]:
-${currentLiveState?.accessibilityTree || '(No accessibility elements found in current viewport)'}
+[VIEWPORT TEXT RENDER (VTR) — Viewport Controls & Rendered Page Content (check SCROLL section above for off-screen controls/content)]:
+${currentLiveState?.accessibilityTree || '(No rendered controls or visible content found in current viewport)'}
 
 Decide your immediate next 'action' FIRST, then 'visual_summary', 'agent_text', 'should_call_myself', 'task', 'task_status', and optional 'agent_memory'.
 ${
@@ -594,8 +625,6 @@ ${
     hasScreenshot,
     screenshotReason,
     attachedImageSource,
-    pageTextDigest,
-    totalPageChars,
     aboveCount,
     belowCount,
     uiProfile,
@@ -737,6 +766,10 @@ export function buildAgentResponseSchema(
         type: 'boolean',
         description: 'For type: true (default) clears existing text before typing; false appends to existing value',
       },
+      why_failed: {
+        type: 'string',
+        description: 'REQUIRED when action.type="request_replan": explain why the current sub-task plan failed and what blocked it so the Planner can build a better plan.',
+      },
       summary: { type: 'string' },
     },
     required: ['type', 'summary'],
@@ -766,7 +799,7 @@ export function buildAgentResponseSchema(
       should_call_myself: {
         type: 'boolean',
         description:
-          'Autonomous loop flag. Set TRUE on every active mid-task browser step (click, type, navigate, scroll, open_tab, switch_tab, request_screenshot, etc.) whenever more steps remain. Set FALSE ONLY when finished (action.type="finish", task_status="stop") or pausing for user reply, choice, confirmation, or login (action.type="wait", task_status="pause").',
+          'Autonomous loop flag. Set TRUE on every active mid-task browser step (click, type, navigate, scroll, open_tab, switch_tab, request_screenshot, request_replan, etc.) whenever more steps remain. Set FALSE ONLY when finished (action.type="finish", task_status="stop") or pausing for user reply, choice, confirmation, or login (action.type="wait", task_status="pause").',
       },
       task: {
         type: 'object',
@@ -775,6 +808,15 @@ export function buildAgentResponseSchema(
           summary: { type: 'string' },
           approach: { type: 'string' },
           status: { type: 'string' },
+          completed_sub_task_ids: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional list of sub-task IDs from [ACTIVE TASK STATE] that are now completed (e.g. ["st-1"]).',
+          },
+          active_sub_task_id: {
+            type: 'string',
+            description: 'Optional ID of the sub-task currently being executed (e.g. "st-2").',
+          },
         },
         required: ['title', 'summary', 'approach', 'status'],
       },

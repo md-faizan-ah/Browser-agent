@@ -16,19 +16,19 @@ import {
   cleanStaleProfileLocks,
   ensureChromiumInstalled,
   recordObservedUrlToSet,
-  resolveChromeMajorVersion,
+  resolveChromeVersionInfo,
 } from './chromium/runtimeUtils.ts';
 import {
   applyStealthCdpToSession,
-  buildStealthInitScript,
   getStealthProfile,
   installPatchrightFrameContextGuard,
+  setDetectedChromeVersion,
 } from './chromium/stealth.ts';
 import { capturePageJpegBase64 } from './chromium/cdpHelpers.ts';
 import { ScreencastCoordinator } from './chromium/screencast.ts';
 import { ManualInputDispatcher, type ManualInputEvent } from './chromium/manualInput.ts';
 import { extractNativeAccessibilityTree } from './chromium/nativeAxExtractor.ts';
-import { extractFastState } from './chromium/fastStateExtractor.ts';
+import { renderViewportText } from './chromium/vtrEngine.ts';
 import { warmUpAxtIconClassifier } from './chromium/axtIcons/index.ts';
 import * as navigationOps from './chromium/navigation.ts';
 import * as pointerActions from './chromium/actions/pointerActions.ts';
@@ -68,6 +68,7 @@ class ChromiumManager {
   private activeTimezoneId: string = '';
   private resolvedTimezoneCache: Map<string, string> = new Map();
   private stealthAppliedPages: WeakSet<Page> = new WeakSet();
+  private stealthPendingPages: WeakMap<Page, Promise<void>> = new WeakMap();
   private pageInFlightRequests: WeakMap<Page, Map<any, number>> = new WeakMap();
   private readonly userDataDir: string = path.resolve(process.cwd(), '.chrome-profile');
 
@@ -166,12 +167,22 @@ class ChromiumManager {
 
   private async ensurePageStealth(page: Page): Promise<void> {
     if (!page || page.isClosed() || this.stealthAppliedPages.has(page)) return;
-    this.stealthAppliedPages.add(page);
-    try {
-      await this.getCDPSession(page);
-    } catch {
-      this.stealthAppliedPages.delete(page);
+    const inflight = this.stealthPendingPages.get(page);
+    if (inflight) {
+      await inflight;
+      return;
     }
+    const task = (async () => {
+      try {
+        await this.getCDPSession(page);
+      } catch {
+        this.stealthAppliedPages.delete(page);
+      } finally {
+        this.stealthPendingPages.delete(page);
+      }
+    })();
+    this.stealthPendingPages.set(page, task);
+    await task;
   }
 
   private invalidateStateCache(): void {
@@ -200,15 +211,14 @@ class ChromiumManager {
         void warmUpAxtIconClassifier();
         cleanStaleProfileLocks(this.userDataDir);
 
-        const stealthProfile = getStealthProfile();
         const proxyKey =
           this.proxyConfig.enabled && this.proxyConfig.server.trim()
             ? this.proxyConfig.server.trim()
             : 'direct';
 
         const cachedTz = this.resolvedTimezoneCache.get(proxyKey);
-        const [, fetchedTz] = await Promise.all([
-          resolveChromeMajorVersion(),
+        const [chromeVersionInfo, fetchedTz] = await Promise.all([
+          resolveChromeVersionInfo(),
           !cachedTz && proxyKey === 'direct'
             ? (async () => {
                 try {
@@ -229,6 +239,9 @@ class ChromiumManager {
             : Promise.resolve(''),
         ]);
 
+        setDetectedChromeVersion(chromeVersionInfo);
+        const stealthProfile = getStealthProfile(chromeVersionInfo);
+
         const resolvedTimezone = cachedTz || fetchedTz;
         const fallbackTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
         this.activeTimezoneId = resolvedTimezone || fallbackTimezone;
@@ -243,11 +256,17 @@ class ChromiumManager {
             '--no-first-run',
             '--no-default-browser-check',
             '--disable-blink-features=AutomationControlled',
+            `--user-agent=${stealthProfile.userAgent}`,
             '--window-size=1280,800',
             '--disable-infobars',
             '--lang=en-US,en',
+            '--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,DialMediaRouteProvider,GlobalMediaControls,HttpsUpgrades,LensOverlay,MediaRouter,PaintHolding,BlockOriginHeaderModificationOnRedirect,Translate,AutoDeElevate,OptimizationHints',
           ],
-          ignoreDefaultArgs: ['--enable-automation'],
+          ignoreDefaultArgs: [
+            '--enable-automation',
+            '--hide-scrollbars',
+            '--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,DialMediaRouteProvider,GlobalMediaControls,HttpsUpgrades,LensOverlay,MediaRouter,PaintHolding,ThirdPartyStoragePartitioning,BlockOriginHeaderModificationOnRedirect,Translate,AutoDeElevate,OptimizationHints,msForceBrowserSignIn,msEdgeUpdateLaunchServicesPreferredVersion',
+          ],
           viewport: { width: 1280, height: 800 },
           userAgent: stealthProfile.userAgent,
           locale: 'en-US',
@@ -301,11 +320,10 @@ class ChromiumManager {
         }
 
         console.log(
-          `[Patchright Engine] Persistent context ready at ${this.userDataDir} (timezone: ${this.activeTimezoneId}, Chrome/${stealthProfile.majorVersion}).`
+          `[Patchright Engine] Persistent context ready at ${this.userDataDir} (timezone: ${this.activeTimezoneId}, Chrome/${stealthProfile.fullVersion}).`
         );
 
         await this.context.grantPermissions(['clipboard-read', 'clipboard-write']).catch(() => {});
-        await this.context.addInitScript(buildStealthInitScript()).catch(() => {});
 
         // Targeted telemetry/ad-beacon filter (pattern-matched in Chromium so normal assets incur zero IPC)
         await this.context
@@ -569,12 +587,12 @@ class ChromiumManager {
     const page = await this.getActivePage();
     const url = page.url();
 
-    const fastPromise = extractFastState(this.runtime, page);
+    const vtrPromise = renderViewportText(this.runtime, page);
     const shotPromise = !options?.skipScreenshot ? capturePageJpegBase64(this.runtime, page) : Promise.resolve('');
-    const [fast, screenshotBase64] = await Promise.all([fastPromise, shotPromise]);
-    const tabs = await this.getTabs(fast.title || undefined);
+    const [vtrState, screenshotBase64] = await Promise.all([vtrPromise, shotPromise]);
+    const tabs = await this.getTabs(vtrState.title || undefined);
     const activeTabEntry = tabs.find((t) => t.id === this.activePageId);
-    const title = fast.title || activeTabEntry?.title || 'Chromium';
+    const title = vtrState.title || activeTabEntry?.title || 'Chromium';
     let {
       accessibilityTree,
       elementCount,
@@ -585,14 +603,12 @@ class ChromiumManager {
       focusedElement,
       quickDomSig,
       pageScrollYVal,
-      pageText,
-      pageTextMeta,
       scrollProgress,
       scrollablePanes,
-    } = fast;
+    } = vtrState;
 
     // Rare closed-Shadow-DOM automatic safety fallback -> full CDP Accessibility Tree (capped at 500ms)
-    if (fast.suspectedClosedShadow) {
+    if (vtrState.suspectedClosedShadow) {
       const legacyAbort = new AbortController();
       let legacyTimer: NodeJS.Timeout | null = null;
       const legacyAx = await Promise.race([
@@ -608,7 +624,7 @@ class ChromiumManager {
       });
       if (
         legacyAx &&
-        (legacyAx.elementCount > 0 || legacyAx.accessibilityTree.trim().length > fast.accessibilityTree.trim().length)
+        (legacyAx.elementCount > 0 || legacyAx.accessibilityTree.trim().length > vtrState.accessibilityTree.trim().length)
       ) {
         accessibilityTree = legacyAx.accessibilityTree;
         elementCount = legacyAx.elementCount;
@@ -686,8 +702,6 @@ class ChromiumManager {
       title,
       screenshotBase64,
       accessibilityTree,
-      pageText,
-      pageTextMeta,
       scrollProgress,
       scrollablePanes,
       offscreenElements,

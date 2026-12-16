@@ -50,15 +50,6 @@ export interface RealBrowserState {
   screenshotBase64: string;
   cleanedHtml?: string;
   accessibilityTree: string;
-  pageText?: string;
-  pageTextMeta?: {
-    totalChars: number;
-    aboveChars: number;
-    inViewportChars: number;
-    belowViewportChars: number;
-    remainingBelowChars: number;
-    source: 'modal' | 'page' | 'iframe';
-  };
   scrollProgress?: {
     scrollY: number;
     maxScrollY: number;

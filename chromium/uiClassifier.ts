@@ -113,7 +113,7 @@ export function classifyUiProfile(params: {
 
   let mode: UiRenderingMode = 'STANDARD_DOM';
   let confidence: 'high' | 'medium' = 'high';
-  const capabilities: UiCapability[] = ['DOM_AXT'];
+  const capabilities: UiCapability[] = ['VTR_ENGINE'];
 
   const looksLikeTrueSpreadsheet =
     totalFormulaHints >= 1 ||

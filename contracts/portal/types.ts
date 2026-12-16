@@ -8,6 +8,7 @@ import type {
   ModelInputInspector,
   RealBrowserStateResponse,
   StreamingTurnState,
+  TaskDbAgentView,
   TaskStatus,
 } from '../../src/types/browser.ts';
 
@@ -53,9 +54,11 @@ export interface PublicAgentRunSnapshot {
   status: RunLifecycleStatus;
   taskStatus: TaskStatus;
   isProcessing: boolean;
+  isPlanning?: boolean;
   target: RunTarget;
   messages: ChatMessage[];
   activeTask: AgentTask | null;
+  taskDbView?: TaskDbAgentView | null;
   agentMemory: AgentMemory | null;
   lastAction: BrowserAction | null;
   streamingTurn: StreamingTurnState | null;

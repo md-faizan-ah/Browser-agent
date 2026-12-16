@@ -7,11 +7,16 @@ import type {
   BrowserAction,
   ChatMessage,
   ModelInputInspector,
+  PlannerTrace,
   RealBrowserStateResponse,
   StreamingTurnState,
+  TaskDbAgentView,
+  TaskDbState,
   TaskStatus,
 } from '../../src/types/browser.ts';
-import { LlmDiagnosticError } from '../../llmProvider.ts';
+import { chromiumManager } from '../../chromiumManager.ts';
+import { extensionManager } from '../../extensionManager.ts';
+import { llmGateway, LlmDiagnosticError } from '../../llmProvider.ts';
 import { beginAgentTask } from '../../contracts/management/activity.ts';
 import { getCoreAuthConfig } from '../../contracts/portal/auth.ts';
 import type {
@@ -20,6 +25,20 @@ import type {
   RunLifecycleStatus,
   RunTarget,
 } from '../../contracts/portal/types.ts';
+import { getActiveBrowserManager } from './browserTarget.ts';
+import { TaskPlanner, type PlannerBrowserContext } from './planner.ts';
+import {
+  applyPlanToTaskDb,
+  createEmptyTaskDb,
+  finalizeActiveTaskInDb,
+  getActiveTaskRecord,
+  getTaskDbAgentView,
+  mergeActiveTaskRecordIntoAgentTask,
+  normalizeTaskDb,
+  prepareTaskDbForPrompt,
+  syncActiveTaskSubTasks,
+  taskDbNeedsInitialPlanning,
+} from './taskDb.ts';
 import {
   AgentTargetNotConnectedError,
   classifyAgentStepError,
@@ -38,9 +57,12 @@ interface InternalAgentRun {
   runId: string;
   status: RunLifecycleStatus;
   taskStatus: TaskStatus;
+  isPlanning: boolean;
   target: RunTarget;
   messages: ChatMessage[];
   activeTask: AgentTask | null;
+  taskDb: TaskDbState;
+  lastPlannerTrace: PlannerTrace | null;
   agentMemory: AgentMemory | null;
   lastAction: BrowserAction | null;
   streamingTurn: StreamingTurnState | null;
@@ -62,6 +84,8 @@ interface InternalAgentRun {
 export interface AgentRunManagerOptions {
   persistenceDir?: string;
   stepExecutor?: (input: ExecuteAgentStepInput) => Promise<any>;
+  planner?: TaskPlanner;
+  plannerStateFetcher?: (target?: RunTarget) => Promise<PlannerBrowserContext>;
   beginTaskFn?: () => () => void;
   defaultMaxSteps?: number;
   stepDelayMs?: number;
@@ -81,9 +105,40 @@ export function normalizeRunId(raw?: string): string {
   return id;
 }
 
+async function defaultProductionPlannerStateFetcher(target?: RunTarget): Promise<PlannerBrowserContext> {
+  try {
+    if (target === 'extension' && !extensionManager.isConnected()) {
+      return { url: 'about:blank', title: 'Firefox Extension Disconnected' };
+    }
+    const mgr =
+      target === 'extension'
+        ? extensionManager
+        : target === 'cloud'
+          ? chromiumManager
+          : getActiveBrowserManager();
+    const state =
+      mgr === chromiumManager
+        ? await chromiumManager.getState({ allowReuse: true, maxAgeMs: 6000, skipScreenshot: true })
+        : await mgr.getState();
+    const tabsSummary = Array.isArray(state?.tabs)
+      ? state.tabs.map((t: any) => `${t.id}: "${t.title}" (${t.url})`).join(' | ')
+      : undefined;
+    return {
+      url: state?.url,
+      title: state?.title,
+      tabsSummary,
+      accessibilityTree: state?.accessibilityTree,
+    };
+  } catch {
+    return { url: 'about:blank', title: 'Browser initializing' };
+  }
+}
+
 export class AgentRunManager {
   private readonly persistenceDir: string;
   private readonly stepExecutor: (input: ExecuteAgentStepInput) => Promise<any>;
+  private readonly planner: TaskPlanner;
+  private readonly plannerStateFetcher: (target?: RunTarget) => Promise<PlannerBrowserContext>;
   private readonly beginTaskFn: () => () => void;
   private readonly defaultMaxSteps: number;
   private readonly stepDelayMs: number;
@@ -95,6 +150,12 @@ export class AgentRunManager {
       options.persistenceDir || path.resolve(process.cwd(), '.agent-runs')
     );
     this.stepExecutor = options.stepExecutor || executeAgentStep;
+    this.planner = options.planner || new TaskPlanner();
+    this.plannerStateFetcher =
+      options.plannerStateFetcher ||
+      (options.stepExecutor
+        ? async () => ({ url: 'about:blank', title: 'Test Browser' })
+        : defaultProductionPlannerStateFetcher);
     this.beginTaskFn = options.beginTaskFn || beginAgentTask;
     this.defaultMaxSteps = Math.max(1, Math.min(250, options.defaultMaxSteps ?? 120));
     this.stepDelayMs = Math.max(0, options.stepDelayMs ?? 30);
@@ -153,14 +214,18 @@ export class AgentRunManager {
             });
           }
 
+          const taskDb = normalizeTaskDb(data.taskDb);
           const nowIso = new Date().toISOString();
           const run: InternalAgentRun = {
             runId: baseId,
             status: restoredStatus,
             taskStatus: restoredTaskStatus,
+            isPlanning: false,
             target: data.target === 'cloud' || data.target === 'extension' ? data.target : 'auto',
             messages,
             activeTask: data.activeTask || null,
+            taskDb,
+            lastPlannerTrace: data.lastPlannerTrace || null,
             agentMemory: data.agentMemory || null,
             lastAction: data.lastAction || null,
             streamingTurn: null,
@@ -179,7 +244,14 @@ export class AgentRunManager {
             updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : nowIso,
           };
 
-          if (run.activeTask && wasRunning) {
+          const activeRecord = getActiveTaskRecord(run.taskDb);
+          if (activeRecord) {
+            run.activeTask = mergeActiveTaskRecordIntoAgentTask(
+              activeRecord,
+              run.activeTask,
+              restoredTaskStatus
+            );
+          } else if (run.activeTask && wasRunning) {
             run.activeTask = { ...run.activeTask, status: 'pause' };
           }
           this.runs.set(baseId, run);
@@ -204,6 +276,8 @@ export class AgentRunManager {
         target: run.target,
         messages: run.messages.slice(-MAX_STORED_MESSAGES),
         activeTask: run.activeTask,
+        taskDb: run.taskDb,
+        lastPlannerTrace: run.lastPlannerTrace,
         agentMemory: run.agentMemory,
         lastAction: run.lastAction,
         lastError: run.lastError,
@@ -226,9 +300,12 @@ export class AgentRunManager {
       runId,
       status: 'idle',
       taskStatus: 'stop',
+      isPlanning: false,
       target: 'auto',
       messages: [],
       activeTask: null,
+      taskDb: createEmptyTaskDb(),
+      lastPlannerTrace: null,
       agentMemory: null,
       lastAction: null,
       streamingTurn: null,
@@ -259,7 +336,6 @@ export class AgentRunManager {
   }
 
   public getCurrentRunSnapshot(): PublicAgentRunSnapshot {
-    // Prefer any currently active run, otherwise return the most recently updated run (or 'default')
     for (const run of this.runs.values()) {
       if (run.status === 'running') {
         return this.toPublicSnapshot(run);
@@ -282,15 +358,22 @@ export class AgentRunManager {
     return this.toPublicSnapshot(run);
   }
 
+  public getTaskDbView(rawRunId?: string): TaskDbAgentView {
+    const run = this.getOrCreateRun(rawRunId);
+    return getTaskDbAgentView(run.taskDb);
+  }
+
   public toPublicSnapshot(run: InternalAgentRun): PublicAgentRunSnapshot {
     return {
       runId: run.runId,
       status: run.status,
       taskStatus: run.taskStatus,
       isProcessing: run.status === 'running',
+      isPlanning: run.isPlanning,
       target: run.target,
       messages: [...run.messages],
       activeTask: run.activeTask ? { ...run.activeTask } : null,
+      taskDbView: getTaskDbAgentView(run.taskDb),
       agentMemory: run.agentMemory ? { ...run.agentMemory } : null,
       lastAction: run.lastAction ? { ...run.lastAction } : null,
       streamingTurn: run.streamingTurn ? { ...run.streamingTurn } : null,
@@ -402,6 +485,67 @@ export class AgentRunManager {
     return run.activeLoopPromise;
   }
 
+  private async executePlannerPhase(
+    run: InternalAgentRun,
+    options: { isReplan: boolean; whyFailed?: string; signal: AbortSignal }
+  ): Promise<void> {
+    run.isPlanning = true;
+    this.emitReplayable(run, 'status', {
+      status: run.status,
+      taskStatus: run.taskStatus,
+      isProcessing: true,
+      isPlanning: true,
+      activeTask: run.activeTask,
+      taskDbView: getTaskDbAgentView(run.taskDb),
+    });
+
+    try {
+      const browserContext = await this.plannerStateFetcher(run.target);
+      if (options.signal.aborted) return;
+
+      const planResult = await this.planner.planTask({
+        taskDbView: getTaskDbAgentView(run.taskDb),
+        browserContext,
+        agentMemory: run.agentMemory,
+        isReplan: options.isReplan,
+        whyFailed: options.whyFailed,
+        signal: options.signal,
+      });
+
+      if (options.signal.aborted) return;
+
+      const applied = applyPlanToTaskDb(run.taskDb, planResult.plan, {
+        isReplan: options.isReplan,
+        whyFailed: options.whyFailed,
+      });
+      run.taskDb = applied.taskDb;
+      run.lastPlannerTrace = planResult.trace;
+
+      const merged = mergeActiveTaskRecordIntoAgentTask(
+        applied.activeTaskRecord,
+        run.activeTask,
+        'processing'
+      );
+      if (merged && options.isReplan) {
+        merged.stagnant_count = 0;
+        merged.consecutive_same_action_count = 0;
+        merged.consecutive_same_action_key = undefined;
+      }
+      run.activeTask = merged;
+    } finally {
+      run.isPlanning = false;
+      this.emitReplayable(run, 'status', {
+        status: run.status,
+        taskStatus: run.taskStatus,
+        isProcessing: run.status === 'running',
+        isPlanning: false,
+        activeTask: run.activeTask,
+        taskDbView: getTaskDbAgentView(run.taskDb),
+      });
+      this.persistRun(run);
+    }
+  }
+
   public async startOrSendMessage(params: {
     runId?: string;
     prompt: string;
@@ -410,6 +554,7 @@ export class AgentRunManager {
     activeTask?: AgentTask | null;
     agentMemory?: AgentMemory | null;
     maxSteps?: number;
+    isResume?: boolean;
   }): Promise<PublicAgentRunSnapshot> {
     const prompt = String(params.prompt || '').trim();
     if (!prompt) {
@@ -417,6 +562,7 @@ export class AgentRunManager {
     }
 
     const run = this.getOrCreateRun(params.runId);
+    const wasPausedBefore = run.status === 'paused' || run.taskStatus === 'pause';
     const prevLoop = this.cancelInFlightLoop(run);
     if (prevLoop) {
       await Promise.race([
@@ -441,20 +587,16 @@ export class AgentRunManager {
       run.maxSteps = Math.max(1, Math.min(250, Math.round(params.maxSteps)));
     }
 
-    // Detect user intent to stop, cancel, or switch tasks cleanly
-    const lower = prompt.toLowerCase();
-    if (
-      run.activeTask &&
-      (lower.includes('stop') ||
-        lower.includes('cancel') ||
-        lower.includes('forget') ||
-        lower.includes('instead') ||
-        lower.includes('terminate') ||
-        lower.includes('abort') ||
-        lower.includes('new task'))
-    ) {
-      run.activeTask = null;
-    }
+    const prepared = prepareTaskDbForPrompt(run.taskDb, prompt, {
+      isResume: params.isResume,
+      wasPaused: wasPausedBefore,
+    });
+    run.taskDb = prepared.taskDb;
+    run.activeTask = mergeActiveTaskRecordIntoAgentTask(
+      prepared.activeTaskRecord,
+      prepared.isNewTask ? null : run.activeTask,
+      'processing'
+    );
 
     const userMsg: ChatMessage = {
       id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -469,6 +611,7 @@ export class AgentRunManager {
 
     run.status = 'running';
     run.taskStatus = 'processing';
+    run.isPlanning = false;
     run.lastError = null;
     run.streamingTurn = null;
     run.processingRetryStatus = null;
@@ -479,7 +622,9 @@ export class AgentRunManager {
       status: run.status,
       taskStatus: run.taskStatus,
       isProcessing: true,
+      isPlanning: false,
       activeTask: run.activeTask,
+      taskDbView: getTaskDbAgentView(run.taskDb),
     });
     this.persistRun(run);
 
@@ -492,6 +637,7 @@ export class AgentRunManager {
     this.cancelInFlightLoop(run);
     run.status = 'paused';
     run.taskStatus = 'pause';
+    run.isPlanning = false;
     run.streamingTurn = null;
     run.processingRetryStatus = null;
     if (run.activeTask) {
@@ -501,7 +647,9 @@ export class AgentRunManager {
       status: run.status,
       taskStatus: run.taskStatus,
       isProcessing: false,
+      isPlanning: false,
       activeTask: run.activeTask,
+      taskDbView: getTaskDbAgentView(run.taskDb),
     });
     this.persistRun(run);
     return this.toPublicSnapshot(run);
@@ -519,6 +667,7 @@ export class AgentRunManager {
       runId: run.runId,
       prompt: 'Resume current task from current page state',
       target: target || run.target,
+      isResume: true,
     });
   }
 
@@ -527,6 +676,9 @@ export class AgentRunManager {
     this.cancelInFlightLoop(run);
     run.status = 'stopped';
     run.taskStatus = 'stop';
+    run.isPlanning = false;
+    const finalized = finalizeActiveTaskInDb(run.taskDb, 'failed', 'Stopped by user');
+    run.taskDb = finalized.taskDb;
     run.activeTask = null;
     run.streamingTurn = null;
     run.processingRetryStatus = null;
@@ -534,7 +686,9 @@ export class AgentRunManager {
       status: run.status,
       taskStatus: run.taskStatus,
       isProcessing: false,
+      isPlanning: false,
       activeTask: null,
+      taskDbView: getTaskDbAgentView(run.taskDb),
     });
     this.persistRun(run);
     return this.toPublicSnapshot(run);
@@ -552,8 +706,11 @@ export class AgentRunManager {
 
     run.status = 'idle';
     run.taskStatus = 'stop';
+    run.isPlanning = false;
     run.messages = [];
     run.activeTask = null;
+    run.taskDb = createEmptyTaskDb();
+    run.lastPlannerTrace = null;
     run.agentMemory = null;
     run.lastAction = null;
     run.streamingTurn = null;
@@ -583,6 +740,16 @@ export class AgentRunManager {
       let isMyself = initialMyself;
 
       try {
+        if (taskDbNeedsInitialPlanning(run.taskDb)) {
+          await this.executePlannerPhase(run, {
+            isReplan: false,
+            signal: abortController.signal,
+          });
+          if (myGen !== run.generation || abortController.signal.aborted) {
+            return;
+          }
+        }
+
         while (myGen === run.generation && !abortController.signal.aborted) {
           if (run.stepCount >= run.maxSteps) {
             const capMsg: ChatMessage = {
@@ -602,7 +769,9 @@ export class AgentRunManager {
               status: run.status,
               taskStatus: run.taskStatus,
               isProcessing: false,
+              isPlanning: false,
               activeTask: run.activeTask,
+              taskDbView: getTaskDbAgentView(run.taskDb),
             });
             this.persistRun(run);
             break;
@@ -613,6 +782,7 @@ export class AgentRunManager {
           run.processingRetryStatus = null;
           const turnStartMs = Date.now();
           const historyPayload = this.buildHistoryPayload(run.messages);
+          const taskDbView = getTaskDbAgentView(run.taskDb);
 
           const data = await this.stepExecutor({
             user_prompt: currentPrompt,
@@ -621,6 +791,8 @@ export class AgentRunManager {
             history: historyPayload,
             active_task: run.activeTask,
             agent_memory: run.agentMemory,
+            task_db_view: taskDbView,
+            planner_trace: run.lastPlannerTrace,
             execute_action: true,
             target: run.target === 'auto' ? undefined : run.target,
             stream: true,
@@ -660,7 +832,19 @@ export class AgentRunManager {
             run.modelInputInspector = data.modelInputInspector;
           }
           if (data.task) {
-            run.activeTask = data.task;
+            const synced = syncActiveTaskSubTasks(run.taskDb, {
+              completedSubTaskIds: data.task.completed_sub_task_ids,
+              activeSubTaskId: data.task.active_sub_task_id,
+              approach: data.task.approach,
+              summary: data.task.summary,
+              title: data.task.title,
+            });
+            run.taskDb = synced.taskDb;
+            run.activeTask = mergeActiveTaskRecordIntoAgentTask(
+              synced.activeTaskRecord,
+              data.task,
+              data.task_status || run.taskStatus
+            );
           }
           if (data.agent_memory) {
             run.agentMemory = data.agent_memory;
@@ -682,6 +866,36 @@ export class AgentRunManager {
             responseText = data.thought;
           }
 
+          const isReplanRequested =
+            Boolean(data.replan_request) ||
+            String(data.action?.type || '').toLowerCase() === 'request_replan';
+
+          const shouldContinue =
+            myGen === run.generation &&
+            !abortController.signal.aborted &&
+            (isReplanRequested ||
+              (data.action?.type !== 'finish' &&
+                data.task_status === 'processing' &&
+                data.should_call_myself === true));
+
+          if (!shouldContinue) {
+            run.status = data.task_status === 'pause' ? 'paused' : 'completed';
+            if (data.task_status === 'stop' && data.action?.type === 'finish') {
+              run.taskStatus = 'stop';
+            }
+            if (run.status === 'completed') {
+              const finalized = finalizeActiveTaskInDb(run.taskDb, 'completed');
+              run.taskDb = finalized.taskDb;
+              if (finalized.finalizedRecord) {
+                run.activeTask = mergeActiveTaskRecordIntoAgentTask(
+                  finalized.finalizedRecord,
+                  run.activeTask,
+                  'stop'
+                );
+              }
+            }
+          }
+
           const replyTimestamp = data.timestamp || new Date().toISOString();
           const turnLatencyMs =
             typeof data.latencyMs === 'number' && Number.isFinite(data.latencyMs)
@@ -697,7 +911,7 @@ export class AgentRunManager {
             visual_summary: data.visual_summary || '',
             action: data.action,
             action_receipt: data.action_receipt,
-            task: data.task,
+            task: run.activeTask || data.task,
             agent_memory: data.agent_memory,
             decisionGate: data.decisionGate,
             attemptsUsed: data.attemptsUsed,
@@ -712,26 +926,14 @@ export class AgentRunManager {
             run.messages.splice(0, run.messages.length - MAX_STORED_MESSAGES);
           }
 
-          const shouldContinue =
-            myGen === run.generation &&
-            !abortController.signal.aborted &&
-            data.action?.type !== 'finish' &&
-            data.task_status === 'processing' &&
-            data.should_call_myself === true;
-
-          if (!shouldContinue) {
-            run.status = data.task_status === 'pause' ? 'paused' : 'completed';
-            if (data.task_status === 'stop' && data.action?.type === 'finish') {
-              run.taskStatus = 'stop';
-            }
-          }
-
           this.emitReplayable(run, 'step_result', {
             message: agentMsg,
             taskStatus: run.taskStatus,
             status: run.status,
             isProcessing: shouldContinue,
+            isPlanning: false,
             activeTask: run.activeTask,
+            taskDbView: getTaskDbAgentView(run.taskDb),
             agentMemory: run.agentMemory,
             lastAction: run.lastAction,
             modelInputInspector: this.shouldIncludeInspector() ? run.modelInputInspector : null,
@@ -745,8 +947,28 @@ export class AgentRunManager {
             break;
           }
 
-          currentPrompt = '';
-          isMyself = true;
+          if (isReplanRequested) {
+            const whyFailed = String(
+              data.replan_request?.why_failed ||
+                data.action?.why_failed ||
+                data.action?.summary ||
+                'Current sub-task plan failed or blocked'
+            ).trim();
+            await this.executePlannerPhase(run, {
+              isReplan: true,
+              whyFailed,
+              signal: abortController.signal,
+            });
+            if (myGen !== run.generation || abortController.signal.aborted) {
+              break;
+            }
+            currentPrompt = `[PLANNER REVISED PLAN]: Previous approach failed ("${whyFailed}"). Completed sub-tasks were preserved. Continue immediately with the new active sub-task.`;
+            isMyself = true;
+          } else {
+            currentPrompt = '';
+            isMyself = true;
+          }
+
           if (this.stepDelayMs > 0) {
             await new Promise<void>((resolve) => {
               const timer = setTimeout(resolve, this.stepDelayMs);
@@ -763,6 +985,9 @@ export class AgentRunManager {
           return;
         }
 
+        const finalized = finalizeActiveTaskInDb(run.taskDb, 'failed', err?.message || 'Run errored');
+        run.taskDb = finalized.taskDb;
+
         if (err instanceof AgentTargetNotConnectedError) {
           const msgText = err.payload?.agent_text || err.message;
           const sysMsg: ChatMessage = {
@@ -774,10 +999,17 @@ export class AgentRunManager {
           run.messages.push(sysMsg);
           run.status = 'error';
           run.taskStatus = 'stop';
+          run.isPlanning = false;
           run.lastError = msgText;
           run.streamingTurn = null;
           run.processingRetryStatus = null;
-          this.emitReplayable(run, 'error', { message: sysMsg, error: msgText, taskStatus: 'stop', status: 'error' });
+          this.emitReplayable(run, 'error', {
+            message: sysMsg,
+            error: msgText,
+            taskStatus: 'stop',
+            status: 'error',
+            taskDbView: getTaskDbAgentView(run.taskDb),
+          });
           this.persistRun(run);
           return;
         }
@@ -801,6 +1033,7 @@ export class AgentRunManager {
         }
         run.status = 'error';
         run.taskStatus = 'stop';
+        run.isPlanning = false;
         run.lastError = userErrorText;
         run.streamingTurn = null;
         run.processingRetryStatus = null;
@@ -812,6 +1045,7 @@ export class AgentRunManager {
           errorCategory: classified.errorCategory,
           taskStatus: 'stop',
           status: 'error',
+          taskDbView: getTaskDbAgentView(run.taskDb),
         });
         this.persistRun(run);
       } finally {

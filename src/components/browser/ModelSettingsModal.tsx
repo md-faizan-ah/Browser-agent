@@ -297,7 +297,7 @@ export const ModelSettingsModal: React.FC<Props> = ({
                   <div>
                     <div className="font-medium text-zinc-100">Optional Vision Model (VLM)</div>
                     <div className="text-[11px] text-zinc-400 mt-0.5">
-                      When ON, only explicit screenshot requests, immediate failed-action recovery, or empty-DOM turns route to this VLM. Leave OFF for AXT-only mode.
+                      When ON, only explicit screenshot requests, immediate failed-action recovery, or empty-DOM turns route to this VLM. Leave OFF for VTR-only mode.
                     </div>
                   </div>
                   <label className="relative inline-flex items-center cursor-pointer shrink-0 ml-3">

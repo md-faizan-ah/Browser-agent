@@ -1274,12 +1274,13 @@ export function type(
           !safeText.includes('\t') &&
           !safeText.includes('\n')
         ) {
-          // Early-exit observer for async autocomplete listboxes & SaaS slash/mention portals (max 420ms)
-          const popupDeadline = Date.now() + 420;
+          // Early-exit observer for async autocomplete listboxes & SaaS slash/mention portals (max 550ms for structured pickers)
+          const maxPopupWaitMs = targetLooksLikeCombobox ? 550 : 420;
+          const popupDeadline = Date.now() + maxPopupWaitMs;
           while (Date.now() < popupDeadline) {
             const snapNow = await readActiveControlSnapshot(page);
             if (snapNow.hasOpenListbox && snapNow.optionCount > 0) break;
-            if (!looksLikeCommandTrigger && Date.now() - popupDeadline + 420 >= 160 && !snapNow.isCombobox) break;
+            if (!looksLikeCommandTrigger && !targetLooksLikeCombobox && Date.now() - popupDeadline + maxPopupWaitMs >= 160 && !snapNow.isCombobox) break;
             await new Promise((r) => setTimeout(r, 45));
           }
         } else {

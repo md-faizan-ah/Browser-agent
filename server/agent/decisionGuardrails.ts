@@ -32,6 +32,7 @@ const ACTIVE_BROWSER_ACTIONS = new Set([
   'switch_tab',
   'close_tab',
   'request_screenshot',
+  'request_replan',
 ]);
 
 export function buildSemanticRepeatKey(action: any, preTree: string = ''): string | undefined {
@@ -46,6 +47,9 @@ export function buildSemanticRepeatKey(action: any, preTree: string = ''): strin
     type === 'zoom_inspect'
   ) {
     return undefined;
+  }
+  if (type === 'request_replan') {
+    return `request_replan:${String(action?.why_failed || action?.summary || '').trim().toLowerCase().slice(0, 60)}`;
   }
   if (type === 'navigate' || type === 'open_tab') {
     return `${type}:${String(action?.url || action?.target || '').trim().toLowerCase().slice(0, 90)}`;
@@ -227,6 +231,19 @@ export function normalizeAgentDecision(input: {
             status: decision.task_status,
           };
     } else {
+      if (active_task?.id && !decision.task.id) decision.task.id = active_task.id;
+      if (active_task?.original_prompt && !decision.task.original_prompt) {
+        decision.task.original_prompt = active_task.original_prompt;
+      }
+      if (Array.isArray(active_task?.sub_tasks) && !Array.isArray(decision.task.sub_tasks)) {
+        decision.task.sub_tasks = active_task.sub_tasks;
+      }
+      if (typeof active_task?.plan_revision === 'number' && decision.task.plan_revision === undefined) {
+        decision.task.plan_revision = active_task.plan_revision;
+      }
+      if (active_task?.last_replan_reason && !decision.task.last_replan_reason) {
+        decision.task.last_replan_reason = active_task.last_replan_reason;
+      }
       decision.task.status = decision.task_status;
     }
 
@@ -263,18 +280,43 @@ export function normalizeAgentDecision(input: {
 
   const rawActionTypeFinal = String(decision.action?.type || '').toLowerCase();
   const isRequestScreenshotAction = rawActionTypeFinal === 'request_screenshot' && visionAvailable;
+  const isRequestReplanAction = rawActionTypeFinal === 'request_replan';
   const isZoomDisabledAction = rawActionTypeFinal === 'zoom_inspect' && !visionAvailable;
 
-  if ((rawActionTypeFinal === 'request_screenshot' || rawActionTypeFinal === 'zoom_inspect') && !visionAvailable) {
+  if (isRequestReplanAction) {
+    const whyFailed =
+      String(
+        decision.action?.why_failed ||
+          decision.action?.text ||
+          decision.action?.summary ||
+          decision.thought ||
+          'Current plan stalled or blocked'
+      ).trim() || 'Current plan stalled or blocked';
+    decision.action = {
+      type: 'request_replan',
+      why_failed: whyFailed,
+      summary: String(decision.action?.summary || 'Requesting planner to revise plan').trim(),
+    };
+    decision.task_status = 'processing';
+    decision.should_call_myself = true;
+    decision.agent_text =
+      String(decision.agent_text || '').trim() || `Requesting replan: ${whyFailed}`;
+    if (decision.task) {
+      decision.task.status = 'processing';
+      decision.task.include_screenshot_next = false;
+      decision.task.pending_zoom_image = undefined;
+      decision.task.pending_zoom_label = undefined;
+    }
+  } else if ((rawActionTypeFinal === 'request_screenshot' || rawActionTypeFinal === 'zoom_inspect') && !visionAvailable) {
     decision.action = {
       type: 'wait',
-      summary: 'Vision disabled; continuing with DOM/AXT',
+      summary: 'Vision disabled; continuing with DOM/VTR',
     };
     decision.task_status = 'processing';
     decision.should_call_myself = true;
     decision.agent_text =
       String(decision.agent_text || '').trim() ||
-      'Vision is disabled in current settings; continuing with DOM and accessibility tree.';
+      'Vision is disabled in current settings; continuing with DOM and Viewport Text Renderer (VTR).';
     if (decision.task) {
       decision.task.status = 'processing';
       decision.task.include_screenshot_next = false;
@@ -451,8 +493,6 @@ export function updateTaskProgressAndCaptureFailedRoutes(input: {
   currentTitle: string;
   activeTabId: string;
   currentPathKey: string;
-  pageTextDigest: string;
-  totalPageChars: number;
   aboveCount: number;
   belowCount: number;
   uiProfile?: UiProfile;
@@ -474,8 +514,6 @@ export function updateTaskProgressAndCaptureFailedRoutes(input: {
     currentTitle,
     activeTabId,
     currentPathKey,
-    pageTextDigest,
-    totalPageChars,
     aboveCount,
     belowCount,
     uiProfile,
@@ -504,13 +542,9 @@ export function updateTaskProgressAndCaptureFailedRoutes(input: {
     Boolean((execOutcome.updatedBrowserState as any)?.lastScrollResult?.moved);
   const nextConsecutiveScrolls =
     isScrollActionBrain && !urlMovedOrTabChanged ? prevConsecutiveScrolls + 1 : 0;
-  const prePageTextBrain = String(pageTextDigest || '').trim();
-  const postPageTextBrain = String((execOutcome.updatedBrowserState as any)?.pageText || '').trim();
   const postTreeBrain = execOutcome.updatedBrowserState?.accessibilityTree || '';
   const preTreeBrain = currentLiveState?.accessibilityTree || '';
-  const scrollRevealedNewContent =
-    postTreeBrain !== preTreeBrain ||
-    (postPageTextBrain.length >= 120 && postPageTextBrain !== prePageTextBrain);
+  const scrollRevealedNewContent = postTreeBrain !== preTreeBrain;
   const meaningfulScrollProgress =
     scrollSucceededBrain && nextConsecutiveScrolls <= 3 && scrollRevealedNewContent;
   const scrollToTextSucceeded =
@@ -585,11 +619,10 @@ export function updateTaskProgressAndCaptureFailedRoutes(input: {
   if (departedHostBrain) {
     const preWasBlockedOrDead = isKnownBlockedOrDeadPage(
       currentTitle,
-      pageTextDigest,
+      preTreeBrain,
       currentLiveState?.elementCount ?? 0,
       aboveCount,
-      belowCount,
-      totalPageChars
+      belowCount
     );
     const pivotReasoningText = `${decision.thought || ''} ${decision.agent_text || ''} ${decision.task?.approach || ''}`;
     const explicitFailurePivot =

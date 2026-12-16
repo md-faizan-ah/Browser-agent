@@ -25,6 +25,7 @@ import {
   AGENT_MEMORY_LIMITS,
   extractNormalizedHost,
   findMatchingFailedRoute,
+  isKnownBlockedOrDeadPage,
   normalizeAndBoundAgentMemory,
 } from '../server/agent/memory.ts';
 import { executeBrowserAction, resolveRequestedTabId } from '../server/agent/actionExecutor.ts';
@@ -40,7 +41,7 @@ import {
   updateTaskProgressAndCaptureFailedRoutes,
 } from '../server/agent/decisionGuardrails.ts';
 import { extractNativeAccessibilityTree, findPriorityOverlayRootIds } from '../chromium/nativeAxExtractor.ts';
-import { extractFastState } from '../chromium/fastStateExtractor.ts';
+import { renderViewportText } from '../chromium/vtrEngine.ts';
 import {
   classifyAxtIcons,
   clearAxtIconCacheForTests,
@@ -79,10 +80,24 @@ import {
   recordObservedUrlToSet,
 } from '../chromium/runtimeUtils.ts';
 import { classifyUiProfile } from '../chromium/uiClassifier.ts';
-import { buildStealthInitScript, getStealthProfile } from '../chromium/stealth.ts';
-import { resolveUrlFromRef } from '../chromium/cdpHelpers.ts';
+import { applyStealthCdpToSession, buildStealthInitScript, getStealthProfile } from '../chromium/stealth.ts';
+import { readActiveControlSnapshot, resolveUrlFromRef } from '../chromium/cdpHelpers.ts';
 import { coalesceManualEventIntoQueue, type ManualInputEvent } from '../chromium/manualInput.ts';
 import { AgentRunManager } from '../server/agent/runManager.ts';
+import { buildPlannerUserPrompt, TaskPlanner } from '../server/agent/planner.ts';
+import {
+  DEFAULT_PLANNER_GEMINI_MODEL,
+  GeminiPlannerProvider,
+  PLANNER_FALLBACK_GEMINI_MODELS,
+} from '../llm/plannerProvider.ts';
+import {
+  applyPlanToTaskDb,
+  createEmptyTaskDb,
+  finalizeActiveTaskInDb,
+  getTaskDbAgentView,
+  prepareTaskDbForPrompt,
+  taskDbNeedsInitialPlanning,
+} from '../server/agent/taskDb.ts';
 import { createAgentRouter } from '../server/routes/agentRoutes.ts';
 import { attachAgentWebSocket, AGENT_WS_HEARTBEAT_MS } from '../server/ws/agentWs.ts';
 import { createSystemRouter } from '../server/routes/systemRoutes.ts';
@@ -339,8 +354,6 @@ test('Prompt builder and decision guardrails preserve vision schema rules and st
     currentTitle: 'Step 1',
     activeTabId: 'tab-1',
     currentPathKey: 'https://example.com/step1',
-    pageTextDigest: 'Step 1 content',
-    totalPageChars: 14,
     aboveCount: 0,
     belowCount: 0,
     visionAvailable: true,
@@ -545,13 +558,35 @@ test('Chromium UI classifier selects all 6 adaptive execution profiles accuratel
   assert.equal(dataviz.confidence, 'high');
 });
 
-test('Chromium stealth profile and manual input coalescing behave deterministically', () => {
-  const stealth = getStealthProfile();
-  assert.equal(stealth.majorVersion, '136');
-  assert.ok(stealth.userAgent.includes('Chrome/136.0.0.0'));
+test('Chromium stealth profile and manual input coalescing behave deterministically', async () => {
+  const stealth = getStealthProfile({ majorVersion: '153', fullVersion: '153.0.8010.12' });
+  assert.equal(stealth.majorVersion, '153');
+  assert.equal(stealth.fullVersion, '153.0.8010.12');
+  assert.ok(stealth.userAgent.includes('Chrome/153.0.0.0'));
+  assert.ok(!stealth.userAgent.includes('HeadlessChrome'));
+
   const script = buildStealthInitScript();
-  assert.ok(script.includes('__stealthHardened'));
-  assert.ok(script.includes(stealth.webglVendor));
+  assert.ok(!script.includes('__stealthHardened'));
+  assert.ok(!script.includes('Function.prototype'));
+  assert.ok(!script.includes('WebGLRenderingContext'));
+  assert.ok(!script.includes('Screen.prototype'));
+
+  const sentCommands: Array<{ method: string; params: any }> = [];
+  await applyStealthCdpToSession(
+    {
+      send: async (method: string, params: any) => {
+        sentCommands.push({ method, params });
+      },
+    },
+    { majorVersion: '153', fullVersion: '153.0.8010.12' }
+  );
+  const uaCmd = sentCommands.find((c) => c.method === 'Emulation.setUserAgentOverride');
+  const dmCmd = sentCommands.find((c) => c.method === 'Emulation.setDeviceMetricsOverride');
+  assert.ok(uaCmd);
+  assert.equal(uaCmd.params.userAgentMetadata.fullVersion, '153.0.8010.12');
+  assert.ok(dmCmd);
+  assert.equal(dmCmd.params.screenWidth, 1920);
+  assert.equal(dmCmd.params.screenHeight, 1080);
 
   const queue: ManualInputEvent[] = [];
   coalesceManualEventIntoQueue(queue, { type: 'mouse_move', x: 10, y: 20 });
@@ -581,9 +616,29 @@ test('AgentRunManager executes autonomous multi-step runs independently, support
       releaseSecondStep = r;
     });
 
+    const mockPlanner = new TaskPlanner({
+      generatePlan: async () => ({
+        parsed: {
+          title: 'Multi',
+          summary: 'Do multi step task',
+          approach: 'Nav cleanly',
+          sub_tasks: [
+            { title: 'Navigate to site', approach: 'Open example.com' },
+            { title: 'Complete goal', approach: 'Verify and finish' },
+          ],
+        },
+        rawText: '{}',
+        provider: 'mock',
+        model: 'mock-planner',
+        latencyMs: 2,
+      }),
+    });
+
     const mgr = new AgentRunManager({
       persistenceDir: tmpDir,
       stepDelayMs: 5,
+      planner: mockPlanner,
+      plannerStateFetcher: async () => ({ url: 'about:blank', title: 'Mock' }),
       beginTaskFn: () => {
         busyCount += 1;
         let ended = false;
@@ -692,9 +747,26 @@ test('AgentRunManager aborts in-flight LLM step on interrupt/stop and serves HTT
       firstPromptReady = r;
     });
 
+    const mockPlanner = new TaskPlanner({
+      generatePlan: async () => ({
+        parsed: {
+          title: 'Fast',
+          summary: 'Fast task',
+          approach: 'Direct',
+          sub_tasks: [{ title: 'Handle prompt', approach: 'Execute fast' }],
+        },
+        rawText: '{}',
+        provider: 'mock',
+        model: 'mock-planner',
+        latencyMs: 1,
+      }),
+    });
+
     const mgr = new AgentRunManager({
       persistenceDir: tmpDir,
       stepDelayMs: 5,
+      planner: mockPlanner,
+      plannerStateFetcher: async () => ({ url: 'about:blank', title: 'Mock' }),
       beginTaskFn: () => () => {},
       stepExecutor: async (input) => {
         if (input.user_prompt === 'slow task') {
@@ -936,6 +1008,21 @@ test('AgentRunManager redacts modelInputInspector from snapshots and SSE step_re
       persistenceDir: tmpDir,
       stepDelayMs: 5,
       includeInspector: false,
+      planner: new TaskPlanner({
+        generatePlan: async () => ({
+          parsed: {
+            title: 'Done',
+            summary: 'Finish now',
+            approach: 'Direct',
+            sub_tasks: [{ title: 'Finish step', approach: 'Call finish' }],
+          },
+          rawText: '{}',
+          provider: 'mock',
+          model: 'mock-planner',
+          latencyMs: 1,
+        }),
+      }),
+      plannerStateFetcher: async () => ({ url: 'about:blank', title: 'Mock' }),
       beginTaskFn: () => () => {},
       stepExecutor: async () => ({
         thought: 'Safe thought',
@@ -1303,8 +1390,6 @@ test('Hard repeat-action circuit breaker pauses on 3rd identical action and pres
     currentTitle: 'Confluence',
     activeTabId: 'tab-1',
     currentPathKey: 'https://example.atlassian.net/wiki/home',
-    pageTextDigest: 'Confluence home',
-    totalPageChars: 15,
     aboveCount: 0,
     belowCount: 0,
     visionAvailable: false,
@@ -1359,8 +1444,6 @@ test('Hard repeat-action circuit breaker pauses on 3rd identical action and pres
     currentTitle: 'Confluence',
     activeTabId: 'tab-1',
     currentPathKey: 'https://example.atlassian.net/wiki/home',
-    pageTextDigest: 'Confluence home',
-    totalPageChars: 15,
     aboveCount: 0,
     belowCount: 0,
     visionAvailable: false,
@@ -1381,7 +1464,6 @@ test('Hard repeat-action circuit breaker pauses on 3rd identical action and pres
       activeTabId: 'tab-1',
       tabs: [{ id: 'tab-1', title: 'Confluence', url: 'https://example.atlassian.net/wiki/home' }],
       accessibilityTree: preTree,
-      pageText: 'Confluence',
       uiProfile: {
         mode: 'SAAS_WORKSPACE',
         confidence: 'high',
@@ -1592,6 +1674,30 @@ test('Browser-evaluated callbacks in chromium runtime never emit esbuild __name(
           `Found esbuild __name() wrapper inside browser-evaluated callback in ${path.relative(rootDir, file)} (offset ${node.start})`
         );
       }
+
+      if (
+        /vtr[/\\]browser[^/\\]+\.ts$/.test(file) &&
+        node.type === 'FunctionDeclaration' &&
+        node.id?.name &&
+        /^(?:registerBrowser|runBrowser)/.test(node.id.name) &&
+        node.body
+      ) {
+        let foundInnerNameHelper = false;
+        walkAst(node.body, (inner) => {
+          if (
+            inner.type === 'CallExpression' &&
+            inner.callee?.type === 'Identifier' &&
+            inner.callee.name === '__name'
+          ) {
+            foundInnerNameHelper = true;
+          }
+        });
+        assert.equal(
+          foundInnerNameHelper,
+          false,
+          `Found esbuild __name() wrapper inside browser helper ${node.id.name} in ${path.relative(rootDir, file)}`
+        );
+      }
     });
   }
 });
@@ -1649,7 +1755,6 @@ test('Prompt builder enforces word-level thought guidance and nudges when prior 
     activeTabId: 'tab-1',
     tabs: [{ id: 'tab-1', title: 'Example', url: 'https://example.com/' }],
     accessibilityTree: '- [el-1] button "Continue" @ (100, 100)',
-    pageText: 'Example page',
   };
 
   const conciseCtx = await buildAgentTurnContext({
@@ -1785,7 +1890,6 @@ test('Custom Thought toggle auto-disables with Native Reasoning and omits though
       activeTabId: 'tab-1',
       tabs: [{ id: 'tab-1', title: 'Example', url: 'https://example.com/' }],
       accessibilityTree: '- [el-1] button "Search" @ (100, 100)',
-      pageText: 'Example',
     },
     isChromium: true,
     visionAvailable: false,
@@ -1845,7 +1949,7 @@ test('Custom Thought toggle auto-disables with Native Reasoning and omits though
   assert.equal(typeof OpenAiCompatibleAdapter, 'function');
 });
 
-test('extractFastState extracts nested cursor:pointer location options inside open_overlay wrappers in real Chromium', async () => {
+test('renderViewportText extracts nested cursor:pointer location options inside open_overlay wrappers in real Chromium', async () => {
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
@@ -1897,7 +2001,7 @@ test('extractFastState extracts nested cursor:pointer location options inside op
       linkMap: new Map(),
       recordObservedUrl: () => {},
     };
-    const res = await extractFastState(runtime, page);
+    const res = await renderViewportText(runtime, page);
     const tree = res.accessibilityTree;
 
     assert.ok(tree.includes('open_overlay "Delivery in 10 mins Select Location"'), tree);
@@ -1917,6 +2021,205 @@ test('extractFastState extracts nested cursor:pointer location options inside op
     await browser.close();
   }
 });
+
+test('renderViewportText unifies FAQs, inline-rich paragraphs, lists, closed vs open <details>, and tables cleanly inside VTR', async () => {
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    await page.setContent(`
+      <!doctype html>
+      <html>
+        <body style="margin:0; font-family: sans-serif; padding: 20px;">
+          <header style="padding: 8px; border-bottom: 1px solid #ddd;">
+            <nav>
+              <a href="/home">Home</a>
+              <a href="/pricing">Pricing</a>
+            </nav>
+          </header>
+          <main style="max-width: 900px; margin-top: 16px;">
+            <section>
+              <h1>Cloud Billing Guide</h1>
+              <p>Plans renew on the <strong>1st of every month</strong> with automatic <code>USD</code> invoicing; see <a href="https://billing.example.com/terms">billing terms</a> for details.</p>
+              <ul>
+                <li>Free tier includes 10,000 API calls monthly.</li>
+                <li>Pro tier unlocks dedicated webhooks and SSO.</li>
+              </ul>
+            </section>
+            <section>
+              <h2>Frequently Asked Questions</h2>
+              <details open>
+                <summary>How do I cancel my subscription?</summary>
+                <p>Open workspace settings and click Cancel Plan before the renewal date.</p>
+              </details>
+              <details>
+                <summary>Do unused credits roll over?</summary>
+                <p>SECRET_COLLAPSED_ANSWER_SHOULD_NOT_LEAK_INTO_AXT</p>
+              </details>
+            </section>
+            <section>
+              <h2>Plan Comparison</h2>
+              <table>
+                <thead>
+                  <tr><th>Tier</th><th>Monthly Price</th><th>Support</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>Starter</td><td>$0</td><td>Community</td></tr>
+                  <tr><td>Enterprise</td><td>$199</td><td><button>Contact Sales</button></td></tr>
+                </tbody>
+              </table>
+            </section>
+          </main>
+        </body>
+      </html>
+    `);
+
+    const runtime: any = {
+      axTargetMap: new Map(),
+      linkMap: new Map(),
+      recordObservedUrl: () => {},
+    };
+    const fast = await renderViewportText(runtime, page);
+    const tree = fast.accessibilityTree;
+
+    assert.equal((fast as any).pageText, undefined);
+    assert.ok(tree.includes('heading [1] "Cloud Billing Guide"'), `Missing H1:\n${tree}`);
+    assert.ok(
+      tree.includes('Plans renew on the 1st of every month with automatic USD invoicing; see billing terms for details.'),
+      `Inline paragraph fragmented or missing:\n${tree}`
+    );
+    assert.ok(tree.includes('link "billing terms"'), `Inline link lost:\n${tree}`);
+    assert.ok(tree.includes('Free tier includes 10,000 API calls monthly.'), `List item missing:\n${tree}`);
+    assert.ok(tree.includes('Frequently Asked Questions'), `FAQ heading missing:\n${tree}`);
+    assert.ok(tree.includes('Open workspace settings and click Cancel Plan'), `Open details answer missing:\n${tree}`);
+    assert.ok(tree.includes('Do unused credits roll over?'), `Closed details summary missing:\n${tree}`);
+    assert.ok(!tree.includes('SECRET_COLLAPSED_ANSWER_SHOULD_NOT_LEAK_INTO_AXT'), `Closed details leaked hidden answer:\n${tree}`);
+    assert.ok(tree.includes('Columns: Tier | Monthly Price | Support'), `Table columns missing:\n${tree}`);
+    assert.ok(tree.includes('Starter | $0 | Community'), `Static table row missing:\n${tree}`);
+    assert.ok(tree.includes('button "Contact Sales"'), `Interactive table button missing:\n${tree}`);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('renderViewportText reserves budget for interactive controls and annotates below-viewport prose', async () => {
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    const manyParagraphs = Array.from({ length: 50 }, (_, i) =>
+      `<p>Paragraph ${i + 1}: Comprehensive technical documentation paragraph explaining distributed caching, retry jitter, and observability guarantees.</p>`
+    ).join('\n');
+    await page.setContent(`
+      <!doctype html>
+      <html>
+        <body style="margin:0; font-family: sans-serif; padding: 20px;">
+          <main>
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+              <h1>Long Technical Manual</h1>
+              <button id="primary-action">Accept Policy</button>
+            </div>
+            ${manyParagraphs}
+            <section>
+              <h2>Appendix Pricing Schedule</h2>
+              <p>Final pricing schedule section far below the fold.</p>
+            </section>
+          </main>
+        </body>
+      </html>
+    `);
+
+    const runtime: any = {
+      axTargetMap: new Map(),
+      linkMap: new Map(),
+      recordObservedUrl: () => {},
+    };
+    const fast = await renderViewportText(runtime, page);
+    const tree = fast.accessibilityTree;
+    assert.ok(tree.includes('button "Accept Policy"'), `Interactive button evicted by prose:\n${tree}`);
+    assert.ok(tree.includes('[below viewport:'), `Missing below-viewport prose marker:\n${tree}`);
+    assert.ok(tree.includes('Appendix Pricing Schedule'), `Missing upcoming heading hint:\n${tree}`);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('Prompt builder, planner, verification, and dead-page check rely solely on unified VTR without [EXTRACTED PAGE TEXT]', async () => {
+  const sys = buildSystemInstruction(true, true);
+  assert.ok(!sys.includes('[EXTRACTED PAGE TEXT]'));
+  assert.ok(sys.includes('[VIEWPORT TEXT RENDER (VTR)]'));
+
+  const unifiedAxt = `heading [1] "Policy Overview"\ntext "Full terms at https://docs.example.com/policy/v2"\n- [el-1] button "Continue" @ (120, 200)`;
+  const ctx = await buildAgentTurnContext({
+    history: [],
+    currentLiveState: {
+      url: 'https://docs.example.com/',
+      title: 'Policy Overview',
+      activeTabId: 'tab-1',
+      tabs: [{ id: 'tab-1', title: 'Policy Overview', url: 'https://docs.example.com/' }],
+      accessibilityTree: unifiedAxt,
+      elementCount: 1,
+    },
+    isChromium: true,
+    visionAvailable: true,
+    myself: false,
+    timestamp: new Date().toISOString(),
+    user_prompt: 'Read policy and continue',
+    active_task: null,
+    agent_memory: null,
+  });
+  assert.ok(!ctx.currentTurnPrompt.includes('[EXTRACTED PAGE TEXT'));
+  assert.ok(ctx.currentTurnPrompt.includes('heading [1] "Policy Overview"'));
+  assert.equal(ctx.hasScreenshot, false);
+
+  const plannerPrompt = buildPlannerUserPrompt({
+    taskDbView: { total_tasks: 0, recent_tasks: [], active_task: null },
+    browserContext: {
+      url: 'https://docs.example.com/',
+      title: 'Policy Overview',
+      accessibilityTree: unifiedAxt,
+    },
+    isReplan: false,
+  });
+  assert.ok(!plannerPrompt.includes('Visible Text Snippet'));
+  assert.ok(plannerPrompt.includes('Current VTR Output (Controls & Content)'));
+  assert.ok(plannerPrompt.includes('Policy Overview'));
+
+  const prov = validateNavigationUrlProvenance('https://docs.example.com/policy/v2', {
+    preState: { url: 'https://docs.example.com/', accessibilityTree: unifiedAxt },
+  });
+  assert.equal(prov.allowed, true);
+
+  const receipt = buildActionReceipt(
+    { type: 'scroll', direction: 'down' },
+    { url: 'https://docs.example.com/', activeTabId: 'tab-1', accessibilityTree: unifiedAxt },
+    {
+      executionResult: { success: true },
+      updatedBrowserState: {
+        url: 'https://docs.example.com/',
+        activeTabId: 'tab-1',
+        accessibilityTree: `${unifiedAxt}\ntext "Scrolled section two"`,
+        lastScrollResult: { moved: true, deltaY: 500, targetType: 'page' },
+      },
+      failed: false,
+    }
+  );
+  assert.equal(receipt.tag, 'EXECUTED');
+
+  assert.equal(
+    isKnownBlockedOrDeadPage('Access Denied', 'text "403 Forbidden by security rules"', 0, 0, 0),
+    true
+  );
+  assert.equal(
+    isKnownBlockedOrDeadPage(
+      'Documentation',
+      'text "Long informative documentation paragraph that renders properly without interactive buttons."',
+      0,
+      0,
+      0
+    ),
+    false
+  );
+});
+
 
 test('axtIcons hybrid pipeline handles Stage 0 cache, Stage 1 directional bitmaps, and Stage 2 CLIP ONNX fallback', async () => {
   clearAxtIconCacheForTests();
@@ -1965,7 +2268,7 @@ test('axtIcons hybrid pipeline handles Stage 0 cache, Stage 1 directional bitmap
   assert.equal(secondPass.get('chev-down')?.isDropdownTrigger, true);
 });
 
-test('extractFastState resolves unlabeled icon buttons, <use> SVG symbols, and non-ARIA chevron dropdown buttons in Chromium', async () => {
+test('renderViewportText resolves unlabeled icon buttons, <use> SVG symbols, and non-ARIA chevron dropdown buttons in Chromium', async () => {
   clearAxtIconCacheForTests();
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
   try {
@@ -2029,7 +2332,7 @@ test('extractFastState resolves unlabeled icon buttons, <use> SVG symbols, and n
       linkMap: new Map(),
       recordObservedUrl: () => {},
     };
-    const res = await extractFastState(runtime, page, { waitForIconClip: true });
+    const res = await renderViewportText(runtime, page, { waitForIconClip: true });
     const tree = res.accessibilityTree;
 
     assert.ok(tree.includes('button "500 g" [dropdown]'), tree);
@@ -2044,7 +2347,7 @@ test('extractFastState resolves unlabeled icon buttons, <use> SVG symbols, and n
   }
 });
 
-test('extractFastState groups icons inside header/navigation/card tree nodes and binds sibling input/badge icons', async () => {
+test('renderViewportText groups icons inside header/navigation/card tree nodes and binds sibling input/badge icons', async () => {
   clearAxtIconCacheForTests();
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
   try {
@@ -2130,7 +2433,7 @@ test('extractFastState groups icons inside header/navigation/card tree nodes and
       linkMap: new Map(),
       recordObservedUrl: () => {},
     };
-    const res = await extractFastState(runtime, page, { waitForIconClip: true });
+    const res = await renderViewportText(runtime, page, { waitForIconClip: true });
     const tree = res.accessibilityTree;
     const lines = tree.split('\n');
 
@@ -2161,7 +2464,7 @@ test('extractFastState groups icons inside header/navigation/card tree nodes and
   }
 });
 
-test('extractFastState builds deep hierarchical semantic trees with wrapper collapse, nested threads, treeitems, and treePath', async () => {
+test('renderViewportText builds deep hierarchical semantic trees with wrapper collapse, nested threads, treeitems, and treePath', async () => {
   clearAxtIconCacheForTests();
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
   try {
@@ -2234,7 +2537,7 @@ test('extractFastState builds deep hierarchical semantic trees with wrapper coll
       linkMap: new Map(),
       recordObservedUrl: () => {},
     };
-    const res = await extractFastState(runtime, page, { waitForIconClip: true });
+    const res = await renderViewportText(runtime, page, { waitForIconClip: true });
     const tree = res.accessibilityTree;
     const lines = tree.split('\n');
 
@@ -2480,3 +2783,648 @@ test('live classifyAxtIcons returns immediately without blocking on CLIP ONNX an
     assert.equal(cachedPass.get('bg-miss-0')?.stage, 'cache');
   }
 });
+
+test('Task DB scopes view to active_task, last 3 recent_tasks, and total_tasks', () => {
+  let db = createEmptyTaskDb();
+  for (let i = 1; i <= 5; i++) {
+    const prep = prepareTaskDbForPrompt(db, `Task ${i} prompt`);
+    db = prep.taskDb;
+    assert.equal(taskDbNeedsInitialPlanning(db), true);
+    const planned = applyPlanToTaskDb(db, {
+      title: `Task ${i}`,
+      summary: `Summary ${i}`,
+      approach: `Approach ${i}`,
+      sub_tasks: [
+        { title: `Step ${i}.1`, approach: 'First' },
+        { title: `Step ${i}.2`, approach: 'Second' },
+      ],
+    });
+    db = planned.taskDb;
+    assert.equal(taskDbNeedsInitialPlanning(db), false);
+    if (i < 5) {
+      db = finalizeActiveTaskInDb(db, i % 2 === 0 ? 'failed' : 'completed').taskDb;
+    }
+  }
+
+  const view = getTaskDbAgentView(db);
+  assert.equal(view.total_tasks, 5);
+  assert.equal(view.active_task?.title, 'Task 5');
+  assert.equal(view.active_task?.sub_tasks.length, 2);
+  assert.equal(view.active_task?.sub_tasks[0].status, 'active');
+  assert.equal(view.active_task?.sub_tasks[1].status, 'pending');
+
+  // Only last 3 non-active tasks are returned in reverse order (4, 3, 2 — not 1)
+  assert.equal(view.recent_tasks.length, 3);
+  assert.deepEqual(
+    view.recent_tasks.map((t) => t.title),
+    ['Task 4', 'Task 3', 'Task 2']
+  );
+});
+
+test('TaskPlanner builds initial sub-tasks and preserves completed sub-tasks on replan', async () => {
+  let db = prepareTaskDbForPrompt(createEmptyTaskDb(), 'Find flights Pune to BLR and save to Notion').taskDb;
+  let calls = 0;
+  const planner = new TaskPlanner({
+    generatePlan: async ({ isReplan }) => {
+      calls += 1;
+      if (!isReplan) {
+        return {
+          parsed: {
+            title: 'Flights to Notion',
+            summary: 'Search flights and write top 3 to Notion',
+            approach: 'Use Google Flights then Notion page',
+            sub_tasks: [
+              { title: 'Search Pune to BLR flights', approach: 'Pick top 3 and store in agent_memory' },
+              { title: 'Open Notion flights page', approach: 'Use Quick Find to open target page' },
+            ],
+          },
+          rawText: '{}',
+          provider: 'mock',
+          model: 'mock-planner',
+          latencyMs: 5,
+        };
+      }
+      return {
+        parsed: {
+          title: 'Flights to Notion',
+          summary: 'Write stored flights to Docs instead',
+          approach: 'Notion failed; use Google Docs',
+          sub_tasks: [
+            { title: 'Create Google Doc with flights', approach: 'Open docs.new and paste candidate table' },
+          ],
+        },
+        rawText: '{}',
+        provider: 'mock',
+        model: 'mock-planner',
+        latencyMs: 5,
+      };
+    },
+  });
+
+  const initRes = await planner.planTask({
+    taskDbView: getTaskDbAgentView(db),
+    browserContext: { url: 'about:blank', title: 'New Tab' },
+  });
+  db = applyPlanToTaskDb(db, initRes.plan).taskDb;
+  let view = getTaskDbAgentView(db);
+  assert.equal(view.active_task?.sub_tasks.length, 2);
+  assert.equal(calls, 1);
+
+  // Mark st-1 completed manually before triggering replan
+  view.active_task!.sub_tasks[0].status = 'completed';
+  db.tasks[0].sub_tasks[0].status = 'completed';
+
+  const replanRes = await planner.planTask({
+    taskDbView: getTaskDbAgentView(db),
+    isReplan: true,
+    whyFailed: 'Notion workspace permission denied',
+    browserContext: { url: 'https://www.notion.so/', title: 'Notion' },
+  });
+  db = applyPlanToTaskDb(db, replanRes.plan, {
+    isReplan: true,
+    whyFailed: 'Notion workspace permission denied',
+  }).taskDb;
+
+  view = getTaskDbAgentView(db);
+  assert.equal(view.active_task?.plan_revision, 2);
+  assert.equal(view.active_task?.last_replan_reason, 'Notion workspace permission denied');
+  assert.equal(view.active_task?.sub_tasks.length, 2);
+  assert.equal(view.active_task?.sub_tasks[0].status, 'completed');
+  assert.equal(view.active_task?.sub_tasks[0].title, 'Search Pune to BLR flights');
+  assert.equal(view.active_task?.sub_tasks[1].status, 'active');
+  assert.equal(view.active_task?.sub_tasks[1].title, 'Create Google Doc with flights');
+});
+
+test('Prompt builder & guardrails expose scoped Task DB view, sub-task checklist, and request_replan', async () => {
+  let db = prepareTaskDbForPrompt(createEmptyTaskDb(), 'Old completed flights task').taskDb;
+  db = applyPlanToTaskDb(db, {
+    title: 'Flights Search',
+    summary: 'Completed flights search',
+    approach: 'Done',
+    sub_tasks: [{ title: 'Check flights', approach: 'Google Flights' }],
+  }).taskDb;
+  db = finalizeActiveTaskInDb(db, 'completed').taskDb;
+
+  db = prepareTaskDbForPrompt(db, 'Write summary in Notion').taskDb;
+  db = applyPlanToTaskDb(db, {
+    title: 'Notion Summary',
+    summary: 'Add summary into Notion',
+    approach: 'Open Notion and type summary',
+    sub_tasks: [
+      { title: 'Open Notion page', approach: 'Use Quick Find Ctrl+K' },
+      { title: 'Paste formatted summary', approach: 'Use paste_data' },
+    ],
+  }).taskDb;
+
+  const view = getTaskDbAgentView(db);
+  const ctx = await buildAgentTurnContext({
+    history: [],
+    currentLiveState: {
+      url: 'https://www.notion.so/',
+      title: 'Notion',
+      activeTabId: 'tab-1',
+      tabs: [{ id: 'tab-1', title: 'Notion', url: 'https://www.notion.so/' }],
+      accessibilityTree: '- [el-1] button "Search"',
+    },
+    isChromium: true,
+    visionAvailable: false,
+    myself: false,
+    timestamp: new Date().toISOString(),
+    user_prompt: 'Write summary in Notion',
+    active_task: view.active_task,
+    agent_memory: null,
+    task_db_view: view,
+  });
+
+  assert.ok(ctx.currentTurnPrompt.includes('[TASK DATABASE CONTEXT'));
+  assert.ok(ctx.currentTurnPrompt.includes('Total Tasks Recorded: 2'));
+  assert.ok(ctx.currentTurnPrompt.includes('[COMPLETED] (task-1) "Flights Search"'));
+  assert.ok(ctx.currentTurnPrompt.includes('[>] (st-1) Open Notion page'));
+
+  const replanNormalized = normalizeAgentDecision({
+    llmResult: {
+      parsed: {
+        thought: 'Page read-only; requesting replan.',
+        agent_text: 'Notion page is read-only; replanning.',
+        action: {
+          type: 'request_replan',
+          why_failed: 'Target Notion page is read-only',
+          summary: 'Ask planner to choose new page or Docs',
+        },
+        should_call_myself: true,
+        task_status: 'processing',
+        task: {
+          title: 'Notion Summary',
+          summary: 'Add summary into Notion',
+          approach: 'Replanning',
+          status: 'processing',
+        },
+      },
+    },
+    active_task: view.active_task,
+    agent_memory: null,
+    incomingMemoryState: normalizeAndBoundAgentMemory(null),
+    visionAvailable: false,
+    hasScreenshot: false,
+    myself: true,
+  });
+  assert.equal(replanNormalized.actionTypeFinal, 'request_replan');
+  assert.equal(replanNormalized.decision.should_call_myself, true);
+  assert.equal(replanNormalized.decision.action.why_failed, 'Target Notion page is read-only');
+});
+
+test('AgentRunManager runs initial Planner before Step 1, replans on request_replan, and wipes Task DB on resetRun', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-planner-run-'));
+  try {
+    const plannerCalls: Array<{ isReplan: boolean; whyFailed?: string }> = [];
+    const seenTaskViews: any[] = [];
+    let stepNum = 0;
+
+    const mgr = new AgentRunManager({
+      persistenceDir: tmpDir,
+      stepDelayMs: 5,
+      beginTaskFn: () => () => {},
+      plannerStateFetcher: async () => ({ url: 'https://example.com/', title: 'Start' }),
+      planner: new TaskPlanner({
+        generatePlan: async ({ isReplan }) => {
+          plannerCalls.push({ isReplan: Boolean(isReplan) });
+          if (!isReplan) {
+            return {
+              parsed: {
+                title: 'Research & Save',
+                summary: 'Gather pricing and save output',
+                approach: 'Site A then save',
+                sub_tasks: [
+                  { title: 'Collect prices on Site A', approach: 'Open pricing page' },
+                  { title: 'Save summary', approach: 'Write final note' },
+                ],
+              },
+              rawText: '{}',
+              provider: 'mock',
+              model: 'mock-planner',
+              latencyMs: 2,
+            };
+          }
+          return {
+            parsed: {
+              title: 'Research & Save',
+              summary: 'Use Site B for pricing instead',
+              approach: 'Site A blocked; save from Site B',
+              sub_tasks: [{ title: 'Collect prices on Site B', approach: 'Navigate to Site B' }],
+            },
+            rawText: '{}',
+            provider: 'mock',
+            model: 'mock-planner',
+            latencyMs: 2,
+          };
+        },
+      }),
+      stepExecutor: async (input) => {
+        stepNum += 1;
+        seenTaskViews.push(input.task_db_view);
+        if (stepNum === 1) {
+          assert.equal(input.active_task?.sub_tasks?.length, 2);
+          return {
+            thought: 'Site A blocked; calling request_replan.',
+            agent_text: 'Site A blocked, requesting new plan.',
+            action: {
+              type: 'request_replan',
+              why_failed: 'Site A returned 403',
+              summary: 'Replan using alternate site',
+            },
+            replan_request: { why_failed: 'Site A returned 403' },
+            should_call_myself: true,
+            task_status: 'processing',
+            task: {
+              title: 'Research & Save',
+              summary: 'Gather pricing',
+              approach: 'Blocked on Site A',
+              status: 'processing',
+              completed_sub_task_ids: ['st-1'],
+            },
+          };
+        }
+        assert.equal(input.active_task?.plan_revision, 2);
+        assert.equal(input.active_task?.last_replan_reason, 'Site A returned 403');
+        assert.equal(input.active_task?.sub_tasks?.[0]?.status, 'completed');
+        assert.equal(input.active_task?.sub_tasks?.[1]?.title, 'Collect prices on Site B');
+        return {
+          thought: 'All sub-tasks complete.',
+          agent_text: 'Collected pricing from Site B cleanly.',
+          action: { type: 'finish', summary: 'Done' },
+          should_call_myself: false,
+          task_status: 'stop',
+          task: {
+            title: 'Research & Save',
+            summary: 'Saved pricing',
+            approach: 'Site B succeeded',
+            status: 'stop',
+          },
+        };
+      },
+    });
+
+    await mgr.startOrSendMessage({ runId: 'plan-run', prompt: 'Research & Save' });
+    await new Promise((r) => setTimeout(r, 90));
+
+    assert.equal(plannerCalls.length, 2);
+    assert.equal(plannerCalls[0].isReplan, false);
+    assert.equal(plannerCalls[1].isReplan, true);
+    assert.equal(seenTaskViews.length, 2);
+
+    const completedView = mgr.getTaskDbView('plan-run');
+    assert.equal(completedView.total_tasks, 1);
+    assert.equal(completedView.active_task, null);
+    assert.equal(completedView.recent_tasks[0].status, 'completed');
+
+    // Reset must wipe Task DB cleanly
+    const afterReset = await mgr.resetRun('plan-run');
+    assert.equal(afterReset.taskDbView?.total_tasks, 0);
+    assert.equal(afterReset.taskDbView?.active_task, null);
+    assert.equal(afterReset.activeTask, null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('GeminiPlannerProvider falls back cleanly to customFallback when GEMINI_API_KEY is missing', async () => {
+  const prevKey = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  try {
+    let fallbackCalled = false;
+    const provider = new GeminiPlannerProvider({
+      timeoutMs: 2000,
+      customFallback: async () => {
+        fallbackCalled = true;
+        return {
+          parsed: {
+            title: 'Fallback Plan',
+            summary: 'Planned via custom gateway fallback',
+            approach: 'Direct execution',
+            sub_tasks: [{ title: 'Step 1', approach: 'Run cleanly' }],
+          },
+          rawText: '{}',
+          provider: 'custom',
+          model: 'mock-custom-model',
+          latencyMs: 3,
+          fallbackUsed: true,
+        };
+      },
+    });
+
+    const res = await provider.generatePlan({
+      systemInstruction: 'Plan',
+      userPrompt: 'Do task',
+      responseSchema: {},
+    });
+    assert.equal(fallbackCalled, true);
+    assert.equal(res.provider, 'custom');
+    assert.equal(res.fallbackUsed, true);
+    assert.equal(res.parsed.title, 'Fallback Plan');
+  } finally {
+    if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevKey;
+  }
+});
+
+test('GeminiPlannerProvider defaults use active Gemini 3.x model IDs rather than deprecated 2.5 models', () => {
+  assert.ok(!/^gemini-2\.5/i.test(DEFAULT_PLANNER_GEMINI_MODEL));
+  assert.ok(PLANNER_FALLBACK_GEMINI_MODELS.every((m) => !/^gemini-2\.5/i.test(m)));
+  assert.ok(PLANNER_FALLBACK_GEMINI_MODELS.includes('gemini-3.5-flash-lite'));
+});
+
+test('renderViewportText & readActiveControlSnapshot expose non-ARIA listbox li/div options and reset clip on position:absolute popups', async () => {
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    await page.setContent(`
+      <!doctype html>
+      <html>
+        <body style="margin:0; font-family: sans-serif; padding: 60px;">
+          <div style="position: relative; width: 420px;">
+            <div style="overflow: hidden; height: 48px;">
+              <input id="from-input" type="text" placeholder="Where from?" value="Mumbai" style="width: 100%; height: 44px;" />
+              <div class="dropdown" role="listbox" style="position: absolute; top: 52px; left: 0; width: 400px; background: #fff; border: 1px solid #ccc;">
+                <ul class="airportList" style="list-style: none; margin: 0; padding: 0;">
+                  <li style="padding: 8px;">
+                    <div style="display: flex; align-items: center;">
+                      <div>BOM</div>
+                      <p style="margin: 0 0 0 8px;">Mumbai, IN - Chatrapati Shivaji Airport (BOM)</p>
+                    </div>
+                  </li>
+                </ul>
+                <ul class="airportList" style="list-style: none; margin: 0; padding: 0;">
+                  <li style="padding: 8px;">
+                    <div style="display: flex; align-items: center;">
+                      <div>NMI</div>
+                      <p style="margin: 0 0 0 8px;">Navi Mumbai, IN - Navi Mumbai International Airport (NMI)</p>
+                    </div>
+                  </li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </body>
+      </html>
+    `);
+
+    await page.locator('#from-input').focus();
+    const ctrlSnap = await readActiveControlSnapshot(page);
+    assert.equal(ctrlSnap.isCombobox, true);
+    assert.equal(ctrlSnap.hasOpenListbox, true);
+    assert.ok(ctrlSnap.optionCount >= 2);
+
+    const runtime: any = {
+      axTargetMap: new Map(),
+      linkMap: new Map(),
+      recordObservedUrl: () => {},
+    };
+    const fast = await renderViewportText(runtime, page);
+    const parsedSnap = parseAxtSnapshot(fast.accessibilityTree);
+
+    assert.equal(parsedSnap.options.length, 2, `Expected 2 option nodes in VTR:\n${fast.accessibilityTree}`);
+    assert.ok(parsedSnap.options[0].name.includes('BOM'));
+    assert.ok(parsedSnap.options[0].name.includes('Chatrapati Shivaji Airport'));
+    assert.ok(parsedSnap.options[1].name.includes('NMI'));
+  } finally {
+    await browser.close();
+  }
+});
+
+test('renderViewportText nests both inline and detached owned listboxes hierarchically under their owning input rather than hoisting them to the top', async () => {
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+
+    // 1. Inline sibling listbox inside field wrapper (Cleartrip pattern)
+    await page.setContent(`
+      <!doctype html>
+      <html>
+        <body style="margin:0; font-family: sans-serif;">
+          <header style="padding: 12px;">
+            <button>Offers</button>
+            <button>Log in</button>
+          </header>
+          <main style="padding: 24px;">
+            <div style="display:flex; gap: 16px;">
+              <div style="position:relative; width:320px;">
+                <input id="from-inline" placeholder="Where from?" value="Mumbai" style="width:100%; height:40px;" />
+                <div role="listbox" style="position:absolute; top:44px; left:0; width:320px; background:#fff;">
+                  <div style="padding:8px;">BOM Mumbai</div>
+                  <div style="padding:8px;">NMI Navi Mumbai</div>
+                </div>
+              </div>
+              <div style="width:320px;">
+                <input id="to-inline" placeholder="Where to?" style="width:100%; height:40px;" />
+              </div>
+            </div>
+          </main>
+        </body>
+      </html>
+    `);
+    await page.locator('#from-inline').focus();
+    const runtime1: any = {
+      axTargetMap: new Map(),
+      linkMap: new Map(),
+      recordObservedUrl: () => {},
+    };
+    const inlineFast = await renderViewportText(runtime1, page);
+    const inlineTree = inlineFast.accessibilityTree;
+    const offersIdx = inlineTree.indexOf('Offers');
+    const fromIdx = inlineTree.indexOf('Where from?');
+    const lbIdx = inlineTree.indexOf('listbox');
+    const bomIdx = inlineTree.indexOf('BOM Mumbai');
+    const toIdx = inlineTree.indexOf('Where to?');
+    assert.ok(offersIdx >= 0 && offersIdx < fromIdx, `Expected Offers before Where from?:\n${inlineTree}`);
+    assert.ok(fromIdx < lbIdx && lbIdx < bomIdx && bomIdx < toIdx, `Expected Where from? -> listbox -> BOM -> Where to?:\n${inlineTree}`);
+    const bomEntry = Array.from(runtime1.axTargetMap.values() as Iterable<any>).find((e) => String(e?.name).includes('BOM'));
+    assert.equal(bomEntry?.inOverlay, true);
+
+    // 2. Detached body-level portal listbox linked via aria-controls (Radix/FloatingUI pattern)
+    await page.setContent(`
+      <!doctype html>
+      <html>
+        <body style="margin:0; font-family: sans-serif;">
+          <header style="padding: 12px;">
+            <button>Top Nav</button>
+          </header>
+          <main style="padding: 24px;">
+            <input id="from-detached" role="combobox" aria-expanded="true" aria-controls="detached-lb" placeholder="Where from?" value="Delhi" style="width:300px; height:40px;" />
+            <input id="to-detached" placeholder="Where to?" style="width:300px; height:40px;" />
+          </main>
+          <div id="portal-root" style="position:fixed; top:110px; left:24px; z-index:999; width:300px; background:#fff;">
+            <div id="detached-lb" role="listbox">
+              <div role="option" style="padding:8px;">DEL New Delhi</div>
+            </div>
+          </div>
+        </body>
+      </html>
+    `);
+    await page.locator('#from-detached').focus();
+    const runtime2: any = {
+      axTargetMap: new Map(),
+      linkMap: new Map(),
+      recordObservedUrl: () => {},
+    };
+    const detachedFast = await renderViewportText(runtime2, page);
+    const detTree = detachedFast.accessibilityTree;
+    const dNavIdx = detTree.indexOf('Top Nav');
+    const dFromIdx = detTree.indexOf('Where from?');
+    const dLbIdx = detTree.indexOf('listbox');
+    const dDelIdx = detTree.indexOf('DEL New Delhi');
+    const dToIdx = detTree.indexOf('Where to?');
+    assert.ok(dNavIdx >= 0 && dNavIdx < dFromIdx, `Expected Top Nav before Where from?:\n${detTree}`);
+    assert.ok(dFromIdx < dLbIdx && dLbIdx < dDelIdx && dDelIdx < dToIdx, `Expected Where from? -> listbox -> DEL -> Where to?:\n${detTree}`);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('VTR engine prevents leaked control insides, culls text under sticky headers, merges inline paragraphs, and avoids orphaned headings', async () => {
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+
+    // 1. Atomic control ownership, paint-stack occlusion behind fixed header, and inline paragraph compositing
+    await page.setContent(`
+      <!doctype html>
+      <html>
+        <body style="margin:0; font-family: sans-serif;">
+          <header style="position:fixed; top:0; left:0; width:1280px; height:84px; background:#ffffff; z-index:50; display:flex; align-items:center; padding:0 24px;">
+            <a href="https://example.com/flights">Flights</a>
+          </header>
+
+          <!-- Controls directly under the fixed header (occluded) -->
+          <div role="button" style="position:fixed; top:12px; left:200px; z-index:10; width:180px; height:40px;">
+            <span>One way</span>
+            <span>Round trip</span>
+          </div>
+          <div role="combobox" style="position:fixed; top:16px; left:420px; z-index:10; width:200px; height:40px;">
+            <h4>Explore</h4>
+            <span>Check your eligibility now</span>
+          </div>
+
+          <!-- Clipped-side control outside viewport right edge -->
+          <div role="button" style="position:fixed; top:120px; left:1340px; width:140px; height:44px;">
+            <h4>Login</h4>
+            <span>Side clipped button text</span>
+          </div>
+
+          <!-- Prose and heading covered by the fixed header -->
+          <h3 style="position:fixed; top:20px; left:700px; z-index:5; margin:0; width:240px; height:32px;">Occluded Sticky Heading</h3>
+          <p style="position:fixed; top:48px; left:700px; z-index:5; margin:0; width:360px; height:28px;">Occluded prose sentence under sticky navbar.</p>
+
+          <main style="padding: 120px 32px 32px 32px;">
+            <h1>About Cleartrip</h1>
+            <div class="inline-prose" style="max-width: 720px; line-height: 1.5;">
+              Launched in July 2006, <a href="https://example.com/company">Cleartrip Pvt Ltd</a>., a Flipkart company, partners with <strong>global airlines</strong> and <a href="https://example.com/hotels">hotels</a> across India.
+            </div>
+            <div class="mixed-prose" style="margin-top: 16px;">
+              Built for fast bookings <span>with instant confirmation</span> across domestic routes.
+              <div style="margin-top: 8px;"><button>Book Now</button></div>
+            </div>
+          </main>
+        </body>
+      </html>
+    `);
+
+    const runtime1: any = {
+      axTargetMap: new Map(),
+      linkMap: new Map(),
+      recordObservedUrl: () => {},
+    };
+    const res1 = await renderViewportText(runtime1, page);
+    const tree1 = res1.accessibilityTree;
+
+    assert.ok(!tree1.includes('text "One way"'), `Leaked child text of occluded role=button:\n${tree1}`);
+    assert.ok(!tree1.includes('text "Round trip"'), `Leaked child text of occluded role=button:\n${tree1}`);
+    assert.ok(!tree1.includes('heading [4] "Explore"'), `Leaked heading inside occluded combobox:\n${tree1}`);
+    assert.ok(!tree1.includes('Check your eligibility now'), `Leaked span inside occluded combobox:\n${tree1}`);
+    assert.ok(!tree1.includes('heading [4] "Login"'), `Leaked heading inside side-clipped button:\n${tree1}`);
+    assert.ok(!tree1.includes('Side clipped button text'), `Leaked text inside side-clipped button:\n${tree1}`);
+    assert.ok(!tree1.includes('Occluded Sticky Heading'), `Fixed-header covered heading leaked:\n${tree1}`);
+    assert.ok(!tree1.includes('Occluded prose sentence'), `Fixed-header covered prose leaked:\n${tree1}`);
+
+    assert.ok(
+      tree1.includes('text "Launched in July 2006, Cleartrip Pvt Ltd., a Flipkart company, partners with global airlines and hotels across India."'),
+      `Inline div paragraph fragmented instead of composited:\n${tree1}`
+    );
+    assert.ok(tree1.includes('link "Cleartrip Pvt Ltd"'), `Inline link missing:\n${tree1}`);
+    assert.ok(
+      tree1.includes('text "Built for fast bookings with instant confirmation across domestic routes."'),
+      `Adjacent inline text fragments were not merged cleanly:\n${tree1}`
+    );
+    assert.ok(tree1.includes('button "Book Now"'), tree1);
+
+    // 2. Paired heading+body budgeting: trailing FAQs truncated by proseCharBudget must not leave orphaned headings
+    const fillerLines = Array.from({ length: 145 }, (_, i) =>
+      `<p style="margin:0; font-size:5px; line-height:5px;">Line ${i + 1}: compact visible detail sentence for budget stress testing with realistic sentence padding here.</p>`
+    ).join('\n');
+    await page.setContent(`
+      <!doctype html>
+      <html>
+        <body style="margin:0; font-family: sans-serif; padding: 8px;">
+          <main>
+            <h1 style="margin:0; font-size:8px; line-height:8px;">Travel Guide</h1>
+            ${fillerLines}
+            <section>
+              <h2 style="margin:0; font-size:6px; line-height:6px;">FAQs About Flights</h2>
+              <h2 style="margin:0; font-size:6px; line-height:6px;">What services does Cleartrip offer?</h2>
+              <p style="margin:0; font-size:5px; line-height:5px;">Cleartrip offers domestic and international flight and hotel booking.</p>
+              <h2 style="margin:0; font-size:6px; line-height:6px;">How do I contact support?</h2>
+              <p style="margin:0; font-size:5px; line-height:5px;">You can reach 24/7 customer care from the My Trips dashboard.</p>
+            </section>
+          </main>
+        </body>
+      </html>
+    `);
+
+    const runtime2: any = {
+      axTargetMap: new Map(),
+      linkMap: new Map(),
+      recordObservedUrl: () => {},
+    };
+    const res2 = await renderViewportText(runtime2, page);
+    const tree2 = res2.accessibilityTree;
+
+    assert.ok(!tree2.includes('heading [2] "What services does Cleartrip offer?"'), `Orphaned FAQ heading appeared without body:\n${tree2}`);
+    assert.ok(!tree2.includes('heading [2] "How do I contact support?"'), `Orphaned FAQ heading appeared without body:\n${tree2}`);
+    assert.ok(!tree2.includes('heading [2] "FAQs About Flights"'), `Orphaned parent FAQ heading appeared without body:\n${tree2}`);
+    assert.ok(tree2.includes('[below viewport:'), `Expected truncation marker:\n${tree2}`);
+    assert.ok(tree2.includes('What services does Cleartrip offer?'), `Expected upcoming headings summary:\n${tree2}`);
+
+    // 3. Next.js/React root container with height: 100vh & overflow: visible must not prune entire app after scrolling down
+    await page.setContent(`
+      <!doctype html>
+      <html style="height:100%;">
+        <body style="margin:0; height:100%; font-family: sans-serif;">
+          <div id="__next" style="height:100%; overflow:visible;">
+            <header style="height:120px; background:#fff;"><button>Top Nav</button></header>
+            <main style="padding-top:1400px;">
+              <h2>Scrolled Section FAQ</h2>
+              <p>Visible detailed description after scrolling past 100vh root container box.</p>
+              <button>Continue Booking</button>
+            </main>
+          </div>
+        </body>
+      </html>
+    `);
+    await page.evaluate(() => window.scrollTo(0, 1450));
+    const runtime3: any = {
+      axTargetMap: new Map(),
+      linkMap: new Map(),
+      recordObservedUrl: () => {},
+    };
+    const res3 = await renderViewportText(runtime3, page);
+    assert.equal(res3.suspectedClosedShadow, false);
+    assert.ok(res3.accessibilityTree.includes('heading [2] "Scrolled Section FAQ"'), `Root container falsely pruned after scroll:\n${res3.accessibilityTree}`);
+    assert.ok(res3.accessibilityTree.includes('Visible detailed description after scrolling past 100vh root container box.'), res3.accessibilityTree);
+    assert.ok(res3.accessibilityTree.includes('button "Continue Booking"'), res3.accessibilityTree);
+  } finally {
+    await browser.close();
+  }
+});
+
+
+
+

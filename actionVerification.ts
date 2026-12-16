@@ -145,8 +145,8 @@ export function validateNavigationUrlProvenance(
         if (typeof v === 'string') addTrusted(v);
       }
     }
-    if (context.preState.pageText) {
-      for (const u of extractUrlsFromText(context.preState.pageText)) addTrusted(u);
+    if (context.preState.accessibilityTree) {
+      for (const u of extractUrlsFromText(context.preState.accessibilityTree)) addTrusted(u);
     }
   }
   if (context.agentMemory) {
@@ -243,7 +243,7 @@ export function isHttpOrNotFoundErrorState(postState: any): string | null {
     return `HTTP ${status} returned by page`;
   }
   const title = String(postState?.title || '').trim();
-  const textHead = String(postState?.pageText || '').slice(0, 500);
+  const textHead = String(postState?.accessibilityTree || '').slice(0, 800);
   const elCount = Number(postState?.elementCount || 0);
   if (
     (/\b(404|page not found|cannot be found|403 forbidden|access denied|site can't be reached)\b/i.test(title) ||
@@ -275,6 +275,13 @@ export function buildActionReceipt(
     return {
       tag: 'FAILED',
       summary: String(execOutcome.errorMessage || res.message || 'Action failed').slice(0, 220),
+    };
+  }
+
+  if (type === 'request_replan') {
+    return {
+      tag: 'EXECUTED',
+      summary: `Requested replan: ${String(act?.why_failed || act?.summary || 'Revise current plan').slice(0, 160)}`,
     };
   }
 
@@ -408,7 +415,7 @@ export function buildActionReceipt(
       };
     }
 
-    if (postTree === preTree && preFocusedVal === postFocusedVal && String(postState?.pageText || '') === String(preState?.pageText || '')) {
+    if (postTree === preTree && preFocusedVal === postFocusedVal) {
       return {
         tag: 'NO_EFFECT',
         summary: `Pressed "${keyName}" but DOM, focus value, and page content remained unchanged.`,
@@ -466,7 +473,7 @@ export function buildActionReceipt(
         res.message ||
           (changed
             ? `Hovered ${targetIdNorm || 'element'} -> new controls appeared`
-            : `Hovered ${targetIdNorm || 'element'} — no new hover controls appeared in AXT`)
+            : `Hovered ${targetIdNorm || 'element'} — no new hover controls appeared in VTR`)
       ).slice(0, 240),
     };
   }
@@ -572,10 +579,10 @@ export function buildActionReceipt(
       };
     }
 
-    if (postTree === preTree && String(postState?.pageText || '') === String(preState?.pageText || '') && !res.changed) {
+    if (postTree === preTree && !res.changed) {
       return {
         tag: 'NO_EFFECT',
-        summary: `${type}${preTargetNode ? ` on ${preTargetNode.role} "${preTargetNode.name}"` : ''} left DOM and page text unchanged.`,
+        summary: `${type}${preTargetNode ? ` on ${preTargetNode.role} "${preTargetNode.name}"` : ''} left DOM and page content unchanged.`,
       };
     }
 
@@ -603,7 +610,7 @@ export function buildActionReceipt(
 
   if (type === 'scroll' || type === 'scroll_to_text') {
     const moved = type === 'scroll_to_text' ? res.moved !== false : Boolean(postState?.lastScrollResult?.moved);
-    const treeChanged = postTree !== preTree || String(postState?.pageText || '') !== String(preState?.pageText || '');
+    const treeChanged = postTree !== preTree;
     return {
       tag: moved && treeChanged ? 'EXECUTED' : 'NO_EFFECT',
       summary:

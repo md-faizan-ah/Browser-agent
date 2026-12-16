@@ -1,6 +1,6 @@
 # Browser Agent
 
-An autonomous AI browser agent that operates a real web browser from live DOM Accessibility Trees, structured page digests, and on-demand viewport screenshots. It drives clicks, typing, dropdown selection, nested scrolling, drag-and-drop/canvas paths, and multi-tab navigation in a verified closed loop—while letting you click, type, or pause for manual handoff inside the viewport at any time.
+An autonomous AI browser agent that operates a real web browser through a live **Viewport Text Renderer (VTR Engine)**, structured page/scroll state, and on-demand viewport screenshots. Rather than feeding the LLM raw HTML or a noisy native accessibility dump, the VTR Engine renders what is physically painted inside the live viewport into clean, interactive text (`[el-X]` controls, atomic widgets, composited sentences, headings, tables, and scroll markers)—driving clicks, typing, dropdowns, nested scrolling, drag-and-drop/canvas paths, and multi-tab navigation in a verified closed loop while letting you take manual control inside the viewport at any time.
 
 Supports two execution targets in one workspace:
 
@@ -27,8 +27,8 @@ https://github.com/user-attachments/assets/3e1eabc1-20f7-4df3-9ecc-c47ffed3f63a
 +-----------------------+      POST /api/agent/step (SSE)      +------------------------------+
 |  React Workspace      | -----------------------------------> |  Express Server (server.ts)  |
 |  - Live Viewport      |                                      |                              |
-|  - Agent Chat         | <----------------------------------- |  1. Capture compact state    |
-|  - Payload Inspector  |   Tokens, receipt, state & memory    |     (AXT, scroll panes, shot)|
+|  - Agent Chat         | <----------------------------------- |  1. Render viewport state    |
+|  - Payload Inspector  |   Tokens, receipt, state & memory    |     (VTR, scroll panes, shot)|
 +-----------------------+                                      |  2. Prompt + LLM Gateway     |
                                                                |     (llmProvider.ts + VLM)   |
 +-----------------------+   long-poll /api/extension/poll      |  3. Execute on target engine |
@@ -44,32 +44,53 @@ https://github.com/user-attachments/assets/3e1eabc1-20f7-4df3-9ecc-c47ffed3f63a
 | --- | --- |
 | `server.ts` & `server/` | Slim composition root wiring modular route handlers (`routes/`), WebSocket screencast (`ws/`), server-owned autonomous `AgentRunManager` (`agent/runManager.ts`), step executor, durable memory, action executor, prompt builder, and stagnation guards (`agent/`) |
 | `contracts/` | Consumer-segregated Core boundary contracts: `contracts/management/` (control-plane health/activity watchdog, JWT signing/provisioning, LLM & proxy setup endpoints, `requireManagementCaller` role guard) and `contracts/portal/` (browser-client auth/cookie/WS trust boundary, `/api/ui/config`, `/ws/screencast`, and bidirectional `/ws/agent` contracts) |
-| `chromiumManager.ts` & `chromium/` | `ChromiumManager` facade delegating lifecycle, stealth (`stealth.ts`), CDP helpers (`cdpHelpers.ts`), hierarchical AXT/DOM extractors (`fastStateExtractor.ts`, `nativeAxExtractor.ts`), 3-stage SVG icon pipeline (`axtIcons/`), 6-mode classifier (`uiClassifier.ts`), live screencast (`screencast.ts`), manual input (`manualInput.ts`), navigation (`navigation.ts`), and action handlers (`actions/`) |
+| `chromiumManager.ts` & `chromium/` | `ChromiumManager` facade delegating lifecycle, stealth (`stealth.ts`), CDP helpers (`cdpHelpers.ts`), the **VTR Engine** (`vtrEngine.ts` + modular `vtr/` compositor/walker/prober, with rare closed-Shadow CDP fallback in `nativeAxExtractor.ts`), 3-stage SVG icon pipeline (`axtIcons/`), 6-domain classifier (`uiClassifier.ts`), live screencast (`screencast.ts`), manual input (`manualInput.ts`), navigation (`navigation.ts`), and action handlers (`actions/`) |
 | `actionVerification.ts` | Post-action verification receipts (`CONFIRMED_UPDATE`, `POPUP_OPENED_UNCONFIRMED`, `REVERTED_OR_UNCHANGED`, etc.) & URL provenance checks |
 | `llmProvider.ts` & `llm/` | `LlmGateway` facade delegating to OpenAI-compatible HTTP/SSE transport (`openaiAdapter.ts` with per-phase timeout progress logs & automatic timeout retries), JSON/think stream parser (`streamParser.ts`), retry/error parser (`jsonParser.ts`), config store (`configStore.ts`), and shared types (`types.ts`) |
 | `coreAuth.ts` & `coreActivity.ts` | Backward-compatible re-export shims over `contracts/portal/auth.ts` and `contracts/management/activity.ts` |
 | `extensionManager.ts` & `firefox-extension/` | Long-polling command bridge and sidebar integration for desktop Firefox |
-| `src/` | Monochrome workspace UI: lazy-loaded local `StudioWorkbench` (Browser + Chat + Modals + Payload Inspector) when auth is off, and locked full-bleed `ViewportOnlyBrowser` (no chat, modals, AX drawer, or inspector) when `REQUIRE_CORE_AUTH` / `CORE_SIGNING_SECRET` is active |
-| `tests/` | Unit & Chromium integration tests (`npm test`) covering URL provenance, AXT receipt diffing, deep hierarchical AXT grouping, hybrid icon classification & non-blocking background CLIP, LLM timeout retries, JWT auth, freeze-aware activity tracking, server-run lifecycle, boundary contracts, and production viewport lockdown |
+| `src/` | Monochrome workspace UI: lazy-loaded local `StudioWorkbench` (Browser + Chat + Modals + Payload Inspector) when auth is off, and locked full-bleed `ViewportOnlyBrowser` (no chat, modals, VTR drawer, or inspector) when `REQUIRE_CORE_AUTH` / `CORE_SIGNING_SECRET` is active |
+| `tests/` | Unit & Chromium integration tests (`npm test`) covering URL provenance, VTR receipt diffing, 2D compositor / paint hit-testing / inline prose compositing, hybrid icon classification & non-blocking background CLIP, LLM timeout retries, JWT auth, freeze-aware activity tracking, server-run lifecycle, boundary contracts, and production viewport lockdown |
 
 ---
 
 ## Key Reliability Systems
 
-### 1. Low-Latency DOM Extraction & Deep Hierarchical AXT
-- **Deep Semantic Tree Hierarchy**: `fastStateExtractor.ts` structures the Accessibility Tree with multi-level semantic nesting (up to 7 levels) across landmarks (`header`, `footer`, `aside`, `navigation`), ARIA collections (`toolbar`, `tablist`, `tree`, `group`), collapsible sections/accordions (`section`, `<details>`, `<fieldset>`), repeating/nested entities (`card`, `row`, `item`, `comment`, `reply`), and nested `treeitem` branches.
-- **LCA Grouping & Wrapper Collapsing**: Synchronizes container headers via lowest-common-ancestor (`syncGroupStack`) diffing, strips empty or redundant unlabeled single-child wrappers, and attaches compact `treePath` provenance to each `AxTargetEntry` so controls stay grounded inside their exact card, sidebar, or thread without bloating tokens.
-- **Dual-Epoch `MutationObserver`**: Separates minor UI noise (`__aiDomEpoch`, including lazy `<img>`/`<svg>`/non-widget CSS churn) from structural/control updates (`__aiMajorDomEpoch`) so `getState` reuses cached snapshots in ~10–50ms without missing modals, inputs, or focus changes.
-- **Viewport-Pruned Traversal**: Skips redundant layout reads on offscreen text nodes and deep subtrees, filters noisy ad/tracker iframes, and uses navigation/settle detection to avoid stalling or double-clicking on `<a href>` transitions.
+### 1. Viewport Text Renderer — VTR Engine (`chromium/vtrEngine.ts` & `chromium/vtr/`)
+Standard browser Accessibility Trees fail on real-world web apps—truncating copy mid-sentence, leaking redundant button children, misreporting scrolled containers, and dropping unannotated UI controls. **VTR** replaces raw DOM scraping and slow vision-OCR models with a deterministic **2D page-to-text renderer** (powering **Domain 1 of 6: `STANDARD_DOM`**, and feeding semantic context to all other domains) built on three compositing pillars:
 
-### 2. Hybrid 3-Stage AXT SVG Icon Pipeline (`chromium/axtIcons/`)
-Resolves unlabeled `<svg>` icon buttons, `<use href="#...">` symbol references, trailing chevron `[dropdown]` triggers (including CSS-rotated chevrons), sibling input icons, and status badges directly inside the AXT—no screenshot required:
+1. **DOM Traversal (`browserDomWalker.ts`, `browserPortalDiscovery.ts`, `browserContainerGrouping.ts`)**:
+   - Traverses semantic landmarks (`header`, `navigation`, `main`, `aside`, `footer`), open overlays/portals (`.notion-overlay-container`, Radix, Floating UI, top-z `<body>` portals), ARIA widgets, and same-origin/visible child iframes (`vtrFrameProber.ts`), synchronizing container hierarchy via LCA diffing (`treePath`) and collapsing redundant unlabeled wrappers.
+   - Handles React/Next.js `overflow: visible` shells (such as `#__next` styled with `height: 100vh`) by checking `scrollHeight` and root-shell clipping before pruning off-screen subtrees.
+2. **2D Bounding-Box Layout Culling & Inline Compositing (`vtrComposer.ts`)**:
+   - Clips every interactive control and text run strictly to what lies inside the active `1280×800` viewport and visible scroll panes via `getBoundingClientRect()`.
+   - Composites contiguous inline `#text` and formatting spans (`<span>`, `<strong>`, `<em>`, `<small>`) inside normal flow blocks into complete, readable sentences—while keeping flexbox/grid chips, badges, and buttons distinct.
+   - Reserves priority token budgets for `[el-X]` controls first, applies **paired heading+body pruning** so headless headings never dangle at the bottom, and appends `[above viewport: ...]` / `[below viewport: ... | upcoming headings: ...]` markers for disciplined scrolling.
+3. **Blink Paint-Stack Hit Testing (`browserVisibility.ts`)**:
+   - Queries Chromium's actual paint compositor (`document.elementsFromPoint`) across visible sample points to discard off-layer elements occluded by sticky headers, modals, or opaque backdrops—ensuring the agent only sees and clicks what is genuinely painted on top.
+   - Enforces **atomic control ownership** so buttons, links, cards, and dropdown triggers emit once cleanly instead of leaking duplicated inner text nodes.
+   - Paired with a **Dual-Epoch `MutationObserver`** (`browserDomObserver.ts` separating style churn from structural control changes for ~10–50ms state capture) and a capped **500ms CDP Native AX safety fallback** reserved solely for empty closed-Shadow-DOM pages.
+
+**How the agent sees a page through VTR:**
+```text
+[above viewport: ~640 chars scrolled past]
+main
+  heading [2] "FAQs: Flights, Hotels, Bus and Train Booking on Cleartrip"
+  heading [3] "How do I search for flights on Cleartrip?"
+  text "Enter your departure city, destination, travel dates, and passengers, then select Search Flights."
+  button [el-14] "Non-stop flights only" @ (312, 418)
+  link [el-15] "Explore destinations" (-> cleartrip.com) @ (488, 418)
+[below viewport: ~1,920 more chars | upcoming headings: What services does offer? | How do I book train tickets? — scroll down to read]
+```
+
+### 2. Hybrid 3-Stage VTR SVG Icon Pipeline (`chromium/axtIcons/`)
+Resolves unlabeled `<svg>` icon buttons, `<use href="#...">` symbol references, trailing chevron `[dropdown]` triggers (including CSS-rotated chevrons), sibling input icons, and status badges directly inside VTR output—no screenshot required:
 - **Stage 0 — Hash LRU Cache (`< 0.1ms`)**: Instant lookup by normalized SVG structure + style hash.
 - **Stage 1 — Orientation-Preserving Bitmap Matcher (`bitmapMatcher.ts`)**: Renders SVGs into tight-cropped 24×24 ink grids via `Resvg` (`loadSystemFonts: false`) and compares against Material, Lucide, and Tabler references while preserving directionality (e.g., `dropdown arrow` vs. `next arrow`).
 - **Stage 2 — Non-Blocking CLIP ONNX Fallback (`clipClassifier.ts`)**: Uses `Xenova/clip-vit-base-patch32` (`q8`) for custom SVGs that miss Stage 1. On live agent turns, Stage 2 misses are queued into a deduplicated background worker (in 8-icon chunks) so `click` and `getState` never block on CPU ONNX inference while warming Stage 0 cache for subsequent turns (`waitForIconClip: true` remains available for synchronous extraction).
 
 ### 3. Action Verification & Anti-Hallucination Guards
-- **Verified Action Receipts**: Every action diffs pre/post Accessibility Tree snapshots and field values. Unconfirmed combobox inputs are flagged as `POPUP_OPENED_UNCONFIRMED` (prompting explicit option selection instead of blindly pressing Enter), and silent dropdown reverts are flagged as `REVERTED_OR_UNCHANGED`.
+- **Verified Action Receipts**: Every action diffs pre/post VTR snapshots and field values. Unconfirmed combobox inputs are flagged as `POPUP_OPENED_UNCONFIRMED` (prompting explicit option selection instead of blindly pressing Enter), and silent dropdown reverts are flagged as `REVERTED_OR_UNCHANGED`.
 - **URL Provenance Check**: Blocks guessed deep paths or query strings never observed in browser links, open tabs, memory, or the user prompt—forcing real search or UI navigation instead.
 - **Bounded Working Memory**: Tracks structured `facts`, `candidates`, `working_notes`, and auto-captured `failed_routes` (403/404, CAPTCHAs, dead domains, stalled loops) across turns.
 
@@ -82,16 +103,16 @@ Resolves unlabeled `<svg>` icon buttons, `<use href="#...">` symbol references, 
 
 ## Adaptive UI Domains (6 Modes)
 
-At every state capture, `chromiumManager.ts` classifies the active page strictly from live DOM, ARIA roles, layout geometry, and `<canvas>`/`<svg>` metrics (never hardcoded domain allowlists) into one of **6 adaptive execution modes**, automatically injecting domain-specific playbooks, tool anchors, and vision policy into `server.ts`:
+At every state capture, `chromiumManager.ts` classifies the active page strictly from live DOM, ARIA roles, layout geometry, and `<canvas>`/`<svg>` metrics (never hardcoded domain allowlists) into one of **6 adaptive execution modes**, automatically injecting domain-specific playbooks, tool anchors, and vision policy into `server.ts`. **Domain 1 (`STANDARD_DOM`)** is driven natively by the **VTR Engine**, while Domains 2–6 extend VTR with workspace batch tools, spatial coordinates, or automatic vision grounding where pixels matter:
 
-| Domain Mode | Typical Applications | Detection Signals | Execution & Reliability Strategy |
-| --- | --- | --- | --- |
-| `STANDARD_DOM` | Search, e-commerce, news, portals, standard forms | Standard semantic HTML controls, links, forms | Fast token-lean **AXT-first** navigation (`click`, `type`, `select_option`, `scroll`), with on-demand screenshots only when needed |
-| `GRID_SPREADSHEET` | Google Sheets, Excel Online, Airtable Grid | Formula bar / Name Box anchors, `grid` / `gridcell` roles, or spreadsheet `<canvas>` | Cell jump via Name Box + single-turn bulk table population via `paste_data(format="tsv")` and `copy_read` inspection |
-| `RICH_TEXT_EDITOR` | Google Docs, Word Online, TinyMCE, CKEditor, Quill | Classic formatting toolbar (`Bold`, `Italic`, `Font size`, `Align`) + large editable canvas/frame | Structured document insertion via `paste_data(format="html")` and clipboard readback rather than slow key-by-key typing |
-| `SAAS_WORKSPACE` | Notion, Linear, Jira, Asana, Coda, Slack | Multi-block editors (`data-block-id`, `.ProseMirror`, Slate/Lexical), `plaintext-only` blocks, workspace sidebar split, DB view tabs (`Board`/`Table`/`Timeline`), or floating portal overlays | Auto-vision grounding across sidebar/properties/canvas/popovers, `Ctrl/Cmd+K` quick jump, non-destructive block `type()` (preserves multi-block pages unless `clear: true`), real keystrokes for `/` & `@` menus, non-ARIA portal extraction (`.notion-overlay-container`, Radix, Floating UI), **Focus → Edit → Commit**, and direct AXT exposure & one-click activation of hover-revealed row/block handles |
-| `SPATIAL_CANVAS_WORKSPACE` | Figma, Excalidraw, Miro, tldraw, Canva, Photopea | Large interactive `<canvas>` + drawing/shape toolbars, crosshair/grab cursors, or zoom `%` controls | Auto-vision grounding, toolbar-first `[el-X]` selection, multi-step `run_macro`, `paste_data(format="svg")`, continuous `drag_and_drop` stroke paths, and 2x `zoom_inspect` for dense handles |
-| `DATA_VIZ_CANVAS` | Grafana, Looker, Tableau, Power BI, financial charts | Large `<canvas>` or `<svg>` charts/maps alongside BI filters (`Date range`, `Granularity`, `Slicer`) | Auto-vision grounding, DOM filter control first, non-destructive `hover_at(x, y)` tooltip probing, and `zoom_inspect(x, y)` for dense legends/axes |
+| # | Domain Mode | Typical Applications | Detection Signals | Execution & Reliability Strategy |
+| --- | --- | --- | --- | --- |
+| 1 | `STANDARD_DOM` *(VTR Engine Core)* | Search, e-commerce, travel, news, portals, standard forms | Standard semantic HTML controls, links, prose, forms | Pure **VTR-first** execution (DOM traversal + 2D bounding boxes + Blink paint hit testing -> `click`, `type`, `select_option`, `scroll`), keeping VLM vision off unless explicitly needed |
+| 2 | `GRID_SPREADSHEET` | Google Sheets, Excel Online, Airtable Grid | Formula bar / Name Box anchors, `grid` / `gridcell` roles, or spreadsheet `<canvas>` | Cell jump via Name Box + single-turn bulk table population via `paste_data(format="tsv")` and `copy_read` inspection |
+| 3 | `RICH_TEXT_EDITOR` | Google Docs, Word Online, TinyMCE, CKEditor, Quill | Classic formatting toolbar (`Bold`, `Italic`, `Font size`, `Align`) + large editable canvas/frame | Structured document insertion via `paste_data(format="html")` and clipboard readback rather than slow key-by-key typing |
+| 4 | `SAAS_WORKSPACE` | Notion, Linear, Jira, Asana, Coda, Slack | Multi-block editors (`data-block-id`, `.ProseMirror`, Slate/Lexical), `plaintext-only` blocks, workspace sidebar split, DB view tabs (`Board`/`Table`/`Timeline`), or floating portal overlays | Auto-vision grounding across sidebar/properties/canvas/popovers, `Ctrl/Cmd+K` quick jump, non-destructive block `type()` (preserves multi-block pages unless `clear: true`), real keystrokes for `/` & `@` menus, non-ARIA portal discovery (`.notion-overlay-container`, Radix, Floating UI), **Focus → Edit → Commit**, and VTR exposure & activation of hover-revealed row/block handles |
+| 5 | `SPATIAL_CANVAS_WORKSPACE` | Figma, Excalidraw, Miro, tldraw, Canva, Photopea | Large interactive `<canvas>` + drawing/shape toolbars, crosshair/grab cursors, or zoom `%` controls | Auto-vision grounding, toolbar-first `[el-X]` selection, multi-step `run_macro`, `paste_data(format="svg")`, continuous `drag_and_drop` stroke paths, and 2x `zoom_inspect` for dense handles |
+| 6 | `DATA_VIZ_CANVAS` | Grafana, Looker, Tableau, Power BI, financial charts | Large `<canvas>` or `<svg>` charts/maps alongside BI filters (`Date range`, `Granularity`, `Slicer`) | Auto-vision grounding, DOM filter control first, non-destructive `hover_at(x, y)` tooltip probing, and `zoom_inspect(x, y)` for dense legends/axes |
 
 ---
 

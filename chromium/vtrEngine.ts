@@ -1,0 +1,287 @@
+import type { Page } from 'patchright';
+import type { ChromiumRuntime, RealBrowserState, ScrollablePaneInfo } from './types.ts';
+import { classifyUiProfile } from './uiClassifier.ts';
+import { waitForDomReady } from './cdpHelpers.ts';
+import {
+  classifyAxtIcons,
+  type AxtIconClassification,
+  type AxtIconInput,
+} from './axtIcons/index.ts';
+import { evalVtrFrame, probeVtrChildFrames } from './vtr/vtrFrameProber.ts';
+import {
+  appendVtrFrameEntries,
+  createVtrComposerState,
+  VTR_BUDGETS,
+} from './vtr/vtrComposer.ts';
+import type { VtrFrameEvalResult, VtrRenderResult } from './vtr/types.ts';
+
+export type { VtrRenderResult } from './vtr/types.ts';
+
+export async function renderViewportText(
+  runtime: ChromiumRuntime,
+  page: Page,
+  options?: { waitForIconClip?: boolean }
+): Promise<VtrRenderResult> {
+  runtime.axTargetMap.clear();
+  runtime.linkMap.clear();
+
+  const vp = page.viewportSize() || { width: 1280, height: 800 };
+
+  let mainRes: VtrFrameEvalResult | null = null;
+  try {
+    mainRes = await evalVtrFrame(page.mainFrame(), 0, 0, vp.width, vp.height, true, true);
+  } catch (err: any) {
+    const errMsg = String(err?.message || err || '');
+    if (/Execution context was destroyed|Cannot find context|frame was detached/i.test(errMsg) && !page.isClosed()) {
+      await waitForDomReady(page, 300).catch(() => {});
+      try {
+        mainRes = await evalVtrFrame(page.mainFrame(), 0, 0, vp.width, vp.height, true, true);
+      } catch (retryErr: any) {
+        console.warn('[Chromium VTR] evalVtrFrame retry failed:', retryErr?.message || retryErr);
+      }
+    } else {
+      console.warn('[Chromium VTR] evalVtrFrame error:', errMsg);
+    }
+  }
+
+  if (!mainRes) {
+    return {
+      title: '',
+      accessibilityTree: '',
+      elementCount: 0,
+      offscreenElements: { aboveCount: 0, belowCount: 0, aboveSamples: [], belowSamples: [] },
+      hasCanvas: false,
+      hasWorkspaceCanvas: false,
+      uiProfile: {
+        mode: 'STANDARD_DOM',
+        confidence: 'medium',
+        signals: [],
+        capabilities: ['VTR_ENGINE'],
+        anchors: {},
+      },
+      focusedElement: null,
+      quickDomSig: '',
+      pageScrollYVal: 0,
+      scrollProgress: {
+        scrollY: 0,
+        maxScrollY: 0,
+        viewportHeight: vp.height,
+        percent: 100,
+        atBottom: true,
+        scrollableTarget: 'none',
+        canScrollUp: false,
+        canScrollDown: false,
+      },
+      scrollablePanes: [],
+      suspectedClosedShadow: true,
+    };
+  }
+
+  const treeState = createVtrComposerState(
+    Boolean(mainRes.hasCanvas),
+    Boolean(mainRes.hasWorkspaceCanvas)
+  );
+  const { MAX_LINES, MAX_CHARS } = VTR_BUDGETS;
+
+  let offscreenAboveCount = Number(mainRes.offscreenAboveCount || 0);
+  let offscreenBelowCount = Number(mainRes.offscreenBelowCount || 0);
+  const offscreenAboveSamples: string[] = Array.isArray(mainRes.offscreenAboveSamples)
+    ? [...mainRes.offscreenAboveSamples]
+    : [];
+  const offscreenBelowSamples: string[] = Array.isArray(mainRes.offscreenBelowSamples)
+    ? [...mainRes.offscreenBelowSamples]
+    : [];
+  let aboveTextChars = Number(mainRes.aboveTextChars || 0);
+  let belowTextChars = Number(mainRes.belowTextChars || 0);
+  const belowHeadingSamples: string[] = Array.isArray(mainRes.belowHeadingSamples)
+    ? [...mainRes.belowHeadingSamples]
+    : [];
+
+  const scrollablePanes: ScrollablePaneInfo[] = Array.isArray(mainRes.scrollablePanes)
+    ? [...mainRes.scrollablePanes]
+    : [];
+  let scrollProgress: NonNullable<RealBrowserState['scrollProgress']> = mainRes.scrollProgress;
+
+  // Probe child frames before composing VTR output so all unique SVGs can be classified in a single batch
+  const childResults = Number(mainRes.visibleIframeCount || 0) > 0
+    ? await probeVtrChildFrames(page, vp)
+    : [];
+
+  // Hybrid 3-stage SVG icon classification (cache -> Material/Lucide/Tabler bitmaps -> CLIP ONNX)
+  const allIconSvgs: AxtIconInput[] = [];
+  if (Array.isArray(mainRes.uniqueIconSvgs)) {
+    for (const ic of mainRes.uniqueIconSvgs) allIconSvgs.push(ic);
+  }
+  for (const item of childResults) {
+    if (item && Array.isArray(item.frameRes?.uniqueIconSvgs)) {
+      for (const ic of item.frameRes.uniqueIconSvgs) allIconSvgs.push(ic);
+    }
+  }
+  const iconMatches: Map<string, AxtIconClassification> =
+    allIconSvgs.length > 0
+      ? await classifyAxtIcons(allIconSvgs, {
+          waitForClip: Boolean(options?.waitForIconClip),
+          maxClipWaitMs: options?.waitForIconClip ? 15000 : 0,
+        })
+      : new Map();
+
+  appendVtrFrameEntries({
+    state: treeState,
+    runtime,
+    iconMatches,
+    frame: page.mainFrame(),
+    offX: 0,
+    offY: 0,
+    rawEntries: mainRes.entries || [],
+    baseIndent: 0,
+  });
+  if (Array.isArray(mainRes.collectedHrefs)) {
+    for (const h of mainRes.collectedHrefs) runtime.recordObservedUrl(h);
+  }
+
+  for (const item of childResults) {
+    if (!item) continue;
+    const { frame, box, frameRes } = item;
+    const hasContent =
+      Array.isArray(frameRes.entries) &&
+      frameRes.entries.some(
+        (e) =>
+          e.kind === 'el' ||
+          e.isTextLine ||
+          (e.kind === 'line' && !String(e.text || '').startsWith('open_overlay'))
+      );
+    if (hasContent && treeState.lines.length < MAX_LINES && treeState.totalChars < MAX_CHARS) {
+      const fTitle = (box.title || frameRes.title || '').replace(/"/g, "'").trim().slice(0, 70);
+      const header = `iframe${fTitle ? ` "${fTitle}"` : ''}`;
+      if (treeState.totalChars + header.length + 1 <= MAX_CHARS) {
+        treeState.lines.push(header);
+        treeState.totalChars += header.length + 1;
+        appendVtrFrameEntries({
+          state: treeState,
+          runtime,
+          iconMatches,
+          frame,
+          offX: box.x,
+          offY: box.y,
+          rawEntries: frameRes.entries,
+          baseIndent: 1,
+        });
+      }
+    }
+    if (frameRes.hasCanvas) treeState.hasCanvas = true;
+    if (frameRes.hasWorkspaceCanvas) treeState.hasWorkspaceCanvas = true;
+    if (Array.isArray(frameRes.collectedHrefs)) {
+      for (const h of frameRes.collectedHrefs) runtime.recordObservedUrl(h);
+    }
+    offscreenAboveCount += Number(frameRes.offscreenAboveCount || 0);
+    offscreenBelowCount += Number(frameRes.offscreenBelowCount || 0);
+    aboveTextChars += Number(frameRes.aboveTextChars || 0);
+    belowTextChars += Number(frameRes.belowTextChars || 0);
+    if (Array.isArray(frameRes.belowHeadingSamples)) {
+      for (const bh of frameRes.belowHeadingSamples) {
+        if (belowHeadingSamples.length < 5 && !belowHeadingSamples.includes(bh)) {
+          belowHeadingSamples.push(bh);
+        }
+      }
+    }
+    if (Array.isArray(frameRes.scrollablePanes)) {
+      for (const fp of frameRes.scrollablePanes) {
+        if (scrollablePanes.length < 8) scrollablePanes.push(fp);
+      }
+    }
+    if (scrollablePanes.length < 8 && box.width >= 110 && box.height >= 75) {
+      const alreadyHasIframePane = scrollablePanes.some(
+        (p) => p.inIframe && Math.abs(p.x - (box.x + box.width / 2)) < 40
+      );
+      if (!alreadyHasIframePane && frameRes.scrollProgress?.maxScrollY > 15) {
+        const sp = frameRes.scrollProgress;
+        scrollablePanes.push({
+          label: (box.title || frameRes.title || 'Iframe pane').slice(0, 42),
+          x: Math.round(box.x + box.width / 2),
+          y: Math.round(box.y + box.height / 2),
+          width: box.width,
+          height: box.height,
+          scrollY: sp.scrollY,
+          maxScrollY: sp.maxScrollY,
+          percent: sp.percent,
+          canScrollUp: Boolean(sp.canScrollUp),
+          canScrollDown: Boolean(sp.canScrollDown),
+          inModal: false,
+          inIframe: true,
+        });
+      }
+    }
+  }
+
+  if (scrollProgress.scrollableTarget === 'none' && scrollablePanes.length > 0) {
+    const firstScrollable = scrollablePanes.find((p) => p.maxScrollY > 15);
+    if (firstScrollable) {
+      scrollProgress = {
+        scrollY: firstScrollable.scrollY,
+        maxScrollY: firstScrollable.maxScrollY,
+        viewportHeight: firstScrollable.height,
+        percent: firstScrollable.percent,
+        atBottom: !firstScrollable.canScrollDown,
+        scrollableTarget: 'inner_pane',
+        canScrollUp: firstScrollable.canScrollUp,
+        canScrollDown: firstScrollable.canScrollDown,
+      };
+    }
+  }
+
+  for (const dh of treeState.droppedHeadingSamples) {
+    if (belowHeadingSamples.length >= 5) break;
+    if (dh && !belowHeadingSamples.includes(dh)) {
+      belowHeadingSamples.push(dh);
+    }
+  }
+  const totalBelowTextChars = belowTextChars + treeState.droppedProseChars;
+  if (aboveTextChars >= 120 && treeState.totalChars + 70 <= MAX_CHARS) {
+    const aboveMarker = `[above viewport: ~${aboveTextChars} chars scrolled past]`;
+    treeState.lines.unshift(aboveMarker);
+    treeState.totalChars += aboveMarker.length + 1;
+  }
+  if ((totalBelowTextChars >= 120 || belowHeadingSamples.length > 0) && treeState.totalChars + 220 <= MAX_CHARS) {
+    const headingNote = belowHeadingSamples.length > 0 ? ` | upcoming headings: ${belowHeadingSamples.join(' | ')}` : '';
+    const charNote = totalBelowTextChars > 0 ? `~${totalBelowTextChars} more chars` : 'more content below';
+    const belowMarker = `[below viewport: ${charNote}${headingNote} — scroll down to read]`;
+    treeState.lines.push(belowMarker);
+    treeState.totalChars += belowMarker.length + 1;
+  }
+
+  const suspectedClosedShadow =
+    Boolean(mainRes.suspectedClosedShadow) &&
+    treeState.interactiveCounter === 0 &&
+    treeState.totalEmittedProseChars < 40;
+
+  const uiProfile = classifyUiProfile({
+    signals: { ...(mainRes.uiSignals || {}) },
+    viewport: vp,
+    hasCanvas: treeState.hasCanvas,
+    hasWorkspaceCanvas: treeState.hasWorkspaceCanvas,
+    axTargetMap: runtime.axTargetMap,
+    firstModalElId: treeState.firstModalElId,
+    firstSidebarElId: treeState.firstSidebarElId,
+  });
+
+  return {
+    title: String(mainRes.title || ''),
+    accessibilityTree: treeState.lines.join('\n'),
+    elementCount: treeState.interactiveCounter,
+    offscreenElements: {
+      aboveCount: offscreenAboveCount,
+      belowCount: offscreenBelowCount,
+      aboveSamples: offscreenAboveSamples,
+      belowSamples: offscreenBelowSamples,
+    },
+    hasCanvas: treeState.hasCanvas,
+    hasWorkspaceCanvas: treeState.hasWorkspaceCanvas,
+    uiProfile,
+    focusedElement: mainRes.focusedElement || null,
+    quickDomSig: mainRes.quickDomSig || '',
+    pageScrollYVal: Number(mainRes.pageScrollY || 0),
+    scrollProgress,
+    scrollablePanes,
+    suspectedClosedShadow,
+  };
+}

@@ -464,6 +464,12 @@ export async function executeBrowserAction(
         }
       } else if (act.type === 'request_screenshot') {
         executionResult = { success: true, message: 'Screenshot queued for immediate visual inspection on next turn.' };
+      } else if (act.type === 'request_replan') {
+        executionResult = {
+          success: true,
+          changed: false,
+          message: `Replan requested: ${String(act.why_failed || act.summary || 'Revise plan').slice(0, 160)}`,
+        };
       } else if (act.type === 'wait') {
         if (options?.isPauseWait) {
           executionResult = { success: true, changed: false, message: 'Paused for user input.' };

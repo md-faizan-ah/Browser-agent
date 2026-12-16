@@ -68,10 +68,31 @@ export function installPatchrightFrameContextGuard(page: Page): void {
   }
 }
 
-export function getStealthProfile(): StealthProfile {
-  // Pin a real, widely deployed Chrome stable release instead of exposing Chromium canary/test versions (e.g. 153)
-  const majorVersion = '136';
-  const fullVersion = '136.0.7103.114';
+let detectedChromeVersion: { majorVersion: string; fullVersion: string } = {
+  majorVersion: '153',
+  fullVersion: '153.0.0.0',
+};
+
+export function setDetectedChromeVersion(info: { majorVersion?: string; fullVersion?: string }): void {
+  const major = String(info?.majorVersion || '').trim();
+  const full = String(info?.fullVersion || '').trim();
+  if (major && full) {
+    detectedChromeVersion = { majorVersion: major, fullVersion: full };
+  } else if (major) {
+    detectedChromeVersion = { majorVersion: major, fullVersion: `${major}.0.0.0` };
+  } else if (full) {
+    const parsedMajor = full.split('.')[0] || detectedChromeVersion.majorVersion;
+    detectedChromeVersion = { majorVersion: parsedMajor, fullVersion: full };
+  }
+}
+
+export function getStealthProfile(versionOverride?: { majorVersion?: string; fullVersion?: string }): StealthProfile {
+  // Match the actual installed Chromium binary version so User-Agent, Client Hints,
+  // TLS/HTTP2 fingerprints, and Blink/V8 web-platform features never disagree.
+  const rawFull = String(versionOverride?.fullVersion || detectedChromeVersion.fullVersion || '153.0.0.0').trim();
+  const rawMajor = String(versionOverride?.majorVersion || rawFull.split('.')[0] || detectedChromeVersion.majorVersion || '153').trim();
+  const majorVersion = /^\d+$/.test(rawMajor) ? rawMajor : '153';
+  const fullVersion = /^\d+\.\d+\.\d+\.\d+$/.test(rawFull) ? rawFull : `${majorVersion}.0.0.0`;
   const notABrandVersion = '99';
 
   if (process.platform === 'darwin') {
@@ -102,7 +123,7 @@ export function getStealthProfile(): StealthProfile {
     };
   }
 
-  // Linux container: stay consistent across window, iframe, HTTP Client Hints, and Web Workers
+  // Linux container: stay consistent across window, iframe, HTTP Client Hints, ServiceWorkers, and Web Workers
   return {
     majorVersion,
     fullVersion,
@@ -111,236 +132,65 @@ export function getStealthProfile(): StealthProfile {
     navigatorPlatform: 'Linux x86_64',
     chPlatform: 'Linux',
     chPlatformVersion: '6.8.0',
-    webglVendor: 'Google Inc. (Intel)',
-    webglRenderer: 'ANGLE (Intel, Mesa Intel(R) UHD Graphics 630 (CFL GT2), OpenGL 4.6)',
+    webglVendor: 'Google Inc. (Google)',
+    webglRenderer: 'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)',
   };
 }
 
 export function buildStealthInitScript(): string {
-  const profile = getStealthProfile();
-  const cfg = JSON.stringify({
-    webglVendor: profile.webglVendor,
-    webglRenderer: profile.webglRenderer,
-    screenWidth: 1920,
-    screenHeight: 1080,
-    availWidth: 1920,
-    availHeight: 1032,
-    outerWidth: 1296,
-    outerHeight: 888,
-    screenX: 64,
-    screenY: 48,
-  });
-
-  return `(() => {
-    if (typeof globalThis.__name !== "function") {
-      globalThis.__name = function(t) { return t; };
-    }
-    if (globalThis.__stealthHardened) return;
-    try {
-      Object.defineProperty(globalThis, '__stealthHardened', { value: true, configurable: false, enumerable: false, writable: false });
-    } catch (_) {}
-
-    const cfg = ${cfg};
-    const nativeNames = new WeakMap();
-    const wrappedFns = new WeakSet();
-
-    const markNative = (fn, name) => {
-      try {
-        nativeNames.set(fn, name);
-        Object.defineProperty(fn, 'name', { value: name, configurable: true });
-      } catch (_) {}
-      return fn;
-    };
-
-    const origToString = Function.prototype.toString;
-    if (!wrappedFns.has(origToString)) {
-      const wrappedToString = function toString() {
-        if (nativeNames.has(this)) {
-          return 'function ' + nativeNames.get(this) + '() { [native code] }';
-        }
-        return origToString.call(this);
-      };
-      markNative(wrappedToString, 'toString');
-      wrappedFns.add(wrappedToString);
-      wrappedFns.add(origToString);
-      try {
-        Object.defineProperty(Function.prototype, 'toString', {
-          value: wrappedToString,
-          configurable: true,
-          writable: true,
-        });
-      } catch (_) {}
-    }
-
-    const defineGetter = (target, prop, value, getterName) => {
-      if (!target) return;
-      const gName = getterName || ('get ' + prop);
-      const fn = markNative(function() { return value; }, gName);
-      try {
-        Object.defineProperty(target, prop, {
-          get: fn,
-          configurable: true,
-          enumerable: true,
-        });
-      } catch (_) {}
-    };
-
-    // 1. Desktop monitor & window-frame geometry (leaves 1280x800 CSS viewport & click coordinates untouched)
-    try {
-      if (typeof Screen !== 'undefined' && Screen.prototype) {
-        defineGetter(Screen.prototype, 'width', cfg.screenWidth);
-        defineGetter(Screen.prototype, 'height', cfg.screenHeight);
-        defineGetter(Screen.prototype, 'availWidth', cfg.availWidth);
-        defineGetter(Screen.prototype, 'availHeight', cfg.availHeight);
-        defineGetter(Screen.prototype, 'availLeft', 0);
-        defineGetter(Screen.prototype, 'availTop', 0);
-        defineGetter(Screen.prototype, 'colorDepth', 24);
-        defineGetter(Screen.prototype, 'pixelDepth', 24);
-      }
-      defineGetter(window, 'outerWidth', cfg.outerWidth);
-      defineGetter(window, 'outerHeight', cfg.outerHeight);
-      defineGetter(window, 'screenX', cfg.screenX);
-      defineGetter(window, 'screenY', cfg.screenY);
-      defineGetter(window, 'screenLeft', cfg.screenX);
-      defineGetter(window, 'screenTop', cfg.screenY);
-    } catch (_) {}
-
-    // 2. Replace SwiftShader software WebGL signature with realistic hardware ANGLE string
-    const patchWebGL = (Ctor) => {
-      if (!Ctor || !Ctor.prototype || typeof Ctor.prototype.getParameter !== 'function') return;
-      const origGetParam = Ctor.prototype.getParameter;
-      if (wrappedFns.has(origGetParam)) return;
-      const patched = markNative(function getParameter(pname) {
-        if (pname === 0x9245) return cfg.webglVendor;
-        if (pname === 0x9246) return cfg.webglRenderer;
-        return origGetParam.apply(this, arguments);
-      }, 'getParameter');
-      wrappedFns.add(patched);
-      wrappedFns.add(origGetParam);
-      try {
-        Object.defineProperty(Ctor.prototype, 'getParameter', {
-          value: patched,
-          configurable: true,
-          writable: true,
-        });
-      } catch (_) {}
-    };
-    try {
-      if (typeof WebGLRenderingContext !== 'undefined') patchWebGL(WebGLRenderingContext);
-      if (typeof WebGL2RenderingContext !== 'undefined') patchWebGL(WebGL2RenderingContext);
-    } catch (_) {}
-
-    // 3. Fix headless network rtt === 0
-    try {
-      if (navigator.connection && navigator.connection.rtt === 0) {
-        const netProto = Object.getPrototypeOf(navigator.connection);
-        defineGetter(netProto, 'rtt', 50);
-        defineGetter(netProto, 'downlink', 10);
-        defineGetter(netProto, 'effectiveType', '4g');
-        defineGetter(netProto, 'saveData', false);
-      }
-    } catch (_) {}
-
-    // 4. Non-empty unpermissioned mediaDevices fallback (real desktop Chrome exposes default devices before permission)
-    try {
-      if (typeof MediaDevices !== 'undefined' && MediaDevices.prototype && typeof MediaDevices.prototype.enumerateDevices === 'function') {
-        const origEnum = MediaDevices.prototype.enumerateDevices;
-        if (!wrappedFns.has(origEnum)) {
-          const fallbackDevices = [
-            { deviceId: '', kind: 'audioinput', label: '', groupId: 'default' },
-            { deviceId: '', kind: 'videoinput', label: '', groupId: 'default' },
-            { deviceId: '', kind: 'audiooutput', label: '', groupId: 'default' },
-          ];
-          const wrappedEnum = markNative(function enumerateDevices() {
-            return origEnum.apply(this, arguments).then((list) => {
-              if (Array.isArray(list) && list.length > 0) return list;
-              return fallbackDevices.map((d) => Object.assign({}, d, { toJSON: function() { return d; } }));
-            });
-          }, 'enumerateDevices');
-          wrappedFns.add(wrappedEnum);
-          wrappedFns.add(origEnum);
-          Object.defineProperty(MediaDevices.prototype, 'enumerateDevices', {
-            value: wrappedEnum,
-            configurable: true,
-            writable: true,
-          });
-        }
-      }
-    } catch (_) {}
-
-    // 5. Non-empty speechSynthesis voices fallback
-    try {
-      if (typeof SpeechSynthesis !== 'undefined' && SpeechSynthesis.prototype && typeof SpeechSynthesis.prototype.getVoices === 'function') {
-        const origVoices = SpeechSynthesis.prototype.getVoices;
-        if (!wrappedFns.has(origVoices)) {
-          const cachedVoices = [
-            Object.freeze({ voiceURI: 'Google US English', name: 'Google US English', lang: 'en-US', localService: false, default: true }),
-            Object.freeze({ voiceURI: 'Google UK English Female', name: 'Google UK English Female', lang: 'en-GB', localService: false, default: false }),
-            Object.freeze({ voiceURI: 'Google UK English Male', name: 'Google UK English Male', lang: 'en-GB', localService: false, default: false }),
-          ];
-          const wrappedVoices = markNative(function getVoices() {
-            const real = origVoices.apply(this, arguments);
-            return Array.isArray(real) && real.length > 0 ? real : cachedVoices.slice();
-          }, 'getVoices');
-          wrappedFns.add(wrappedVoices);
-          wrappedFns.add(origVoices);
-          Object.defineProperty(SpeechSynthesis.prototype, 'getVoices', {
-            value: wrappedVoices,
-            configurable: true,
-            writable: true,
-          });
-        }
-      }
-    } catch (_) {}
-
-    // 6. Lightweight window.chrome.app parity if missing
-    try {
-      if (window.chrome && !window.chrome.app) {
-        Object.defineProperty(window.chrome, 'app', {
-          value: {
-            isInstalled: false,
-            InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
-            RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
-            getDetails: markNative(function getDetails() { return null; }, 'getDetails'),
-            getIsInstalled: markNative(function getIsInstalled() { return false; }, 'getIsInstalled'),
-            runningState: markNative(function runningState() { return 'cannot_run'; }, 'runningState'),
-          },
-          configurable: true,
-          enumerable: true,
-          writable: true,
-        });
-      }
-    } catch (_) {}
-  })();`;
+  // Note: ChromiumManager intentionally does NOT register context.addInitScript() at runtime
+  // because Patchright's addInitScript intercepts main documents via CDP Fetch.fulfillRequest
+  // (stripping navigation nextHopProtocol), and JS prototype overrides (Function.prototype.toString,
+  // WebGLRenderingContext.getParameter, Screen.prototype) trigger nativeTampering, hasToStringProxy,
+  // iframe cross-realm source leaks, and Worker/CSS-media-query inconsistencies.
+  // Screen geometry, UA, and Client Hints are applied natively in Blink C++ via CDP Emulation.
+  return '(() => {})();';
 }
 
-export async function applyStealthCdpToSession(cdp: any): Promise<void> {
-  const profile = getStealthProfile();
-  await cdp
-    .send('Emulation.setUserAgentOverride', {
-      userAgent: profile.userAgent,
-      acceptLanguage: 'en-US,en',
-      platform: profile.navigatorPlatform,
-      userAgentMetadata: {
-        brands: [
-          { brand: 'Chromium', version: profile.majorVersion },
-          { brand: 'Google Chrome', version: profile.majorVersion },
-          { brand: 'Not.A/Brand', version: profile.notABrandVersion },
-        ],
-        fullVersionList: [
-          { brand: 'Chromium', version: profile.fullVersion },
-          { brand: 'Google Chrome', version: profile.fullVersion },
-          { brand: 'Not.A/Brand', version: `${profile.notABrandVersion}.0.0.0` },
-        ],
-        fullVersion: profile.fullVersion,
-        platform: profile.chPlatform,
-        platformVersion: profile.chPlatformVersion,
-        architecture: 'x86',
-        model: '',
+export async function applyStealthCdpToSession(
+  cdp: any,
+  versionOverride?: { majorVersion?: string; fullVersion?: string }
+): Promise<void> {
+  const profile = getStealthProfile(versionOverride);
+  await Promise.all([
+    cdp
+      .send('Emulation.setUserAgentOverride', {
+        userAgent: profile.userAgent,
+        acceptLanguage: 'en-US,en',
+        platform: profile.navigatorPlatform,
+        userAgentMetadata: {
+          brands: [
+            { brand: 'Chromium', version: profile.majorVersion },
+            { brand: 'Google Chrome', version: profile.majorVersion },
+            { brand: 'Not.A/Brand', version: profile.notABrandVersion },
+          ],
+          fullVersionList: [
+            { brand: 'Chromium', version: profile.fullVersion },
+            { brand: 'Google Chrome', version: profile.fullVersion },
+            { brand: 'Not.A/Brand', version: `${profile.notABrandVersion}.0.0.0` },
+          ],
+          fullVersion: profile.fullVersion,
+          platform: profile.chPlatform,
+          platformVersion: profile.chPlatformVersion,
+          architecture: 'x86',
+          model: '',
+          mobile: false,
+          bitness: '64',
+          wow64: false,
+        },
+      })
+      .catch(() => {}),
+    cdp
+      .send('Emulation.setDeviceMetricsOverride', {
+        width: 1280,
+        height: 800,
+        deviceScaleFactor: 1,
         mobile: false,
-        bitness: '64',
-        wow64: false,
-      },
-    })
-    .catch(() => {});
+        screenWidth: 1920,
+        screenHeight: 1080,
+        positionX: 64,
+        positionY: 48,
+      })
+      .catch(() => {}),
+  ]);
 }

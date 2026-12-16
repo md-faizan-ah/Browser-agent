@@ -3,8 +3,13 @@ import { spawn, execFile } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 
+export interface ChromeVersionInfo {
+  majorVersion: string;
+  fullVersion: string;
+}
+
 let chromiumInstallPromise: Promise<void> | null = null;
-let cachedChromeMajorVersion = '';
+let cachedChromeVersionInfo: ChromeVersionInfo | null = null;
 
 export function ensureChromiumInstalled(): Promise<void> {
   try {
@@ -44,44 +49,49 @@ export function ensureChromiumInstalled(): Promise<void> {
   return chromiumInstallPromise;
 }
 
-export async function resolveChromeMajorVersion(): Promise<string> {
-  if (cachedChromeMajorVersion) return cachedChromeMajorVersion;
+export async function resolveChromeVersionInfo(): Promise<ChromeVersionInfo> {
+  if (cachedChromeVersionInfo) return cachedChromeVersionInfo;
 
-  const readVersionFromBinary = (): Promise<string> =>
+  const readVersionFromBinary = (): Promise<ChromeVersionInfo | null> =>
     new Promise((resolve) => {
       try {
         const exePath = (chromium.executablePath as any)({ channel: 'chromium' });
         if (!exePath || !fs.existsSync(exePath)) {
-          resolve('');
+          resolve(null);
           return;
         }
         execFile(exePath, ['--version'], { encoding: 'utf8', timeout: 5000 }, (err, stdout) => {
           if (err) {
-            resolve('');
+            resolve(null);
             return;
           }
-          const m = String(stdout || '').match(/(\d+)\.\d+\.\d+\.\d+/);
-          resolve(m ? m[1] : '');
+          const m = String(stdout || '').match(/((\d+)\.\d+\.\d+\.\d+)/);
+          resolve(m ? { majorVersion: m[2], fullVersion: m[1] } : null);
         });
       } catch {
-        resolve('');
+        resolve(null);
       }
     });
 
-  let ver = await readVersionFromBinary();
-  if (!ver) {
+  let info = await readVersionFromBinary();
+  if (!info) {
     try {
       await ensureChromiumInstalled();
-      ver = await readVersionFromBinary();
+      info = await readVersionFromBinary();
     } catch (err: any) {
       console.warn('[Patchright Engine] Async Chromium install notice:', err?.message || err);
     }
   }
-  if (ver) {
-    cachedChromeMajorVersion = ver;
-    return ver;
+  if (info) {
+    cachedChromeVersionInfo = info;
+    return info;
   }
-  return '136';
+  return { majorVersion: '153', fullVersion: '153.0.0.0' };
+}
+
+export async function resolveChromeMajorVersion(): Promise<string> {
+  const info = await resolveChromeVersionInfo();
+  return info.majorVersion;
 }
 
 export function cleanStaleProfileLocks(userDataDir: string): void {

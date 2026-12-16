@@ -272,9 +272,11 @@ export async function readActiveControlSnapshot(page: Page): Promise<ActiveContr
         isCombobox =
           !isSearchbox &&
           (role === 'combobox' ||
+            isStructuredPicker ||
             Boolean(ae.getAttribute('aria-autocomplete')) ||
             ae.getAttribute('aria-haspopup') === 'listbox' ||
-            Boolean(ae.getAttribute('list')));
+            Boolean(ae.getAttribute('list')) ||
+            Boolean(ae.getAttribute('aria-controls')));
         const activeDesc = ae.getAttribute('aria-activedescendant');
         if (activeDesc && document.getElementById(activeDesc)) {
           hasActiveOption = true;
@@ -286,7 +288,7 @@ export async function readActiveControlSnapshot(page: Page): Promise<ActiveContr
         }
       }
       const optEls = document.querySelectorAll(
-        '[role="option"], [role="menuitem"], [role="listbox"] li, [role="listbox"] button, ' +
+        '[role="option"], [role="menuitem"], [role="listbox"] li, [role="listbox"] button, [role="listbox"] > div, [role="menu"] li, ' +
         '.notion-overlay-container [role="button"], [data-radix-popper-content-wrapper] button, ' +
         '[data-floating-ui-portal] button, .MuiPopover-root button, .ant-popover button'
       );
@@ -294,6 +296,7 @@ export async function readActiveControlSnapshot(page: Page): Promise<ActiveContr
       for (let i = 0; i < optEls.length && i < 60; i++) {
         const o = optEls[i] as HTMLElement;
         if (o.closest && o.closest('[aria-hidden="true"], [inert]')) continue;
+        if (!(o.textContent || '').trim()) continue;
         const r = o.getBoundingClientRect();
         if (r.width >= 6 && r.height >= 6) {
           const cs = window.getComputedStyle(o);

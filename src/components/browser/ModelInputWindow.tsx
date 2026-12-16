@@ -16,6 +16,7 @@ interface Props {
 type InspectorTab =
   | 'raw_input'
   | 'raw_output'
+  | 'todo'
   | 'history'
   | 'prompt'
   | 'accessibility'
@@ -49,6 +50,15 @@ export const ModelInputWindow: React.FC<Props> = ({ inspectorData }) => {
         return JSON.stringify(inspectorData.rawInputJson || {}, null, 2);
       case 'raw_output':
         return JSON.stringify(inspectorData.rawOutputJson || {}, null, 2);
+      case 'todo':
+        return JSON.stringify(
+          {
+            plannerTrace: inspectorData.plannerTrace || null,
+            taskDbView: inspectorData.taskDbView || null,
+          },
+          null,
+          2
+        );
       case 'prompt':
         return inspectorData.fullCurrentTurnPrompt;
       case 'accessibility':
@@ -65,6 +75,7 @@ export const ModelInputWindow: React.FC<Props> = ({ inspectorData }) => {
   const tabs: { id: InspectorTab; label: string }[] = [
     { id: 'raw_input', label: 'Input' },
     { id: 'raw_output', label: 'Output' },
+    { id: 'todo', label: 'To-Do' },
     { id: 'history', label: 'History' },
     { id: 'prompt', label: 'Prompt' },
     { id: 'accessibility', label: 'Elements' },
@@ -95,7 +106,7 @@ export const ModelInputWindow: React.FC<Props> = ({ inspectorData }) => {
           <span className="font-mono text-zinc-500 hidden sm:inline">
             {inspectorData.hasScreenshot
               ? `Vision (${inspectorData.screenshotReason || 'on'})`
-              : 'AXT-only'}
+              : 'VTR-only'}
           </span>
           {inspectorData.decisionGate && (
             <>
@@ -168,6 +179,19 @@ export const ModelInputWindow: React.FC<Props> = ({ inspectorData }) => {
           {activeTab === 'raw_output' && (
             <pre className="whitespace-pre-wrap leading-relaxed select-text">
               {JSON.stringify(inspectorData.rawOutputJson || {}, null, 2)}
+            </pre>
+          )}
+
+          {activeTab === 'todo' && (
+            <pre className="whitespace-pre-wrap leading-relaxed select-text">
+              {JSON.stringify(
+                {
+                  plannerTrace: inspectorData.plannerTrace || null,
+                  taskDbView: inspectorData.taskDbView || null,
+                },
+                null,
+                2
+              )}
             </pre>
           )}
 

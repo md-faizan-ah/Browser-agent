@@ -2,7 +2,7 @@ import type { Request, Response } from 'express';
 import { chromiumManager } from '../../chromiumManager.ts';
 import { extensionManager } from '../../extensionManager.ts';
 import { llmGateway, LlmDiagnosticError } from '../../llmProvider.ts';
-import type { ActionReceipt } from '../../src/types/browser.ts';
+import type { ActionReceipt, PlannerTrace, TaskDbAgentView } from '../../src/types/browser.ts';
 import { buildActionReceipt } from '../../actionVerification.ts';
 import { beginAgentTask } from '../../contracts/management/activity.ts';
 import { getCoreAuthConfig } from '../../contracts/portal/auth.ts';
@@ -25,6 +25,8 @@ export interface ExecuteAgentStepInput {
   history?: any[];
   active_task?: any;
   agent_memory?: any;
+  task_db_view?: TaskDbAgentView | null;
+  planner_trace?: PlannerTrace | null;
   execute_action?: boolean;
   target?: 'cloud' | 'extension' | 'auto';
   stream?: boolean;
@@ -59,6 +61,8 @@ export async function executeAgentStep(input: ExecuteAgentStepInput) {
     history = [],
     active_task = null,
     agent_memory = null,
+    task_db_view = null,
+    planner_trace = null,
     execute_action = true,
     target: requestedTarget,
     stream = false,
@@ -121,6 +125,7 @@ export async function executeAgentStep(input: ExecuteAgentStepInput) {
     user_prompt,
     active_task,
     agent_memory,
+    task_db_view,
   });
 
   throwIfAborted(signal);
@@ -187,9 +192,12 @@ export async function executeAgentStep(input: ExecuteAgentStepInput) {
     currentUrl,
   });
 
+  const isRequestReplanAction = actionTypeFinal === 'request_replan';
+  const skipDomExecution = isRequestScreenshotAction || isRequestReplanAction;
+
   const tBeforeExec = Date.now();
   const execOutcome =
-    execute_action && decision.action && !isRequestScreenshotAction
+    execute_action && decision.action && !skipDomExecution
       ? await executeBrowserAction(browserManager, decision.action, currentLiveState, {
           isPauseWait: decision.task_status === 'pause' || !decision.should_call_myself,
           failedRoutes: decision.agent_memory?.failed_routes,
@@ -199,19 +207,21 @@ export async function executeAgentStep(input: ExecuteAgentStepInput) {
           history,
         })
       : {
-          executionResult: isRequestScreenshotAction
-            ? { success: true, message: 'Screenshot requested for next turn.' }
-            : null,
+          executionResult: isRequestReplanAction
+            ? { success: true, message: 'Replan requested from planner agent.' }
+            : isRequestScreenshotAction
+              ? { success: true, message: 'Screenshot requested for next turn.' }
+              : null,
           updatedBrowserState: currentLiveState,
           failed: false,
         };
   const tExec = Date.now() - tBeforeExec;
   const actionReceipt: ActionReceipt | undefined =
-    execute_action && decision.action && !isRequestScreenshotAction
+    execute_action && decision.action && !skipDomExecution
       ? buildActionReceipt(decision.action, currentLiveState, execOutcome)
       : undefined;
 
-  if (decision.task && !isRequestScreenshotAction) {
+  if (decision.task && !skipDomExecution) {
     updateTaskProgressAndCaptureFailedRoutes({
       decision,
       active_task,
@@ -223,8 +233,6 @@ export async function executeAgentStep(input: ExecuteAgentStepInput) {
       currentTitle,
       activeTabId,
       currentPathKey: turnCtx.currentPathKey,
-      pageTextDigest: turnCtx.pageTextDigest,
-      totalPageChars: turnCtx.totalPageChars,
       aboveCount: turnCtx.aboveCount,
       belowCount: turnCtx.belowCount,
       uiProfile: turnCtx.uiProfile,
@@ -254,6 +262,13 @@ export async function executeAgentStep(input: ExecuteAgentStepInput) {
 
   return {
     ...decision,
+    replan_request: isRequestReplanAction
+      ? {
+          why_failed: String(
+            decision.action?.why_failed || decision.action?.summary || 'Current plan stalled or blocked'
+          ).trim(),
+        }
+      : undefined,
     action_receipt: actionReceipt,
     reasoning: llmResult.reasoningText || '',
     timestamp: completedAt,
@@ -279,6 +294,8 @@ export async function executeAgentStep(input: ExecuteAgentStepInput) {
       myself,
       activeTask: decision.task || active_task,
       agentMemory: decision.agent_memory || agent_memory || null,
+      taskDbView: task_db_view || null,
+      plannerTrace: planner_trace || null,
       accessibilityTree: currentLiveState?.accessibilityTree || '',
       fullSystemInstruction: systemInstruction,
       fullCurrentTurnPrompt: turnCtx.currentTurnPrompt,

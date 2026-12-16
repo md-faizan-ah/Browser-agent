@@ -56,19 +56,19 @@ export function extractNormalizedHost(rawInput: string): string {
 
 export function isKnownBlockedOrDeadPage(
   title: string,
-  pageText: string,
+  accessibilityTree: string,
   elementCount: number,
   aboveCount: number,
-  belowCount: number,
-  totalPageChars: number
+  belowCount: number
 ): boolean {
-  const combinedHead = `${String(title || '').toLowerCase()} ${String(pageText || '').slice(0, 900).toLowerCase()}`;
+  const treeStr = String(accessibilityTree || '');
+  const combinedHead = `${String(title || '').toLowerCase()} ${treeStr.slice(0, 1500).toLowerCase()}`;
   const hasBlockSignal =
     /\b(access denied|attention required|just a moment|robot check|are you human|verify you are a human|unusual traffic|pardon our interruption|request blocked|sorry! something went wrong|403 forbidden|error 403|429 too many requests|503 service unavailable|this site can'?t be reached|err_timed_out|err_connection|this page isn'?t working|sorry, you have been blocked)\b/i.test(
       combinedHead
     );
   if (hasBlockSignal) return true;
-  const isDeadDom = elementCount <= 2 && aboveCount === 0 && belowCount === 0 && totalPageChars < 80;
+  const isDeadDom = elementCount <= 2 && aboveCount === 0 && belowCount === 0 && treeStr.trim().length < 65;
   return isDeadDom;
 }
 

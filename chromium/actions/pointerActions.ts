@@ -1030,7 +1030,7 @@ export async function clickVisualUnsafe(
                     '.ant-popover:not(.ant-popover-hidden), .ant-dropdown:not(.ant-dropdown-hidden), ' +
                     '.ant-select-dropdown:not(.ant-select-dropdown-hidden), .tippy-box';
 
-                  // Collect trailing high-z direct body portal roots (matches fastStateExtractor)
+                  // Collect trailing high-z direct body portal roots (matches vtrEngine / browserPortalDiscovery)
                   const bodyPortalSet = new Set<Element>();
                   if (document.body && document.body.children) {
                     const kids = document.body.children;

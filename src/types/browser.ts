@@ -22,6 +22,7 @@ export type ActionType =
   | 'switch_tab'
   | 'close_tab'
   | 'request_screenshot'
+  | 'request_replan'
   | 'wait'
   | 'finish';
 
@@ -34,7 +35,7 @@ export type UiRenderingMode =
   | 'DATA_VIZ_CANVAS';
 
 export type UiCapability =
-  | 'DOM_AXT'
+  | 'VTR_ENGINE'
   | 'BLOCK_EDITOR'
   | 'PORTAL_OVERLAY'
   | 'GRID_CLIPBOARD'
@@ -97,6 +98,7 @@ export interface BrowserAction {
   tab_id?: string;
   submit?: boolean;
   clear?: boolean;
+  why_failed?: string;
   summary: string;
 }
 
@@ -160,11 +162,79 @@ export interface ActionReceipt {
   popupOptionsCount?: number;
 }
 
-export interface AgentTask {
+export type PersistentTaskStatus = 'completed' | 'failed' | 'active' | 'pending';
+
+export interface SubTaskRecord {
+  id: string;
+  title: string;
+  approach: string;
+  status: PersistentTaskStatus;
+  notes?: string;
+}
+
+export interface PersistentTaskRecord {
+  id: string;
   title: string;
   summary: string;
   approach: string;
+  original_prompt: string;
+  status: PersistentTaskStatus;
+  sub_tasks: SubTaskRecord[];
+  plan_revision: number;
+  last_replan_reason?: string;
+  created_at: string;
+  updated_at: string;
+  completed_at?: string;
+}
+
+export interface RecentTaskSummary {
+  id: string;
+  title: string;
+  summary: string;
+  approach: string;
+  status: PersistentTaskStatus;
+  sub_tasks_completed: number;
+  sub_tasks_total: number;
+  updated_at: string;
+}
+
+export interface TaskDbState {
+  tasks: PersistentTaskRecord[];
+  active_task_id: string | null;
+  next_task_seq: number;
+}
+
+export interface TaskDbAgentView {
+  active_task: PersistentTaskRecord | null;
+  recent_tasks: RecentTaskSummary[];
+  total_tasks: number;
+}
+
+export interface PlannerTrace {
+  provider: string;
+  model: string;
+  isReplan: boolean;
+  whyFailed?: string;
+  latencyMs: number;
+  fallbackUsed?: boolean;
+  revision: number;
+  subTaskCount: number;
+  timestamp: string;
+}
+
+export interface AgentTask {
+  id?: string;
+  title: string;
+  summary: string;
+  approach: string;
+  original_prompt?: string;
   status: TaskStatus;
+  persistent_status?: PersistentTaskStatus;
+  sub_tasks?: SubTaskRecord[];
+  completed_sub_task_ids?: string[];
+  active_sub_task_id?: string;
+  plan_revision?: number;
+  last_replan_reason?: string;
   handoff_mode?: 'brain_only' | 'hybrid';
   pending_inputs?: PendingInput[];
   plan_steps?: PlannedStep[];
@@ -288,15 +358,6 @@ export interface ScrollablePaneInfo {
   inIframe: boolean;
 }
 
-export interface PageTextMeta {
-  totalChars: number;
-  aboveChars: number;
-  inViewportChars: number;
-  belowViewportChars: number;
-  remainingBelowChars: number;
-  source: 'modal' | 'page' | 'iframe';
-}
-
 export interface RealBrowserStateResponse {
   activeTabId: string;
   tabs: BrowserTab[];
@@ -305,8 +366,6 @@ export interface RealBrowserStateResponse {
   screenshotBase64: string;
   cleanedHtml?: string;
   accessibilityTree?: string;
-  pageText?: string;
-  pageTextMeta?: PageTextMeta;
   scrollProgress?: {
     scrollY: number;
     maxScrollY: number;
@@ -385,6 +444,8 @@ export interface ModelInputInspector {
   myself: boolean;
   activeTask: AgentTask | null;
   agentMemory?: AgentMemory | null;
+  taskDbView?: TaskDbAgentView | null;
+  plannerTrace?: PlannerTrace | null;
   decisionGate?: DecisionGateTelemetry | null;
   accessibilityTree: string;
   fullSystemInstruction: string;

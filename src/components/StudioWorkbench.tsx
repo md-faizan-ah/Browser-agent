@@ -51,6 +51,7 @@ export default function StudioWorkbench() {
   const [agentMemory, setAgentMemory] = useState<AgentMemory | null>(null);
   const [taskStatus, setTaskStatus] = useState<TaskStatus>('stop');
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
+  const [isPlanning, setIsPlanning] = useState<boolean>(false);
   const [processingRetryStatus, setProcessingRetryStatus] = useState<{
     retryNumber: number;
     maxRetries: number;
@@ -181,6 +182,7 @@ export default function StudioWorkbench() {
     const running = Boolean(run.isProcessing || run.status === 'running');
     setIsProcessing(running);
     isProcessingRef.current = running;
+    setIsPlanning(Boolean(run.isPlanning));
     setLastAction(run.lastAction || null);
     setModelInputInspector(run.modelInputInspector || null);
     setStreamingTurn(run.streamingTurn || null);
@@ -315,10 +317,14 @@ export default function StudioWorkbench() {
           const running = Boolean(d.isProcessing || d.status === 'running');
           setIsProcessing(running);
           isProcessingRef.current = running;
+          if (d.isPlanning !== undefined) {
+            setIsPlanning(Boolean(d.isPlanning));
+          }
           if (d.activeTask !== undefined) {
             setActiveTask(d.activeTask);
           }
           if (!running) {
+            setIsPlanning(false);
             setStreamingTurn(null);
             setProcessingRetryStatus(null);
           }
@@ -378,6 +384,7 @@ export default function StudioWorkbench() {
           const running = Boolean(d.isProcessing);
           setIsProcessing(running);
           isProcessingRef.current = running;
+          if (d.isPlanning !== undefined) setIsPlanning(Boolean(d.isPlanning));
           appendUniqueMessage(d.message);
 
           if (d.browserState) {
@@ -742,6 +749,7 @@ export default function StudioWorkbench() {
             activeTask={activeTask}
             taskStatus={taskStatus}
             isProcessing={isProcessing}
+            isPlanning={isPlanning}
             processingRetryStatus={processingRetryStatus}
             streamingTurn={streamingTurn}
             onSendMessage={(prompt) => handleSendMessage(prompt)}
@@ -902,6 +910,7 @@ export default function StudioWorkbench() {
           activeTask={activeTask}
           taskStatus={taskStatus}
           isProcessing={isProcessing}
+          isPlanning={isPlanning}
           processingRetryStatus={processingRetryStatus}
           streamingTurn={streamingTurn}
           onSendMessage={(prompt) => handleSendMessage(prompt)}

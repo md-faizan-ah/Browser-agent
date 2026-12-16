@@ -11,6 +11,7 @@ export async function fastGotoAndReady(
   commitTimeoutMs: number = 15000,
   readyWaitCapMs: number = 700
 ): Promise<void> {
+  await runtime.ensurePageStealth(page).catch(() => {});
   const resp = await page.goto(url, { waitUntil: 'commit', timeout: commitTimeoutMs });
   if (resp) {
     try {
