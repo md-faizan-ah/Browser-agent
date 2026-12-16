@@ -30,6 +30,7 @@ export function runBrowserVtrRender({
   const deepActiveEl: Element | null = discovery.deepActiveEl;
   const walkRoots: Array<any> = discovery.walkRoots;
   const portalRootSet: Set<Element> = discovery.portalRootSet;
+  const floatingPortalSet: Set<Element> = discovery.floatingPortalSet || new Set<Element>();
   const inlineFieldPopupSet: Set<Element> = discovery.inlineFieldPopupSet;
   const extraPortalRoots: HTMLElement[] = discovery.extraPortalRoots;
   const attachedPortalsByOwner: Map<HTMLElement, HTMLElement[]> = discovery.attachedPortalsByOwner;
@@ -274,7 +275,7 @@ export function runBrowserVtrRender({
         if (parentEl && !TEXT_SKIP[parentEl.tagName]) {
           const rawVal = node.nodeValue;
           if (rawVal) {
-            const cleanTxt = fn.sanitize(rawVal, 480);
+            const cleanTxt = fn.sanitize(rawVal, 4000);
             const norm = cleanTxt.toLowerCase();
             if (
               cleanTxt.length >= 2 &&
@@ -340,8 +341,8 @@ export function runBrowserVtrRender({
 
     if (node.nodeType !== 1) continue;
     const el = node as HTMLElement;
-    if (!cur.inModal && portalRootSet.has(el)) continue;
-    if (cur.inModal && openOverlayRootSet.has(el)) {
+    if (!cur.inModal && !cur.inAttachedRoot && portalRootSet.has(el)) continue;
+    if (cur.inModal && !cur.inAttachedRoot && openOverlayRootSet.has(el)) {
       const ovLbl = fn.sanitize(el.getAttribute('aria-label') || fn.getLabelledByText(el), 70);
       const ovRole = (el.getAttribute('role') || '').toLowerCase();
       if (ovRole !== 'listbox' && ovRole !== 'dialog' && ovRole !== 'alertdialog' && entries.length < MAX_FRAME_ENTRIES) {
@@ -875,12 +876,15 @@ export function runBrowserVtrRender({
                   priority > seenCenters[dupIdx].priority ||
                   (priority === seenCenters[dupIdx].priority && nameLow.length > 0 && seenCenters[dupIdx].nameLower.length === 0)
                 ) {
+                  const expAttr = (el.getAttribute('aria-expanded') || '').trim().toLowerCase();
                   const deferChromeEntry =
                     nextInChrome &&
                     chromeInteractive >= MAX_CHROME_INTERACTIVE &&
                     effectiveRole !== 'searchbox' &&
                     effectiveRole !== 'textbox' &&
-                    effectiveRole !== 'combobox';
+                    effectiveRole !== 'combobox' &&
+                    expAttr !== 'true' &&
+                    !attachedPortalsByOwner.has(el);
 
                   const refKey = `r${++refSeq}`;
                   refMap.set(refKey, el);
@@ -890,7 +894,6 @@ export function runBrowserVtrRender({
                   if (hasPopupAttr && hasPopupAttr !== 'false') {
                     extras.push(hasPopupAttr === 'true' ? 'haspopup: true' : `haspopup: ${hasPopupAttr}`);
                   }
-                  const expAttr = (el.getAttribute('aria-expanded') || '').trim().toLowerCase();
                   if (expAttr === 'true') {
                     extras.push('expanded: true');
                   } else if (expAttr === 'false') {
@@ -1033,6 +1036,12 @@ export function runBrowserVtrRender({
                     iconProbe = fn.collectIconProbe(el, 'input', uniqueIconSvgs, seenIconHashes, body);
                   }
 
+                  const expandedCtrlRaw =
+                    expAttr === 'true'
+                      ? `${el.getAttribute('aria-controls') || ''} ${el.getAttribute('aria-owns') || ''}`.trim()
+                      : '';
+                  const expandedControlsIds = expandedCtrlRaw ? expandedCtrlRaw.split(/\s+/).filter(Boolean) : [];
+
                   const elEntry: VtrEntry = {
                     kind: 'el' as const,
                     depth: cur.depth,
@@ -1049,6 +1058,19 @@ export function runBrowserVtrRender({
                     inModal: nInModal,
                     inSidebar: isSidebarEl,
                     extras,
+                    ...(expAttr === 'true'
+                      ? {
+                          expandedMeta: {
+                            ...(expandedControlsIds.length > 0 ? { controlsIds: expandedControlsIds } : {}),
+                            rect: {
+                              x: Math.round(r.left + fOffX),
+                              y: Math.round(r.top + fOffY),
+                              w: Math.round(r.width),
+                              h: Math.round(r.height),
+                            },
+                          },
+                        }
+                      : {}),
                     ...(iconProbe ? { iconProbe } : {}),
                     ...(cur.groupStack && cur.groupStack.length > 0 ? { groupStack: cur.groupStack } : {}),
                   };
@@ -1072,7 +1094,14 @@ export function runBrowserVtrRender({
 
                   if (!isContentEditable && !hasFormDesc && !isOverlayContainerRoot) nextHasInteractiveAncestor = true;
                   if (safeName) nextSuppressed = nameLow;
-                  if (roleAttr === 'combobox' || roleAttr === 'listbox' || roleAttr === 'menu' || roleAttr === 'treeitem' || nInModal) {
+                  if (
+                    roleAttr === 'combobox' ||
+                    roleAttr === 'listbox' ||
+                    roleAttr === 'menu' ||
+                    roleAttr === 'treeitem' ||
+                    nInModal ||
+                    expAttr === 'true'
+                  ) {
                     nextDepth = Math.min(6, cur.depth + 1);
                   }
                 }
@@ -1099,7 +1128,10 @@ export function runBrowserVtrRender({
         }
       } else if (!selfVisHidden && !isHoverHiddenNode) {
         const isHeading = /^H[1-6]$/.test(tag) || roleAttr === 'heading';
-        const isListboxContainer = roleAttr === 'listbox' && el.childElementCount > 0;
+        const isPopupListContainer =
+          el.childElementCount > 0 &&
+          (roleAttr === 'listbox' ||
+            (roleAttr === 'menu' && (inlineFieldPopupSet.has(el) || Boolean(cur.inAttachedRoot))));
         const isModalContainer =
           (tag === 'DIALOG' && el.hasAttribute('open')) ||
           roleAttr === 'dialog' ||
@@ -1112,14 +1144,15 @@ export function runBrowserVtrRender({
           roleAttr === 'form' ||
           tag === 'MAIN';
 
-        if (isListboxContainer) {
+        if (isPopupListContainer) {
           const lbr = rectCache || (rectCache = el.getBoundingClientRect());
           if (lbr.width >= 6 && lbr.height >= 6 && lbr.bottom > nT + 2 && lbr.top < nB - 2 && entries.length < MAX_FRAME_ENTRIES) {
             const lbName = fn.sanitize(el.getAttribute('aria-label') || fn.getLabelledByText(el), 70);
             const lbDepth = inlineFieldPopupSet.has(el) ? Math.min(5, cur.depth + 1) : cur.depth;
+            const listLabel = roleAttr === 'menu' ? 'menu' : 'listbox';
             entries.push({
               kind: 'line',
-              text: `listbox${lbName ? ` "${lbName}"` : ''}`,
+              text: `${listLabel}${lbName ? ` "${lbName}"` : ''}`,
               depth: lbDepth,
               keepGroupAlive: true,
               ...(cur.groupStack && cur.groupStack.length > 0 ? { groupStack: cur.groupStack } : {}),
@@ -1297,7 +1330,7 @@ export function runBrowserVtrRender({
             ) {
               const staticCells = fn.extractTableRowCells(el, true);
               if (staticCells.length >= 1) {
-                const rowSummary = fn.sanitize(staticCells.join(' | '), 440);
+                const rowSummary = fn.sanitize(staticCells.join(' | '), 1200);
                 if (rowSummary && (!pushedGroup.rawTitle || rowSummary.toLowerCase() !== pushedGroup.rawTitle.toLowerCase())) {
                   emittedProseChars += rowSummary.length;
                   entries.push({
@@ -1335,7 +1368,7 @@ export function runBrowserVtrRender({
                     const isTheadRow =
                       Boolean(el.closest && el.closest('thead')) ||
                       (el.children.length > 0 && Array.from(el.children).every((c) => c.tagName === 'TH' || c.tagName === 'SCRIPT' || c.tagName === 'STYLE'));
-                    const joined = fn.sanitize(cells.join(' | '), 440);
+                    const joined = fn.sanitize(cells.join(' | '), 1200);
                     if (joined && !/^[\s|/\-•·›»<>:;,.()\[\]{}—–]+$/.test(joined)) {
                       const rowText = isTheadRow ? `Columns: ${joined}` : joined;
                       emittedProseChars += rowText.length;
@@ -1370,7 +1403,7 @@ export function runBrowserVtrRender({
                       }
                     } else {
                       const hasCtrlDesc = Boolean(el.querySelector(INTERACTIVE_DESC_SEL));
-                      const rawTxt = fn.extractReadableBlockText(el, 480, true);
+                      const rawTxt = fn.extractReadableBlockText(el, 4000, true);
                       const norm = rawTxt.toLowerCase();
                       if (
                         rawTxt.length > 0 &&
@@ -1431,7 +1464,7 @@ export function runBrowserVtrRender({
                       }
                     } else {
                       const hasCtrlDesc = Boolean(el.querySelector(INTERACTIVE_DESC_SEL));
-                      const maxBlockLen = (tag === 'P' || tag === 'BLOCKQUOTE' || tag === 'PRE' || isInlineVisualPara) ? 620 : 480;
+                      const maxBlockLen = 4000;
                       const rawTxt = fn.extractReadableBlockText(el, maxBlockLen, tag !== 'PRE');
                       const norm = rawTxt.toLowerCase();
                       if (
@@ -1496,8 +1529,9 @@ export function runBrowserVtrRender({
     if (attachedPortals && attachedPortals.length > 0) {
       const attachedDepth = Math.min(5, nextDepth > cur.depth ? nextDepth : cur.depth + 1);
       for (let ap = attachedPortals.length - 1; ap >= 0; ap--) {
+        const apNode = attachedPortals[ap];
         dfsStack.push({
-          node: attachedPortals[ap],
+          node: apNode,
           depth: attachedDepth,
           cT: 0,
           cB: docVh,
@@ -1507,7 +1541,8 @@ export function runBrowserVtrRender({
           pB: docVh,
           pL: 0,
           pR: docVw,
-          inModal: true,
+          inModal: floatingPortalSet.has(apNode) || cur.inModal,
+          inAttachedRoot: true,
           suppressed: '',
           inTextBlock: false,
           inNavChrome: false,
@@ -1706,7 +1741,7 @@ export function runBrowserVtrRender({
       ) {
         const pTop = prevEnt.groupStack && prevEnt.groupStack.length > 0 ? prevEnt.groupStack[prevEnt.groupStack.length - 1].id : 0;
         const cTop = curEnt.groupStack && curEnt.groupStack.length > 0 ? curEnt.groupStack[curEnt.groupStack.length - 1].id : 0;
-        if (pTop === cTop && prevEnt.rawText.length + curEnt.rawText.length < 580) {
+        if (pTop === cTop && prevEnt.rawText.length + curEnt.rawText.length < 4000) {
           const needSpace =
             !/\s$/.test(prevEnt.rawText) &&
             !/^[,.;:!?)\]}'"]/.test(curEnt.rawText) &&

@@ -3323,6 +3323,9 @@ test('VTR engine prevents leaked control insides, culls text under sticky header
               Built for fast bookings <span>with instant confirmation</span> across domestic routes.
               <div style="margin-top: 8px;"><button>Book Now</button></div>
             </div>
+            <p class="long-terms" style="margin-top: 12px;">
+              Subject to your compliance with these Conditions of Use and any Service Terms, and your payment of any applicable fees, Amazon or its content providers grant you a limited, non-exclusive, non-transferable, non-sublicensable license to access and make personal and non-commercial use of the Amazon Services. This license does not include any resale or commercial use of any Amazon Service, or its contents; any collection and use of any product listings, descriptions, or prices; any derivative use of any Amazon Service or its contents; any downloading, copying, or other use of account information for the benefit of another merchant; or any use of data mining, robots, or similar data gathering and extraction tools.
+            </p>
           </main>
         </body>
       </html>
@@ -3353,6 +3356,10 @@ test('VTR engine prevents leaked control insides, culls text under sticky header
     assert.ok(
       tree1.includes('text "Built for fast bookings with instant confirmation across domestic routes."'),
       `Adjacent inline text fragments were not merged cleanly:\n${tree1}`
+    );
+    assert.ok(
+      tree1.includes('for the benefit of another merchant; or any use of data mining, robots, or similar data gathering and extraction tools.'),
+      `Long visible paragraph truncated prematurely:\n${tree1}`
     );
     assert.ok(tree1.includes('button "Book Now"'), tree1);
 
@@ -3424,6 +3431,220 @@ test('VTR engine prevents leaked control insides, culls text under sticky header
     await browser.close();
   }
 });
+
+test('renderViewportText nests expanded iframe popups, detached portals, and aria-controls panels directly beneath [expanded: true] triggers', async () => {
+  clearAxtIconCacheForTests();
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+
+    // 1. Google Privacy & Terms "Google apps" pattern: header button[aria-expanded="true"] owns bottom-mounted fixed iframe
+    const appsIframeHtml = `
+      <!doctype html>
+      <html>
+        <body style="margin:0; padding:12px; font-family:sans-serif; background:#fff;">
+          <a href="https://www.google.com" style="display:block; margin-bottom:8px;">Search</a>
+          <a href="https://maps.google.com" style="display:block; margin-bottom:8px;">Maps</a>
+          <a href="https://drive.google.com" style="display:block;">Drive</a>
+        </body>
+      </html>
+    `.replace(/"/g, '&quot;');
+
+    await page.setContent(`
+      <!doctype html>
+      <html>
+        <body style="margin:0; font-family:sans-serif;">
+          <header style="display:flex; align-items:center; justify-content:space-between; padding:12px 24px; border-bottom:1px solid #ddd;">
+            <a href="https://policies.google.com">Privacy & Terms</a>
+            <button type="button" aria-label="Google apps" aria-expanded="true" style="padding:8px 12px;">Google apps</button>
+          </header>
+          <main style="padding:24px;">
+            <h1>Google Privacy Policy</h1>
+            <p>When you use our services, you are trusting us with your information.</p>
+          </main>
+          <div style="position:fixed; top:56px; right:24px; width:280px; height:220px; z-index:2000; border:1px solid #ccc; background:#fff;">
+            <iframe title="Google apps" name="app" srcdoc="${appsIframeHtml}" style="width:100%; height:100%; border:0;"></iframe>
+          </div>
+        </body>
+      </html>
+    `);
+
+    const runtime1: any = {
+      axTargetMap: new Map(),
+      linkMap: new Map(),
+      recordObservedUrl: () => {},
+    };
+    const res1 = await renderViewportText(runtime1, page);
+    const lines1 = res1.accessibilityTree.split('\n');
+
+    const appsBtnIdx = lines1.findIndex((l) => l.includes('button "Google apps"') && l.includes('[expanded: true]'));
+    const iframeHeaderIdx = lines1.findIndex((l) => l.includes('iframe "Google apps"'));
+    const searchLinkIdx = lines1.findIndex((l) => l.includes('link "Search"'));
+    const driveLinkIdx = lines1.findIndex((l) => l.includes('link "Drive"'));
+    const headingIdx = lines1.findIndex((l) => l.includes('heading [1] "Google Privacy Policy"'));
+
+    assert.ok(appsBtnIdx >= 0, `Missing expanded trigger:\n${res1.accessibilityTree}`);
+    assert.ok(iframeHeaderIdx > appsBtnIdx && iframeHeaderIdx < headingIdx, `Iframe header was not nested before <main>:\n${res1.accessibilityTree}`);
+    assert.ok(searchLinkIdx > iframeHeaderIdx && searchLinkIdx < headingIdx, `Search link not nested under Google apps:\n${res1.accessibilityTree}`);
+    assert.ok(driveLinkIdx > searchLinkIdx && driveLinkIdx < headingIdx, `Drive link not nested under Google apps:\n${res1.accessibilityTree}`);
+
+    // Must not duplicate iframe or its links at the bottom
+    assert.equal(lines1.filter((l) => l.includes('link "Search"')).length, 1, res1.accessibilityTree);
+    assert.equal(lines1.filter((l) => l.includes('iframe "Google apps"')).length, 1, res1.accessibilityTree);
+
+    // Indentation check: iframe links must be deeper than the owning button
+    const btnIndent = lines1[appsBtnIdx].search(/\S/);
+    const searchIndent = lines1[searchLinkIdx].search(/\S/);
+    assert.ok(searchIndent > btnIndent, `Expected child link indent (${searchIndent}) > trigger indent (${btnIndent}):\n${res1.accessibilityTree}`);
+
+    // Target map check: child iframe link preserves its child frame & viewport offset for clicking
+    const parsed1 = parseAxtSnapshot(res1.accessibilityTree);
+    const searchNode = parsed1.nodes.find((n) => n.role === 'link' && n.name === 'Search');
+    assert.ok(searchNode, 'Expected parsed Search link node');
+    const searchTarget = runtime1.axTargetMap.get(searchNode.id);
+    assert.ok(searchTarget, 'Expected Search axTargetMap entry');
+    assert.notEqual(searchTarget.frame, page.mainFrame(), 'Expected Search target frame to point to child iframe');
+    assert.ok(searchTarget.frameOffX > 900 && searchTarget.frameOffY >= 50, `Unexpected child frame offsets: ${JSON.stringify(searchTarget)}`);
+
+    // 2. Same-document expanded triggers: detached portal without role="menu" + separated aria-controls accordion panel
+    await page.setContent(`
+      <!doctype html>
+      <html>
+        <body style="margin:0; font-family:sans-serif;">
+          <header style="display:flex; gap:16px; padding:12px 24px; border-bottom:1px solid #ddd;">
+            <button type="button" aria-expanded="true">Quick Panel</button>
+          </header>
+          <main style="padding:120px 24px 24px 24px;">
+            <button type="button" aria-expanded="true" aria-controls="acc-body">More Info</button>
+            <p>Middle content between trigger and controlled panel.</p>
+            <section>
+              <div id="acc-body" style="padding:12px; border:1px solid #ddd; margin-top:12px;">
+                <p>Expanded accordion body text.</p>
+                <button type="button">Inside Action</button>
+              </div>
+            </section>
+          </main>
+          <div class="popover" style="position:fixed; top:52px; left:24px; width:220px; padding:12px; z-index:1500; background:#fff; border:1px solid #ccc;">
+            <a href="https://example.com/account">Account</a>
+          </div>
+        </body>
+      </html>
+    `);
+
+    const runtime2: any = {
+      axTargetMap: new Map(),
+      linkMap: new Map(),
+      recordObservedUrl: () => {},
+    };
+    const res2 = await renderViewportText(runtime2, page);
+    const lines2 = res2.accessibilityTree.split('\n');
+
+    const quickIdx = lines2.findIndex((l) => l.includes('button "Quick Panel"') && l.includes('[expanded: true]'));
+    const accountIdx = lines2.findIndex((l) => l.includes('link "Account"'));
+    const moreInfoIdx = lines2.findIndex((l) => l.includes('button "More Info"') && l.includes('[expanded: true]'));
+    const accTextIdx = lines2.findIndex((l) => l.includes('text "Expanded accordion body text."'));
+    const insideActIdx = lines2.findIndex((l) => l.includes('button "Inside Action"'));
+    const middleTextIdx = lines2.findIndex((l) => l.includes('text "Middle content between trigger and controlled panel."'));
+
+    assert.ok(quickIdx >= 0 && accountIdx > quickIdx && accountIdx < moreInfoIdx, `Detached portal not nested under Quick Panel:\n${res2.accessibilityTree}`);
+    assert.ok(moreInfoIdx >= 0 && accTextIdx > moreInfoIdx && accTextIdx < middleTextIdx, `Accordion body not nested under More Info:\n${res2.accessibilityTree}`);
+    assert.ok(insideActIdx > accTextIdx && insideActIdx < middleTextIdx, `Accordion button not nested under More Info:\n${res2.accessibilityTree}`);
+    assert.equal(lines2.filter((l) => l.includes('link "Account"')).length, 1, res2.accessibilityTree);
+    assert.equal(lines2.filter((l) => l.includes('Inside Action')).length, 1, res2.accessibilityTree);
+    assert.ok(!res2.accessibilityTree.includes('open_overlay'), `Unexpected open_overlay header for attached portal:\n${res2.accessibilityTree}`);
+
+    // 3. Inline role="menu" sibling dropdown inside button wrapper indents cleanly under trigger
+    await page.setContent(`
+      <!doctype html>
+      <html>
+        <body style="margin:0; font-family:sans-serif; padding:24px;">
+          <main>
+            <div style="position:relative; display:inline-block;">
+              <button type="button" aria-haspopup="menu" aria-expanded="true">Options</button>
+              <div role="menu" style="position:absolute; top:32px; left:0; width:160px; background:#fff; border:1px solid #ccc;">
+                <div role="menuitem" tabindex="0" style="padding:8px;">Rename</div>
+                <div role="menuitem" tabindex="0" style="padding:8px;">Delete</div>
+              </div>
+            </div>
+            <button type="button" style="margin-left:200px;">Save</button>
+          </main>
+        </body>
+      </html>
+    `);
+
+    const runtime3: any = {
+      axTargetMap: new Map(),
+      linkMap: new Map(),
+      recordObservedUrl: () => {},
+    };
+    const res3 = await renderViewportText(runtime3, page);
+    const lines3 = res3.accessibilityTree.split('\n');
+    const optBtnIdx = lines3.findIndex((l) => l.includes('button "Options"') && l.includes('[haspopup: menu, expanded: true]'));
+    const menuLineIdx = lines3.findIndex((l) => l.trim() === 'menu');
+    const renameIdx = lines3.findIndex((l) => l.includes('menuitem "Rename"'));
+    const saveIdx = lines3.findIndex((l) => l.includes('button "Save"'));
+
+    assert.ok(optBtnIdx >= 0 && menuLineIdx > optBtnIdx && renameIdx > menuLineIdx && saveIdx > renameIdx, `Inline role="menu" not nested under Options:\n${res3.accessibilityTree}`);
+    const optIndent = lines3[optBtnIdx].search(/\S/);
+    const menuIndent = lines3[menuLineIdx].search(/\S/);
+    const renameIndent = lines3[renameIdx].search(/\S/);
+    assert.ok(menuIndent > optIndent && renameIndent > menuIndent, `Expected renameIndent (${renameIndent}) > menuIndent (${menuIndent}) > optIndent (${optIndent}):\n${res3.accessibilityTree}`);
+
+    // 4. Google Account tall titleless iframe pattern: name="account", no title, height 740px (>90% of 800px), wrapped 6 divs inside position:fixed
+    const acctIframeHtml = `
+      <!doctype html>
+      <html>
+        <body style="margin:0; padding:12px; font-family:sans-serif; background:#fff;">
+          <button type="button" style="display:block; margin-bottom:8px;">Close</button>
+          <a href="https://myaccount.google.com" style="display:block;">Manage your Google Account</a>
+        </body>
+      </html>
+    `.replace(/"/g, '&quot;');
+
+    await page.setContent(`
+      <!doctype html>
+      <html>
+        <body style="margin:0; font-family:sans-serif;">
+          <header style="display:flex; justify-content:flex-end; padding:12px 24px; border-bottom:1px solid #ddd;">
+            <button type="button" aria-label="Google Account: Toto (totowolf32@gmail.com)" aria-haspopup="true" aria-expanded="true" style="padding:8px 12px;">Account</button>
+          </header>
+          <main style="padding:24px;">
+            <input role="combobox" aria-label="Search" aria-expanded="false" />
+          </main>
+          <footer style="padding:12px 24px;">
+            <a href="https://google.com/ads">Advertising</a>
+          </footer>
+          <div style="position:fixed; top:60px; right:16px; width:400px; height:740px; z-index:991; background:#fff; border:1px solid #ccc;">
+            <div><div><div><div><div><div>
+              <iframe role="presentation" name="account" srcdoc="${acctIframeHtml}" style="width:100%; height:740px; border:0;"></iframe>
+            </div></div></div></div></div></div>
+          </div>
+        </body>
+      </html>
+    `);
+
+    const runtime4: any = {
+      axTargetMap: new Map(),
+      linkMap: new Map(),
+      recordObservedUrl: () => {},
+    };
+    const res4 = await renderViewportText(runtime4, page);
+    const lines4 = res4.accessibilityTree.split('\n');
+    const acctBtnIdx = lines4.findIndex((l) => l.includes('button "Google Account: Toto') && l.includes('[haspopup: true, expanded: true]'));
+    const acctIframeIdx = lines4.findIndex((l) => l.trim() === 'iframe');
+    const closeBtnIdx = lines4.findIndex((l) => l.includes('button "Close"'));
+    const manageIdx = lines4.findIndex((l) => l.includes('link "Manage your Google Account"'));
+    const adsIdx = lines4.findIndex((l) => l.includes('link "Advertising"'));
+
+    assert.ok(acctBtnIdx >= 0, `Missing Google Account button:\n${res4.accessibilityTree}`);
+    assert.ok(acctIframeIdx > acctBtnIdx && acctIframeIdx < adsIdx, `Account iframe not nested before footer:\n${res4.accessibilityTree}`);
+    assert.ok(closeBtnIdx > acctIframeIdx && manageIdx > closeBtnIdx && manageIdx < adsIdx, `Account items not nested under Account button:\n${res4.accessibilityTree}`);
+    assert.equal(lines4.filter((l) => l.includes('button "Close"')).length, 1, res4.accessibilityTree);
+  } finally {
+    await browser.close();
+  }
+});
+
 
 
 

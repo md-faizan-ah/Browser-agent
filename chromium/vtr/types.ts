@@ -56,6 +56,10 @@ export interface VtrElEntry {
   extras: string[];
   iconProbe?: IconProbeRef;
   groupStack?: VtrGroupTag[];
+  expandedMeta?: {
+    controlsIds?: string[];
+    rect: { x: number; y: number; w: number; h: number };
+  };
 }
 
 export interface VtrLineEntry {
@@ -135,6 +139,11 @@ export interface VtrChildFrameBox {
   visW: number;
   visH: number;
   title: string;
+  id?: string;
+  name?: string;
+  ariaLabel?: string;
+  ancestorIds?: string[];
+  isFloating?: boolean;
 }
 
 export interface VtrChildFrameProbeResult {

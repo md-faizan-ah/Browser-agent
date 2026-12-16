@@ -227,7 +227,7 @@ export function registerBrowserContainerGrouping(): void {
       stack.push(el.childNodes[c]);
     }
     let steps = 0;
-    while (stack.length > 0 && steps < 280 && out.length < maxLen + 60) {
+    while (stack.length > 0 && steps < 1200 && out.length < maxLen + 60) {
       steps++;
       const n = stack.pop()!;
       if (n.nodeType === 3) {
@@ -325,7 +325,7 @@ export function registerBrowserContainerGrouping(): void {
       ) {
         continue;
       }
-      const txt = fn.extractReadableBlockText(cell, 140, false);
+      const txt = fn.extractReadableBlockText(cell, 320, false);
       if (txt) cells.push(txt);
     }
     return cells;

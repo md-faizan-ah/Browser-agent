@@ -4,12 +4,20 @@ export function registerBrowserDomObserver(): void {
 
   fn.sanitize = (raw: any, maxLen: number): string => {
     if (raw === undefined || raw === null) return '';
-    return String(raw)
+    const cleaned = String(raw)
       .replace(/[\r\n\t]+/g, ' ')
       .replace(/\s+/g, ' ')
       .replace(/"/g, "'")
-      .trim()
-      .slice(0, maxLen);
+      .trim();
+    if (cleaned.length <= maxLen) return cleaned;
+    const sliced = cleaned.slice(0, maxLen);
+    if (maxLen >= 180 && !/\s/.test(cleaned.charAt(maxLen))) {
+      const lastSpace = sliced.lastIndexOf(' ');
+      if (lastSpace >= Math.floor(maxLen * 0.65)) {
+        return sliced.slice(0, lastSpace).trimEnd();
+      }
+    }
+    return sliced.trimEnd();
   };
 
   if (!w.__aiObsInstalled && document.documentElement) {

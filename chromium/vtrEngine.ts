@@ -125,6 +125,98 @@ export async function renderViewportText(
         })
       : new Map();
 
+  const expandedTriggers = (mainRes.entries || []).filter(
+    (e): e is Extract<(typeof mainRes.entries)[number], { kind: 'el' }> => e.kind === 'el' && Boolean(e.expandedMeta)
+  );
+  const splicedChildrenByTriggerRef = new Map<
+    string,
+    Array<{ frame: (typeof childResults)[number] extends infer U ? U extends { frame: infer F } ? F : never : never; offX: number; offY: number; header: string; entries: NonNullable<typeof mainRes.entries> }>
+  >();
+  const remainingChildResults: typeof childResults = [];
+
+  for (const item of childResults) {
+    if (!item) continue;
+    const { frame, box, frameRes } = item;
+    const hasContent =
+      Array.isArray(frameRes.entries) &&
+      frameRes.entries.some(
+        (e) =>
+          e.kind === 'el' ||
+          e.isTextLine ||
+          (e.kind === 'line' && !String(e.text || '').startsWith('open_overlay'))
+      );
+
+    let matchedTriggerRef: string | null = null;
+    if (hasContent && expandedTriggers.length > 0) {
+      const frameIds = new Set<string>(
+        [box.id || '', box.name || '', ...(Array.isArray(box.ancestorIds) ? box.ancestorIds : [])].filter(Boolean)
+      );
+      const normFrameLabel = String(box.title || box.ariaLabel || frameRes.title || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+      const normFrameName = String(box.name || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+      let bestScore = 0;
+
+      for (const trig of expandedTriggers) {
+        const meta = trig.expandedMeta!;
+        let score = 0;
+        if (meta.controlsIds && meta.controlsIds.some((cid) => frameIds.has(cid))) {
+          score = 1000;
+        } else {
+          const normTrigName = String(trig.name || '')
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, ' ')
+            .trim();
+          if (normTrigName.length >= 3 && normFrameLabel.length >= 3) {
+            if (normTrigName === normFrameLabel) score = 600;
+            else if (normFrameLabel.includes(normTrigName) || normTrigName.includes(normFrameLabel)) score = 450;
+          }
+          if (score === 0 && normFrameName.length >= 4 && normTrigName.length >= 4) {
+            const trigTokens = normTrigName.split(' ');
+            if (trigTokens.includes(normFrameName)) score = 420;
+          }
+        }
+        const isFullViewportFrame = box.width >= vp.width * 0.88 && box.height >= vp.height * 0.88;
+        if (score === 0 && box.isFloating && !isFullViewportFrame) {
+          if (expandedTriggers.length === 1) {
+            score = 300;
+          } else {
+            const tr = meta.rect;
+            const dx = Math.max(0, tr.x - (box.x + box.width), box.x - (tr.x + tr.w));
+            const dy = Math.max(0, box.y - (tr.y + tr.h), tr.y - (box.y + box.height));
+            if (dx <= 260 && dy <= 160) {
+              score = Math.max(100, 260 - Math.round((dx + dy) / 3));
+            }
+          }
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          matchedTriggerRef = trig.refKey;
+        }
+      }
+    }
+
+    if (matchedTriggerRef && hasContent) {
+      const fTitle = (box.title || frameRes.title || '').replace(/"/g, "'").trim().slice(0, 70);
+      const header = `iframe${fTitle ? ` "${fTitle}"` : ''}`;
+      const existingList = splicedChildrenByTriggerRef.get(matchedTriggerRef) || [];
+      existingList.push({
+        frame,
+        offX: box.x,
+        offY: box.y,
+        header,
+        entries: frameRes.entries,
+      });
+      splicedChildrenByTriggerRef.set(matchedTriggerRef, existingList);
+    } else {
+      remainingChildResults.push(item);
+    }
+  }
+
   appendVtrFrameEntries({
     state: treeState,
     runtime,
@@ -134,12 +226,13 @@ export async function renderViewportText(
     offY: 0,
     rawEntries: mainRes.entries || [],
     baseIndent: 0,
+    splicedChildrenByTriggerRef,
   });
   if (Array.isArray(mainRes.collectedHrefs)) {
     for (const h of mainRes.collectedHrefs) runtime.recordObservedUrl(h);
   }
 
-  for (const item of childResults) {
+  for (const item of remainingChildResults) {
     if (!item) continue;
     const { frame, box, frameRes } = item;
     const hasContent =
@@ -168,6 +261,11 @@ export async function renderViewportText(
         });
       }
     }
+  }
+
+  for (const item of childResults) {
+    if (!item) continue;
+    const { box, frameRes } = item;
     if (frameRes.hasCanvas) treeState.hasCanvas = true;
     if (frameRes.hasWorkspaceCanvas) treeState.hasWorkspaceCanvas = true;
     if (Array.isArray(frameRes.collectedHrefs)) {

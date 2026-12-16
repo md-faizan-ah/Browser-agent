@@ -362,40 +362,74 @@ export function registerBrowserPortalDiscovery(): void {
       }
 
       const isPopupControlHost = pelRole === 'listbox' || pelRole === 'menu' || Boolean(pel.querySelector('[role="listbox"], [role="menu"]'));
-      if (!isPopupControlHost) return null;
+      const hasInteractivePortalKids = Boolean(pel.querySelector(INTERACTIVE_PORTAL_CHILD_SEL));
 
-      // 2. Focused combobox/input/trigger outside the popup
+      // 2. Focused combobox/input/expanded trigger outside the popup
       if (deepActiveEl && fn.isValidDetachedOwner(pel, deepActiveEl)) {
         const activeHtml = deepActiveEl as HTMLElement;
         const dTag = activeHtml.tagName;
         const dRole = (activeHtml.getAttribute('role') || '').toLowerCase();
+        const activeExpanded = activeHtml.getAttribute('aria-expanded') === 'true';
         if (
-          dTag === 'INPUT' ||
-          dTag === 'TEXTAREA' ||
-          dTag === 'SELECT' ||
-          dRole === 'combobox' ||
-          dRole === 'textbox' ||
-          dRole === 'searchbox' ||
-          activeHtml.getAttribute('aria-expanded') === 'true' ||
-          activeHtml.isContentEditable
+          activeExpanded ||
+          (isPopupControlHost &&
+            (dTag === 'INPUT' ||
+              dTag === 'TEXTAREA' ||
+              dTag === 'SELECT' ||
+              dRole === 'combobox' ||
+              dRole === 'textbox' ||
+              dRole === 'searchbox' ||
+              activeHtml.isContentEditable))
         ) {
           return activeHtml;
         }
       }
 
-      // 3. Unique visible expanded popup trigger in body
-      const expanded = document.querySelectorAll('[aria-expanded="true"][aria-haspopup], [role="combobox"][aria-expanded="true"]');
-      let uniqueOwner: HTMLElement | null = null;
+      if (!isPopupControlHost && !hasInteractivePortalKids) return null;
+
+      // 3. Visible expanded trigger(s) in body (exact ARIA popup hosts can match uniquely; generic popovers require proximity or label match)
+      const expanded = document.querySelectorAll('[aria-expanded="true"], [role="combobox"][aria-expanded="true"]');
+      const validExpanded: HTMLElement[] = [];
       for (let ei = 0; ei < expanded.length; ei++) {
         const cand = expanded[ei] as HTMLElement;
-        if (!fn.isValidDetachedOwner(pel, cand)) continue;
-        if (uniqueOwner) {
-          uniqueOwner = null;
-          break;
-        }
-        uniqueOwner = cand;
+        if (fn.isValidDetachedOwner(pel, cand)) validExpanded.push(cand);
       }
-      return uniqueOwner;
+      const pelLabelNorm = (pel.getAttribute('aria-label') || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+      if (isPopupControlHost && validExpanded.length === 1) {
+        return validExpanded[0];
+      }
+      if (validExpanded.length >= 1) {
+        let bestCand: HTMLElement | null = null;
+        let bestScore = -1;
+        for (let vi = 0; vi < validExpanded.length; vi++) {
+          const cand = validExpanded[vi];
+          const cr = cand.getBoundingClientRect();
+          const vertAligned = pr.top >= cr.top - 48 && pr.top <= cr.bottom + 140;
+          const horizOverlap = Math.min(pr.right, cr.right + 280) - Math.max(pr.left, cr.left - 280) >= -20;
+          const trigLbl = (cand.getAttribute('aria-label') || cand.textContent || '')
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, ' ')
+            .trim();
+          const labelMatches =
+            pelLabelNorm.length >= 3 &&
+            trigLbl.length >= 3 &&
+            (pelLabelNorm === trigLbl || pelLabelNorm.includes(trigLbl) || trigLbl.includes(pelLabelNorm));
+          if (!labelMatches && (!vertAligned || !horizOverlap)) continue;
+          if (!isPopupControlHost && pelRole === 'button' && !labelMatches) continue;
+          const dx = Math.max(0, cr.left - pr.right, pr.left - cr.right);
+          const dy = Math.max(0, cr.top - cr.bottom, cr.top - pr.bottom);
+          const score = (labelMatches ? 1000 : 0) + Math.max(0, 500 - (dx + dy));
+          if (score > bestScore) {
+            bestScore = score;
+            bestCand = cand;
+          }
+        }
+        if (bestCand) return bestCand;
+      }
+      return null;
     };
 
     if (body && (!activeModalEl || !isBlockingModal)) {
@@ -421,8 +455,10 @@ export function registerBrowserPortalDiscovery(): void {
       });
     }
 
+    const floatingPortalSet = new Set<Element>();
     for (let ep = 0; ep < extraPortalRoots.length; ep++) {
       const pel = extraPortalRoots[ep];
+      floatingPortalSet.add(pel);
       const ownerEl = fn.findDetachedPortalOwner(pel);
       if (ownerEl) {
         const list = attachedPortalsByOwner.get(ownerEl) || [];
@@ -450,6 +486,44 @@ export function registerBrowserPortalDiscovery(): void {
         inHoverReveal: false,
         hasInteractiveAncestor: false,
       });
+    }
+
+    // Attach non-portal same-document aria-controls / aria-owns panels opened by visible [aria-expanded="true"] triggers
+    if (body && (!activeModalEl || !isBlockingModal)) {
+      const expTriggers = document.querySelectorAll('[aria-expanded="true"][aria-controls], [aria-expanded="true"][aria-owns]');
+      for (let ei = 0; ei < expTriggers.length; ei++) {
+        const ownerEl = expTriggers[ei] as HTMLElement;
+        if (!body.contains(ownerEl)) continue;
+        if (activeModalEl && activeModalEl.contains(ownerEl)) continue;
+        if (ownerEl.closest && ownerEl.closest('[aria-hidden="true"], [inert]')) continue;
+        const or = ownerEl.getBoundingClientRect();
+        if (or.width < 8 || or.height < 8 || or.bottom <= 0 || or.top >= docVh || or.right <= 0 || or.left >= docVw) continue;
+        const idRaw = `${ownerEl.getAttribute('aria-controls') || ''} ${ownerEl.getAttribute('aria-owns') || ''}`.trim();
+        if (!idRaw) continue;
+        const targetIds = idRaw.split(/\s+/);
+        for (let ti = 0; ti < targetIds.length; ti++) {
+          const tid = targetIds[ti];
+          if (!tid) continue;
+          const targetEl = document.getElementById(tid) as HTMLElement | null;
+          if (!targetEl || targetEl === ownerEl || targetEl.tagName === 'IFRAME') continue;
+          if (!body.contains(targetEl) || ownerEl.contains(targetEl) || targetEl.contains(ownerEl)) continue;
+          if (portalRootSet.has(targetEl)) continue;
+          if (targetEl.closest && targetEl.closest('[aria-hidden="true"], [inert]')) continue;
+          const tcs = window.getComputedStyle(targetEl);
+          if (!tcs || tcs.display === 'none' || tcs.visibility === 'hidden' || Number(tcs.opacity) <= 0) continue;
+          const tr = targetEl.getBoundingClientRect();
+          if (tr.width < 16 || tr.height < 12 || tr.bottom <= 0 || tr.top >= docVh || tr.right <= 0 || tr.left >= docVw) continue;
+          if (tr.width >= docVw * 0.92 && tr.height >= docVh * 0.92) continue;
+          const hasPanelContent =
+            ((targetEl.textContent || '').trim().length > 0) ||
+            Boolean(targetEl.querySelector('a[href], button, input, select, textarea, [role]'));
+          if (!hasPanelContent) continue;
+          portalRootSet.add(targetEl);
+          const list = attachedPortalsByOwner.get(ownerEl) || [];
+          list.push(targetEl);
+          attachedPortalsByOwner.set(ownerEl, list);
+        }
+      }
     }
 
     if (activeModalEl) {
@@ -481,6 +555,7 @@ export function registerBrowserPortalDiscovery(): void {
       deepActiveEl,
       walkRoots,
       portalRootSet,
+      floatingPortalSet,
       inlineFieldPopupSet,
       extraPortalRoots,
       attachedPortalsByOwner,

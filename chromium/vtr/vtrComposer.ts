@@ -38,6 +38,14 @@ export function createVtrComposerState(
   };
 }
 
+export interface VtrSplicedChildFrame {
+  frame: Frame;
+  offX: number;
+  offY: number;
+  header: string;
+  entries: VtrEntry[];
+}
+
 export function appendVtrFrameEntries(params: {
   state: VtrComposerState;
   runtime: ChromiumRuntime;
@@ -47,14 +55,76 @@ export function appendVtrFrameEntries(params: {
   offY: number;
   rawEntries: VtrEntry[];
   baseIndent?: number;
+  splicedChildrenByTriggerRef?: ReadonlyMap<string, VtrSplicedChildFrame[]>;
 }): void {
-  const { state, runtime, iconMatches, frame, offX, offY, rawEntries, baseIndent = 0 } = params;
+  const {
+    state,
+    runtime,
+    iconMatches,
+    frame,
+    offX,
+    offY,
+    rawEntries,
+    baseIndent = 0,
+    splicedChildrenByTriggerRef,
+  } = params;
   const { MAX_INTERACTIVE, MAX_LINES, MAX_CHARS } = VTR_BUDGETS;
+
+  const flatEntries: Array<{ entry: VtrEntry; frame: Frame; offX: number; offY: number }> = [];
+  let childNamespaceIdx = 0;
+  for (const item of rawEntries) {
+    flatEntries.push({ entry: item, frame, offX, offY });
+    if (item.kind === 'el' && splicedChildrenByTriggerRef && splicedChildrenByTriggerRef.has(item.refKey)) {
+      const childBlocks = splicedChildrenByTriggerRef.get(item.refKey)!;
+      const trigDepth = Number(item.depth || 0);
+      const trigStack = Array.isArray(item.groupStack) ? item.groupStack : [];
+      for (const blk of childBlocks) {
+        childNamespaceIdx++;
+        const groupIdOffset = childNamespaceIdx * 100000;
+        if (blk.header) {
+          flatEntries.push({
+            entry: {
+              kind: 'line',
+              text: blk.header,
+              depth: Math.min(5, trigDepth + 1),
+              keepGroupAlive: true,
+              ...(trigStack.length > 0 ? { groupStack: trigStack } : {}),
+            },
+            frame: blk.frame,
+            offX: blk.offX,
+            offY: blk.offY,
+          });
+        }
+        const childBaseDepth = Math.min(5, trigDepth + (blk.header ? 2 : 1));
+        for (const ce of blk.entries) {
+          if (ce.kind === 'line' && String(ce.text || '').startsWith('open_overlay')) continue;
+          const ceGroups: VtrGroupTag[] = Array.isArray(ce.groupStack)
+            ? ce.groupStack.map((g) => ({
+                ...g,
+                id: Number(g.id) + groupIdOffset,
+                baseDepth: Math.min(5, Number(g.baseDepth || 0) + childBaseDepth),
+              }))
+            : [];
+          const mergedStack = [...trigStack, ...ceGroups];
+          flatEntries.push({
+            entry: {
+              ...ce,
+              depth: Math.min(6, Number(ce.depth || 0) + childBaseDepth),
+              ...(mergedStack.length > 0 ? { groupStack: mergedStack } : {}),
+            },
+            frame: blk.frame,
+            offX: blk.offX,
+            offY: blk.offY,
+          });
+        }
+      }
+    }
+  }
 
   // 0. Priority budget reservation: ensure interactive [el-X] controls & headings are never crowded out by prose
   let frameElCount = 0;
-  for (const item of rawEntries) {
-    if (item.kind === 'el') frameElCount++;
+  for (const wrapped of flatEntries) {
+    if (wrapped.entry.kind === 'el') frameElCount++;
   }
   const remainingInteractiveSlots = Math.max(0, MAX_INTERACTIVE - state.interactiveCounter);
   const expectedEls = Math.min(remainingInteractiveSlots, frameElCount);
@@ -67,8 +137,9 @@ export function appendVtrFrameEntries(params: {
   let usedProseLines = 0;
   let proseBudgetExhausted = false;
   let prevTextKey = '';
-  const staged: Array<{ entry: VtrEntry; droppedProse: boolean }> = [];
-  for (const item of rawEntries) {
+  const staged: Array<{ entry: VtrEntry; frame: Frame; offX: number; offY: number; droppedProse: boolean }> = [];
+  for (const wrapped of flatEntries) {
+    const item = wrapped.entry;
     if (item.kind === 'line' && item.isTextLine) {
       const tLen = Number(item.textLen || String(item.text || '').length);
       const topGid = Array.isArray(item.groupStack) && item.groupStack.length > 0 ? item.groupStack[item.groupStack.length - 1].id : 0;
@@ -81,16 +152,16 @@ export function appendVtrFrameEntries(params: {
       ) {
         proseBudgetExhausted = true;
         state.droppedProseChars += tLen;
-        staged.push({ entry: item, droppedProse: true });
+        staged.push({ entry: item, frame: wrapped.frame, offX: wrapped.offX, offY: wrapped.offY, droppedProse: true });
         continue;
       }
       prevTextKey = textKey;
       usedProseChars += String(item.text || '').length + 6;
       usedProseLines++;
-      staged.push({ entry: item, droppedProse: false });
+      staged.push({ entry: item, frame: wrapped.frame, offX: wrapped.offX, offY: wrapped.offY, droppedProse: false });
     } else {
       if (item.kind === 'line') prevTextKey = '';
-      staged.push({ entry: item, droppedProse: false });
+      staged.push({ entry: item, frame: wrapped.frame, offX: wrapped.offX, offY: wrapped.offY, droppedProse: false });
     }
   }
 
@@ -131,16 +202,24 @@ export function appendVtrFrameEntries(params: {
     }
   }
 
-  const entries: VtrEntry[] = [];
+  const wrappedEntries: Array<{ entry: VtrEntry; frame: Frame; offX: number; offY: number }> = [];
   for (let si = 0; si < staged.length; si++) {
-    if (!dropMask[si]) entries.push(staged[si].entry);
+    if (!dropMask[si]) {
+      wrappedEntries.push({
+        entry: staged[si].entry,
+        frame: staged[si].frame,
+        offX: staged[si].offX,
+        offY: staged[si].offY,
+      });
+    }
   }
 
   // 1. Pre-scan surviving entries (interactive, headings, and prose) for group liveness & unlabeled wrapper collapsing
   const groupsWithContent = new Set<number>();
   const directItemCount = new Map<number, number>();
   const childGroupMap = new Map<number, Set<number>>();
-  for (const item of entries) {
+  for (const wrapped of wrappedEntries) {
+    const item = wrapped.entry;
     const isAliveLine = item.kind === 'line' && (item.keepGroupAlive || item.isTextLine);
     if ((item.kind !== 'el' && !isAliveLine) || !Array.isArray(item.groupStack) || item.groupStack.length === 0) {
       continue;
@@ -164,7 +243,8 @@ export function appendVtrFrameEntries(params: {
   }
 
   const collapsedGroupIds = new Set<number>();
-  for (const item of entries) {
+  for (const wrapped of wrappedEntries) {
+    const item = wrapped.entry;
     if (!Array.isArray(item.groupStack)) continue;
     for (const g of item.groupStack) {
       if (
@@ -207,7 +287,11 @@ export function appendVtrFrameEntries(params: {
     activeStack = nextStack;
   };
 
-  for (const item of entries) {
+  for (const wrapped of wrappedEntries) {
+    const item = wrapped.entry;
+    const itemFrame = wrapped.frame;
+    const itemOffX = wrapped.offX;
+    const itemOffY = wrapped.offY;
     if (state.lines.length >= MAX_LINES || state.totalChars >= MAX_CHARS) break;
     const effStack = getEffectiveStack(item.groupStack);
 
@@ -266,14 +350,14 @@ export function appendVtrFrameEntries(params: {
 
     const treePath = effStack.length > 0 ? effStack.map((g) => String(g.label)) : undefined;
     runtime.axTargetMap.set(id, {
-      frame,
+      frame: itemFrame,
       refKey: item.refKey,
       role: resolvedRole,
       name: resolvedName,
       value: item.value,
       url: item.url,
-      frameOffX: offX,
-      frameOffY: offY,
+      frameOffX: itemOffX,
+      frameOffY: itemOffY,
       inOverlay: Boolean(item.inModal),
       fallbackPoint: { x: item.x, y: item.y },
       ...(treePath ? { treePath } : {}),

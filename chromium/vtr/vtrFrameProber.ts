@@ -83,6 +83,21 @@ export async function probeVtrChildFrames(
                   const hr = hit.getBoundingClientRect();
                   if (hr.width > r.width * 1.6 + 24 || hr.height > r.height * 1.6 + 24) return null;
                 }
+                const ancestorIds: string[] = [];
+                let isFloating = false;
+                let anc: HTMLElement | null = elem;
+                for (let up = 0; up < 12 && anc && anc !== document.body && anc !== document.documentElement; up++, anc = anc.parentElement) {
+                  if (up > 0 && up <= 5 && anc.id && !/^(?:root|app|__next|__nuxt)$/i.test(anc.id)) {
+                    ancestorIds.push(anc.id);
+                  }
+                  const acs = window.getComputedStyle(anc);
+                  if (acs) {
+                    const az = parseInt(acs.zIndex || '0', 10);
+                    if (acs.position === 'fixed' || (acs.position === 'absolute' && (Number.isFinite(az) ? az >= 10 : up > 0))) {
+                      isFloating = true;
+                    }
+                  }
+                }
                 return {
                   x: Math.round(r.left),
                   y: Math.round(r.top),
@@ -91,6 +106,11 @@ export async function probeVtrChildFrames(
                   visW: Math.round(visR - visL),
                   visH: Math.round(visB - visT),
                   title: elem.getAttribute('title') || elem.getAttribute('aria-label') || '',
+                  id: elem.id || '',
+                  name: elem.getAttribute('name') || '',
+                  ariaLabel: elem.getAttribute('aria-label') || '',
+                  ancestorIds,
+                  isFloating,
                 };
               },
               { vw: vp.width, vh: vp.height }
@@ -116,7 +136,7 @@ export async function probeVtrChildFrames(
 
       return Promise.race([
         inspectFrame(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 65)),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 350)),
       ]);
     })
   );
