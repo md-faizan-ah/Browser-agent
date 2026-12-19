@@ -3,23 +3,27 @@ export function registerBrowserContainerGrouping(): void {
   const fn = (w.__aiVtr || (w.__aiVtr = {}));
 
   fn.getVisibleLayoutKids = (el: HTMLElement): HTMLElement[] => {
+    const ctx = fn._ctx;
+    if (ctx && ctx.visibleKidsCache.has(el)) return ctx.visibleKidsCache.get(el);
     const out: HTMLElement[] = [];
     const kids = el.children;
     for (let i = 0; i < kids.length && i < 24; i++) {
       const k = kids[i] as HTMLElement;
       const kt = k.tagName;
       if (!kt || kt === 'SCRIPT' || kt === 'STYLE' || kt === 'NOSCRIPT' || kt === 'BR' || kt === 'HR') continue;
-      const kcs = window.getComputedStyle(k);
+      const kcs = ctx ? fn.getCs(k) : window.getComputedStyle(k);
       if (!kcs || kcs.display === 'none' || kcs.visibility === 'hidden' || Number(kcs.opacity) <= 0) continue;
-      const kr = k.getBoundingClientRect();
+      const kr = ctx ? fn.getRect(k) : k.getBoundingClientRect();
       if (kr.width < 2 || kr.height < 2) continue;
       out.push(k);
     }
+    if (ctx) ctx.visibleKidsCache.set(el, out);
     return out;
   };
 
   fn.isHorizontalRowLayout = (el: HTMLElement, rr: DOMRect): boolean => {
     if (rr.height > 125) return false;
+    const ctx = fn._ctx;
     const kids = fn.getVisibleLayoutKids(el);
     if (kids.length < 2) return false;
     let minTop = Infinity;
@@ -31,7 +35,7 @@ export function registerBrowserContainerGrouping(): void {
     let sideBySideCount = 0;
     const rects: DOMRect[] = [];
     for (let i = 0; i < kids.length; i++) {
-      const kr = kids[i].getBoundingClientRect();
+      const kr = ctx ? fn.getRect(kids[i]) : kids[i].getBoundingClientRect();
       rects.push(kr);
       if (kr.top < minTop) minTop = kr.top;
       if (kr.top > maxTop) maxTop = kr.top;
@@ -55,23 +59,29 @@ export function registerBrowserContainerGrouping(): void {
   };
 
   fn.hasVisualCardSurface = (el: HTMLElement, rr: DOMRect, docVw: number): boolean => {
-    const cs = window.getComputedStyle(el);
-    if (!cs) return false;
-    const bt = parseFloat(cs.borderTopWidth || '0') || 0;
-    const br = parseFloat(cs.borderRightWidth || '0') || 0;
-    const bb = parseFloat(cs.borderBottomWidth || '0') || 0;
-    const bl = parseFloat(cs.borderLeftWidth || '0') || 0;
-    const hasAllSidesBorder = bt >= 1 && br >= 1 && bb >= 1 && bl >= 1 && cs.borderTopColor !== 'rgba(0, 0, 0, 0)' && cs.borderTopColor !== 'transparent';
-    if (hasAllSidesBorder) return true;
-    if (cs.boxShadow && cs.boxShadow !== 'none') return true;
-    if (rr.width < docVw * 0.82 && rr.height >= 64) {
-      const bg = (cs.backgroundColor || '').trim().toLowerCase();
-      if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') {
-        const pBg = el.parentElement ? (window.getComputedStyle(el.parentElement).backgroundColor || '').trim().toLowerCase() : '';
-        if (bg !== pBg) return true;
+    const ctx = fn._ctx;
+    if (ctx && ctx.cardSurfaceCache.has(el)) return ctx.cardSurfaceCache.get(el);
+    const cs = ctx ? fn.getCs(el) : window.getComputedStyle(el);
+    let result = false;
+    if (cs) {
+      const bt = parseFloat(cs.borderTopWidth || '0') || 0;
+      const br = parseFloat(cs.borderRightWidth || '0') || 0;
+      const bb = parseFloat(cs.borderBottomWidth || '0') || 0;
+      const bl = parseFloat(cs.borderLeftWidth || '0') || 0;
+      const hasAllSidesBorder = bt >= 1 && br >= 1 && bb >= 1 && bl >= 1 && cs.borderTopColor !== 'rgba(0, 0, 0, 0)' && cs.borderTopColor !== 'transparent';
+      if (hasAllSidesBorder || (cs.boxShadow && cs.boxShadow !== 'none')) {
+        result = true;
+      } else if (rr.width < docVw * 0.82 && rr.height >= 64) {
+        const bg = (cs.backgroundColor || '').trim().toLowerCase();
+        if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') {
+          const pCs = el.parentElement ? (ctx ? fn.getCs(el.parentElement) : window.getComputedStyle(el.parentElement)) : null;
+          const pBg = pCs ? (pCs.backgroundColor || '').trim().toLowerCase() : '';
+          if (bg !== pBg) result = true;
+        }
       }
     }
-    return false;
+    if (ctx) ctx.cardSurfaceCache.set(el, result);
+    return result;
   };
 
   fn.getControlTextRatio = (el: HTMLElement): { totalLen: number; ctrlLen: number; ratio: number } => {
@@ -610,9 +620,10 @@ export function registerBrowserContainerGrouping(): void {
     const isCommentRole = roleAttr === 'comment';
     const isCandidateDiv = (tag === 'DIV' || tag === 'SECTION') && !roleAttr && el.childElementCount >= 2;
     if (!isRowTag && !isArticleTag && !isListItemTag && !isCommentRole && !isCandidateDiv) return null;
+    if (isCandidateDiv && el.childElementCount > 40) return null;
     if (isRowTag && el.closest && el.closest('thead')) return null;
 
-    const rr = el.getBoundingClientRect();
+    const rr = fn._ctx ? fn.getRect(el) : el.getBoundingClientRect();
     if (rr.bottom <= nT + 2 || rr.top >= nB - 2) return null;
     if (isRowTag) {
       if (rr.height < 20 || rr.height > 420 || rr.width < 80) return null;

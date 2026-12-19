@@ -16,6 +16,14 @@ export function normalizePathKey(rawUrl: string): string {
   }
 }
 
+export function selectPromptHistoryWindow<T>(history: T[]): T[] {
+  if (!Array.isArray(history) || history.length <= 14) {
+    return Array.isArray(history) ? history : [];
+  }
+  const dropCount = Math.floor((history.length - 8) / 6) * 6;
+  return history.slice(dropCount);
+}
+
 export function buildSystemInstruction(
   visionAvailable: boolean,
   customThoughtEnabled: boolean = true
@@ -45,7 +53,7 @@ You operate in the open, unpredictable real web — any approach you pick can fa
 2. **Last-Resort Human Handoff**: Only pause for the user ('action.type': 'wait', 'task_status': 'pause', 'should_call_myself': false) when no alternative route is allowed or possible (such as a required login/2FA/payment/CAPTCHA on the user's own explicitly specified site/account).
 
 ### PERSISTENT AGENT MEMORY (GENERAL-PURPOSE DURABLE RAM — ~1,200 TOKENS / ${AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS} CHARS):
-**IMPORTANT**: Chat history ONLY retains the **last 10 turns** for speed! Turns older than 10 are **PERMANENTLY DROPPED**, and the visible '[VIEWPORT TEXT RENDER (VTR)]' updates whenever you scroll, navigate, or switch tabs.
+**IMPORTANT**: Chat history ONLY retains the **last ~8-14 turns** for speed! Older turns are **PERMANENTLY DROPPED**, and the visible '[VIEWPORT TEXT RENDER (VTR)]' updates whenever you scroll, navigate, or switch tabs.
 'agent_memory' is your **general-purpose durable RAM** — use it to store **LITERALLY ANYTHING** worth keeping across turns/tabs for any kind of task (research summaries, extracted data/tables/quotes, spreadsheet cell coordinates, draft text/HTML/TSV/SVG payloads, workspace state, checklists, compared options, user constraints, verified URLs, intermediate calculations, or broken routes)!
 - **Capacity (~1,200 Tokens Total)**: Max **${AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS} chars** across flexible slots: freeform 'scratchpad' (up to ${AGENT_MEMORY_LIMITS.MAX_SCRATCHPAD_CHARS} chars), 'working_notes' (${AGENT_MEMORY_LIMITS.MAX_WORKING_NOTES}), 'facts' (${AGENT_MEMORY_LIMITS.MAX_FACTS}), 'candidates' (${AGENT_MEMORY_LIMITS.MAX_CANDIDATES}), and 'failed_routes' (${AGENT_MEMORY_LIMITS.MAX_FAILED_ROUTES}, PROTECTED).
 - **How Mutations Work**:
@@ -250,7 +258,7 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
   const exactChatHistoryPayload: any[] = [];
 
   if (Array.isArray(history) && history.length > 0) {
-    const recentHistory = history.slice(-10);
+    const recentHistory = selectPromptHistoryWindow(history);
     for (const turn of recentHistory) {
       if (turn.role === 'user') {
         const textVal = `User: ${turn.text || '[No prompt]'}`;
@@ -546,12 +554,25 @@ ${
 }`
     : '';
 
-  const activeTaskBlock = active_task || scopedActiveRecord
+  const rawTaskSource = active_task || scopedActiveRecord;
+  const activeTaskBlock = rawTaskSource
     ? JSON.stringify(
         {
-          ...(active_task || scopedActiveRecord),
-          pending_zoom_image: undefined,
-          sub_tasks: undefined,
+          ...(rawTaskSource.id ? { id: rawTaskSource.id } : {}),
+          title: rawTaskSource.title || '',
+          summary: rawTaskSource.summary || '',
+          approach: rawTaskSource.approach || '',
+          status: rawTaskSource.status || 'processing',
+          ...(rawTaskSource.original_prompt ? { original_prompt: rawTaskSource.original_prompt } : {}),
+          ...(typeof rawTaskSource.plan_revision === 'number'
+            ? { plan_revision: rawTaskSource.plan_revision }
+            : {}),
+          ...(rawTaskSource.last_replan_reason
+            ? { last_replan_reason: rawTaskSource.last_replan_reason }
+            : {}),
+          ...(rawTaskSource.active_sub_task_id
+            ? { active_sub_task_id: rawTaskSource.active_sub_task_id }
+            : {}),
         },
         null,
         2
@@ -582,7 +603,7 @@ ${activeTaskBlock}
 - Sub-Tasks To-Do Checklist (${subTasksForPrompt.filter((s: any) => s.status === 'completed').length}/${subTasksForPrompt.length} completed):
 ${subTaskChecklistText}
 
-[AGENT WORKING MEMORY / DURABLE RAM (HISTORY DROPS TURNS OLDER THAN 10)]:
+[AGENT WORKING MEMORY / DURABLE RAM (HISTORY DROPS OLDEST TURNS BEYOND ~8-14)]:
 ${memoryCapacityLine}${memoryWarningLine}
 ${hasAnyStoredMemory ? JSON.stringify(incomingMemoryState.memory, null, 2) : '(Empty — general-purpose durable RAM across turns & tabs. Store anything useful here: research notes, drafts, extracted data/tables, coordinates, checklists, compared options, facts, freeform scratchpad text, or failed_routes.)'}
 

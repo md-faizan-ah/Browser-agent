@@ -26,6 +26,10 @@ export class ScreencastCoordinator {
     this.lastScreencastBuffer = null;
   }
 
+  public hasActiveSubscribers(): boolean {
+    return this.screencastSubscribers.size > 0;
+  }
+
   public subscribeScreencast(
     onFrame: (frameBuffer: Buffer) => void,
     onMeta?: (meta: { url: string; title: string; activeTabId: string; tabs: RealTabInfo[] }) => void

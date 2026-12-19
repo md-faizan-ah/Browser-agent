@@ -48,8 +48,13 @@ export function registerBrowserDomObserver(): void {
             anyMajor = true;
             break;
           }
-          const tTag = t.tagName ? String(t.tagName).toUpperCase() : '';
-          if (t.ownerSVGElement || NOISE_TAGS[tTag]) continue;
+          const elTarget = t.nodeType === 1 ? t : t.parentElement;
+          const tTag = elTarget && elTarget.tagName ? String(elTarget.tagName).toUpperCase() : '';
+          if (elTarget && (elTarget.ownerSVGElement || NOISE_TAGS[tTag])) continue;
+          const isAriaHiddenFlip = rec.type === 'attributes' && rec.attributeName === 'aria-hidden';
+          if (!isAriaHiddenFlip && elTarget && elTarget.closest && elTarget.closest('[aria-hidden="true"], [inert]')) {
+            continue;
+          }
           if (rec.type === 'attributes') {
             const attr = rec.attributeName;
             if (attr === 'class') {
@@ -57,10 +62,6 @@ export function registerBrowserDomObserver(): void {
               const role = t.getAttribute ? String(t.getAttribute('role') || '').toLowerCase() : '';
               if (
                 tTag === 'DIALOG' ||
-                tTag === 'BUTTON' ||
-                tTag === 'A' ||
-                tTag === 'INPUT' ||
-                tTag === 'SELECT' ||
                 role === 'dialog' ||
                 role === 'menu' ||
                 role === 'listbox' ||

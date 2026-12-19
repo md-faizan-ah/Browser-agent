@@ -1,4 +1,6 @@
-import { validateNavigationUrlProvenance } from '../../actionVerification.ts';
+import { parseAxtSnapshot, validateNavigationUrlProvenance } from '../../actionVerification.ts';
+import { timeExecVtr } from '../../chromium/execTiming.ts';
+import { coerceFiniteNumber, normalizeActionPayload, normalizeActionType } from './decisionGuardrails.ts';
 import { findMatchingFailedRoute } from './memory.ts';
 
 export function resolveRequestedTabId(act: any, preState: any): string | null {
@@ -133,11 +135,31 @@ export async function executeBrowserAction(
 
   if (act) {
     try {
-      if (act.type === 'click' && (act.target || act.text)) {
+      normalizeActionPayload(act);
+      const actType = normalizeActionType(act.type);
+      const coordX = coerceFiniteNumber(act.x);
+      const coordY = coerceFiniteNumber(act.y);
+      const hasCoords = coordX !== undefined && coordY !== undefined;
+
+      if (actType === 'click') {
         const clickTarget = String(act.target || '').trim();
-        const clickText = String(act.text || '').trim();
-        const clickRole = act.role ? String(act.role).trim() : undefined;
+        let clickText = String(act.text || '').trim();
+        let clickRole = act.role ? String(act.role).trim() : undefined;
         const clickRegion = act.region;
+        if (clickTarget && isChromiumManager && (!clickText || !clickRole) && preState?.accessibilityTree) {
+          const cleanId = clickTarget.replace(/^\[+|\]+$/g, '').trim().toLowerCase();
+          if (/^el-\d+$/.test(cleanId)) {
+            const snapNode = parseAxtSnapshot(String(preState.accessibilityTree)).byId.get(cleanId);
+            if (snapNode) {
+              if (!clickText && snapNode.name && snapNode.name.trim().length >= 2) {
+                clickText = snapNode.name.trim();
+              }
+              if (!clickRole && snapNode.role) {
+                clickRole = snapNode.role;
+              }
+            }
+          }
+        }
         if (clickTarget) {
           if (isChromiumManager) {
             const clickOpts = {
@@ -145,6 +167,7 @@ export async function executeBrowserAction(
               ...(clickText ? { text: clickText } : {}),
               ...(clickRole ? { role: clickRole } : {}),
               ...(clickRegion ? { region: clickRegion } : {}),
+              ...(hasCoords ? { x: coordX, y: coordY } : {}),
             };
             executionResult = await browserManager.click(clickTarget, clickOpts);
           } else {
@@ -157,85 +180,150 @@ export async function executeBrowserAction(
               ...(clickRole ? { role: clickRole } : {}),
               ...(clickRegion ? { region: clickRegion } : {}),
             };
-            executionResult = await browserManager.clickVisual(clickText, act.x, act.y, visualOpts);
+            executionResult = await browserManager.clickVisual(clickText, coordX, coordY, visualOpts);
           } else {
             executionResult = await browserManager.click(clickText);
           }
+        } else if (hasCoords) {
+          if (isChromiumManager && 'clickAt' in browserManager) {
+            executionResult = await browserManager.clickAt(coordX, coordY, actionStateOpts);
+          } else if ('mouseClickCoordinates' in browserManager) {
+            updatedBrowserState = await browserManager.mouseClickCoordinates(coordX, coordY);
+          } else {
+            failed = true;
+            errorMessage = 'Coordinate click requires Chromium engine or mouseClickCoordinates support.';
+          }
+        } else {
+          failed = true;
+          errorMessage = 'click requires a target ("el-X"), visible text, or (x, y) coordinates.';
         }
-      } else if (act.type === 'double_click' && (act.target || (typeof act.x === 'number' && typeof act.y === 'number'))) {
-        if (isChromiumManager && 'doubleClick' in browserManager) {
-          executionResult = await (browserManager as any).doubleClick(act.target, act.x, act.y, actionStateOpts);
-        } else if (act.target) {
-          executionResult = await browserManager.click(act.target);
+      } else if (actType === 'double_click') {
+        const dblTarget = String(act.target || '').trim();
+        const dblText = String(act.text || '').trim();
+        if (!dblTarget && !dblText && !hasCoords) {
+          failed = true;
+          errorMessage = 'double_click requires target ("el-X"), visible text, or (x, y) coordinates.';
+        } else if (isChromiumManager && 'doubleClick' in browserManager) {
+          const dblOpts = dblText ? { ...actionStateOpts, text: dblText } : actionStateOpts;
+          executionResult = await (browserManager as any).doubleClick(dblTarget, coordX, coordY, dblOpts);
+        } else if ('doubleClick' in browserManager) {
+          executionResult = await (browserManager as any).doubleClick(dblTarget || dblText, coordX, coordY);
+        } else if (dblTarget || dblText) {
+          executionResult = await browserManager.click(dblTarget || dblText);
         } else {
           failed = true;
           errorMessage = 'Coordinate double_click requires Chromium engine.';
         }
-      } else if (act.type === 'click_visual' && (act.text || act.target || (typeof act.x === 'number' && typeof act.y === 'number'))) {
+      } else if (actType === 'click_visual') {
         const rawVisualText = String(act.text || '').trim();
         const rawVisualTarget = String(act.target || '').trim();
         const visualRole = act.role ? String(act.role).trim() : undefined;
         const visualRegion = act.region;
-        const elementIdCandidate = /^el-\d+$/i.test(rawVisualTarget)
-          ? rawVisualTarget
-          : !rawVisualTarget && /^el-\d+$/i.test(rawVisualText)
-            ? rawVisualText
+        const strippedTargetId = rawVisualTarget.replace(/^\[+|\]+$/g, '').trim();
+        const strippedTextId = rawVisualText.replace(/^\[+|\]+$/g, '').trim();
+        const elementIdCandidate = /^el-\d+$/i.test(strippedTargetId)
+          ? strippedTargetId
+          : !rawVisualTarget && /^el-\d+$/i.test(strippedTextId)
+            ? strippedTextId
             : '';
 
-        if (!rawVisualText && elementIdCandidate) {
-          // Guardrail: model passed an accessibility ID (el-X) to click_visual; route cleanly to primary click(el-X).
+        if (elementIdCandidate && (!rawVisualText || /^\[?el-\d+\]?$/i.test(rawVisualText))) {
+          // Guardrail: model passed an accessibility ID (el-X or [el-X]) to click_visual; route cleanly to primary click(el-X).
           executionResult = isChromiumManager
             ? await browserManager.click(elementIdCandidate, actionStateOpts)
             : await browserManager.click(elementIdCandidate);
-        } else if (rawVisualText && /^el-\d+$/i.test(rawVisualText) && !rawVisualTarget) {
-          executionResult = isChromiumManager
-            ? await browserManager.click(rawVisualText, actionStateOpts)
-            : await browserManager.click(rawVisualText);
-        } else if (isChromiumManager) {
-          const visualOpts = {
-            ...actionStateOpts,
-            ...(visualRole ? { role: visualRole } : {}),
-            ...(visualRegion ? { region: visualRegion } : {}),
-          };
-          executionResult = await browserManager.clickVisual(rawVisualText || rawVisualTarget, act.x, act.y, visualOpts);
-        } else if (rawVisualText || rawVisualTarget) {
-          executionResult = await browserManager.click(rawVisualText || rawVisualTarget);
+        } else if (rawVisualText || rawVisualTarget || hasCoords) {
+          if (isChromiumManager) {
+            const visualOpts = {
+              ...actionStateOpts,
+              ...(visualRole ? { role: visualRole } : {}),
+              ...(visualRegion ? { region: visualRegion } : {}),
+            };
+            executionResult = await browserManager.clickVisual(rawVisualText || rawVisualTarget, coordX, coordY, visualOpts);
+          } else if (rawVisualText || rawVisualTarget) {
+            executionResult = await browserManager.click(rawVisualText || rawVisualTarget);
+          } else if ('mouseClickCoordinates' in browserManager && hasCoords) {
+            updatedBrowserState = await browserManager.mouseClickCoordinates(coordX, coordY);
+          } else {
+            failed = true;
+            errorMessage = 'click_visual requires Chromium engine or a visible text label.';
+          }
         } else {
           failed = true;
-          errorMessage = 'click_visual requires Chromium engine or a visible text label.';
+          errorMessage = 'click_visual requires a visible text label, target, or (x, y) coordinates.';
         }
-      } else if (act.type === 'click_at' && typeof act.x === 'number' && typeof act.y === 'number') {
-        if (isChromiumManager && 'clickAt' in browserManager) {
-          executionResult = await browserManager.clickAt(act.x, act.y, actionStateOpts);
+      } else if (actType === 'click_at') {
+        if (!hasCoords) {
+          failed = true;
+          errorMessage = 'click_at requires numeric (x, y) viewport coordinates.';
+        } else if (isChromiumManager && 'clickAt' in browserManager) {
+          executionResult = await browserManager.clickAt(coordX, coordY, actionStateOpts);
+        } else if ('mouseClickCoordinates' in browserManager) {
+          updatedBrowserState = await browserManager.mouseClickCoordinates(coordX, coordY);
         } else {
           failed = true;
           errorMessage = 'click_at coordinate fallback is only supported in Cloud/Mini Chromium mode.';
         }
-      } else if (act.type === 'right_click' && act.target) {
-        executionResult = isChromiumManager
-          ? await browserManager.rightClick(act.target, actionStateOpts)
-          : await browserManager.rightClick(act.target);
-      } else if (act.type === 'hover' && act.target) {
-        executionResult = isChromiumManager
-          ? await browserManager.hover(act.target, actionStateOpts)
-          : await browserManager.hover(act.target);
-      } else if (act.type === 'hover_at' && typeof act.x === 'number' && typeof act.y === 'number') {
-        if (isChromiumManager && 'hoverAt' in browserManager) {
-          executionResult = await browserManager.hoverAt(act.x, act.y, actionStateOpts);
+      } else if (actType === 'right_click') {
+        const rightTarget = String(act.target || '').trim();
+        const rightText = String(act.text || '').trim();
+        if (!rightTarget && !rightText && !hasCoords) {
+          failed = true;
+          errorMessage = 'right_click requires target ("el-X"), visible text, or (x, y) coordinates.';
+        } else if (isChromiumManager) {
+          const rightOpts = {
+            ...actionStateOpts,
+            ...(hasCoords ? { x: coordX, y: coordY } : {}),
+            ...(rightText ? { text: rightText } : {}),
+          };
+          executionResult = await browserManager.rightClick(rightTarget, rightOpts);
+        } else {
+          executionResult = await browserManager.rightClick(rightTarget || rightText, coordX, coordY);
+        }
+      } else if (actType === 'hover') {
+        const hoverTarget = String(act.target || '').trim();
+        const hoverText = String(act.text || '').trim();
+        if (!hoverTarget && !hoverText && !hasCoords) {
+          failed = true;
+          errorMessage = 'hover requires target ("el-X"), visible text, or (x, y) coordinates.';
+        } else if (!hoverTarget && !hoverText && hasCoords) {
+          if (isChromiumManager && 'hoverAt' in browserManager) {
+            executionResult = await browserManager.hoverAt(coordX, coordY, actionStateOpts);
+          } else {
+            executionResult = await browserManager.hover('', coordX, coordY);
+          }
+        } else if (isChromiumManager) {
+          const hoverOpts = hoverText ? { ...actionStateOpts, text: hoverText } : actionStateOpts;
+          executionResult = await browserManager.hover(hoverTarget || hoverText, hoverOpts);
+        } else {
+          executionResult = await browserManager.hover(hoverTarget || hoverText);
+        }
+      } else if (actType === 'hover_at') {
+        if (!hasCoords) {
+          failed = true;
+          errorMessage = 'hover_at requires numeric (x, y) viewport coordinates.';
+        } else if (isChromiumManager && 'hoverAt' in browserManager) {
+          executionResult = await browserManager.hoverAt(coordX, coordY, actionStateOpts);
         } else {
           failed = true;
           errorMessage = 'hover_at requires Chromium engine.';
         }
-      } else if (act.type === 'zoom_inspect' && typeof act.x === 'number' && typeof act.y === 'number') {
-        if (isChromiumManager && 'zoomInspect' in browserManager) {
-          executionResult = await browserManager.zoomInspect(act.x, act.y, act.radius, actionStateOpts);
+      } else if (actType === 'zoom_inspect') {
+        if (!hasCoords) {
+          failed = true;
+          errorMessage = 'zoom_inspect requires numeric (x, y) viewport coordinates.';
+        } else if (isChromiumManager && 'zoomInspect' in browserManager) {
+          executionResult = await browserManager.zoomInspect(coordX, coordY, coerceFiniteNumber(act.radius), actionStateOpts);
         } else {
           failed = true;
           errorMessage = 'zoom_inspect requires Chromium engine.';
         }
-      } else if (act.type === 'paste_data') {
-        const rawPaste = String(act.value ?? act.text ?? '');
-        if (isChromiumManager && 'pasteData' in browserManager) {
+      } else if (actType === 'paste_data') {
+        const rawPaste = String(act.value ?? act.data ?? act.text ?? '');
+        if (!rawPaste) {
+          failed = true;
+          errorMessage = 'paste_data requires non-empty value/data text.';
+        } else if (isChromiumManager && 'pasteData' in browserManager) {
           executionResult = await browserManager.pasteData(
             {
               data: rawPaste,
@@ -248,7 +336,7 @@ export async function executeBrowserAction(
           failed = true;
           errorMessage = 'paste_data requires Chromium engine.';
         }
-      } else if (act.type === 'copy_read') {
+      } else if (actType === 'copy_read') {
         if (isChromiumManager && 'copyRead' in browserManager) {
           executionResult = await browserManager.copyRead(
             {
@@ -261,27 +349,38 @@ export async function executeBrowserAction(
           failed = true;
           errorMessage = 'copy_read requires Chromium engine.';
         }
-      } else if (act.type === 'run_macro') {
-        if (isChromiumManager && 'runMacro' in browserManager) {
-          executionResult = await browserManager.runMacro(Array.isArray(act.steps) ? act.steps : [], actionStateOpts);
+      } else if (actType === 'run_macro') {
+        if (!Array.isArray(act.steps) || act.steps.length === 0) {
+          failed = true;
+          errorMessage = 'run_macro requires a non-empty steps array.';
+        } else if (isChromiumManager && 'runMacro' in browserManager) {
+          executionResult = await browserManager.runMacro(act.steps, actionStateOpts);
         } else {
           failed = true;
           errorMessage = 'run_macro requires Chromium engine.';
         }
-      } else if (act.type === 'press_key' && act.key) {
-        executionResult = isChromiumManager
-          ? await browserManager.pressKey(act.key, actionStateOpts)
-          : await browserManager.pressKey(act.key);
-      } else if (act.type === 'drag_and_drop') {
+      } else if (actType === 'press_key') {
+        const keyStr = String(act.key ?? act.value ?? act.text ?? '').trim();
+        if (!keyStr) {
+          failed = true;
+          errorMessage = 'press_key requires a non-empty key name (e.g. "Enter", "Tab", "Escape").';
+        } else {
+          executionResult = isChromiumManager
+            ? await browserManager.pressKey(keyStr, actionStateOpts)
+            : await browserManager.pressKey(keyStr);
+        }
+      } else if (actType === 'drag_and_drop') {
+        const fromX = coerceFiniteNumber(act.from_x);
+        const fromY = coerceFiniteNumber(act.from_y);
         if (isChromiumManager) {
           executionResult = await browserManager.dragAndDrop(
             {
               source: act.source,
               target: act.target,
-              from_x: act.from_x,
-              from_y: act.from_y,
-              x: act.x,
-              y: act.y,
+              from_x: fromX,
+              from_y: fromY,
+              x: coordX,
+              y: coordY,
               path: act.path,
             },
             actionStateOpts
@@ -292,39 +391,50 @@ export async function executeBrowserAction(
           failed = true;
           errorMessage = 'Coordinate/path drag_and_drop requires Chromium engine (pass source and target in Firefox mode).';
         }
-      } else if (act.type === 'type') {
-        const rawValue = String(act.value ?? '').replace(/\r/g, '');
+      } else if (actType === 'type') {
+        const rawValue = String(act.value ?? act.text ?? '').replace(/\r/g, '');
         const cleanValue = rawValue.includes('\t') || rawValue.includes('\n') ? rawValue : rawValue.trim();
         act.value = cleanValue;
+        const typeTarget = String(act.target || '').trim();
         if (isChromiumManager) {
-          executionResult = await browserManager.type(act.target || '', cleanValue, act.submit, {
+          executionResult = await browserManager.type(typeTarget, cleanValue, act.submit, {
             ...actionStateOpts,
             clear: act.clear,
           });
-        } else if (act.target) {
-          executionResult = await browserManager.type(act.target, cleanValue, act.submit);
         } else {
-          failed = true;
-          errorMessage = 'Targetless type requires Chromium engine (pass target "el-X" in Firefox mode).';
+          executionResult = await browserManager.type(typeTarget, cleanValue, act.submit);
         }
-      } else if (act.type === 'select_option' && act.target) {
+      } else if (actType === 'select_option') {
+        const selTarget = String(act.target || '').trim();
         const optVal = String(act.value ?? act.text ?? '').trim();
-        if (isChromiumManager && 'selectOption' in browserManager) {
-          executionResult = await (browserManager as any).selectOption(act.target, optVal, actionStateOpts);
+        if (!selTarget || !optVal) {
+          failed = true;
+          errorMessage = 'select_option requires both target ("el-X") and option value.';
+        } else if (isChromiumManager && 'selectOption' in browserManager) {
+          executionResult = await (browserManager as any).selectOption(selTarget, optVal, actionStateOpts);
+        } else if ('selectOption' in browserManager) {
+          executionResult = await (browserManager as any).selectOption(selTarget, optVal);
         } else {
-          executionResult = await browserManager.type(act.target, optVal, false);
+          executionResult = await browserManager.type(selTarget, optVal, false);
         }
-      } else if (act.type === 'scroll_to_text' && (act.text || act.value || act.target)) {
+      } else if (actType === 'scroll_to_text') {
         const findQuery = String(act.text || act.value || act.target || '').trim();
-        if (isChromiumManager && 'scrollToText' in browserManager) {
+        if (!findQuery) {
+          failed = true;
+          errorMessage = 'scroll_to_text requires a non-empty text query.';
+        } else if (isChromiumManager && 'scrollToText' in browserManager) {
           executionResult = await (browserManager as any).scrollToText(findQuery, actionStateOpts);
+        } else if ('scrollToText' in browserManager) {
+          executionResult = await (browserManager as any).scrollToText(findQuery);
         } else {
           updatedBrowserState = await browserManager.scroll('down', 500);
         }
-      } else if (act.type === 'scroll') {
+      } else if (actType === 'scroll') {
+        const scrollDir = String(act.direction || 'down').trim().toLowerCase() === 'up' ? 'up' : 'down';
+        const scrollAmt = coerceFiniteNumber(act.amount) ?? 400;
         updatedBrowserState = isChromiumManager
-          ? await browserManager.scroll(act.direction || 'down', act.amount || 400, act.x, act.y, actionStateOpts)
-          : await browserManager.scroll(act.direction || 'down', act.amount || 400, act.x, act.y);
+          ? await browserManager.scroll(scrollDir, scrollAmt, coordX, coordY, actionStateOpts)
+          : await browserManager.scroll(scrollDir, scrollAmt, coordX, coordY);
         const scrollOutcome = (updatedBrowserState as any)?.lastScrollResult;
         if (scrollOutcome && scrollOutcome.moved === false) {
           failed = true;
@@ -337,9 +447,9 @@ export async function executeBrowserAction(
                   )
                   .join('; ')}`
               : '';
-          errorMessage = `${scrollOutcome.error || `scroll(${act.direction || 'down'}) moved 0px.`}${panesList}`;
+          errorMessage = `${scrollOutcome.error || `scroll(${scrollDir}) moved 0px.`}${panesList}`;
         }
-      } else if (act.type === 'go_back') {
+      } else if (actType === 'go_back') {
         if ('goBack' in browserManager) {
           updatedBrowserState = isChromiumManager
             ? await browserManager.goBack(actionStateOpts)
@@ -347,81 +457,95 @@ export async function executeBrowserAction(
         } else {
           executionResult = await browserManager.pressKey('Alt+ArrowLeft');
         }
-      } else if (act.type === 'navigate' && act.url) {
-        const blockedMatch = findMatchingFailedRoute(
-          act.url,
-          options?.failedRoutes,
-          options?.userPrompt,
-          options?.myself
-        );
-        const provenanceCheck = blockedMatch
-          ? null
-          : validateNavigationUrlProvenance(act.url, {
-              observedUrls: isChromiumManager && 'getObservedUrls' in browserManager ? browserManager.getObservedUrls() : [],
-              preState,
-              agentMemory: options?.agentMemory,
-              userPrompt: options?.userPrompt,
-              history: options?.history,
-            });
-        if (blockedMatch) {
+      } else if (actType === 'navigate') {
+        const navUrl = String(act.url || act.target || act.text || '').trim();
+        if (!navUrl) {
           failed = true;
-          errorMessage = `Blocked revisit to "${blockedMatch.route}" (recorded in failed_routes: ${blockedMatch.reason}). Pick a DIFFERENT website or route instead.`;
-          updatedBrowserState =
-            preState ||
-            (isChromiumManager
-              ? await browserManager.getState(actionStateOpts).catch(() => null)
-              : await browserManager.getState().catch(() => null));
-        } else if (provenanceCheck && !provenanceCheck.allowed) {
-          failed = true;
-          errorMessage = provenanceCheck.reason || `Blocked unverified URL "${act.url}".`;
-          updatedBrowserState =
-            preState ||
-            (isChromiumManager
-              ? await browserManager.getState(actionStateOpts).catch(() => null)
-              : await browserManager.getState().catch(() => null));
+          errorMessage = 'navigate requires a non-empty url or search query.';
         } else {
-          updatedBrowserState = isChromiumManager
-            ? await browserManager.navigate(act.url, actionStateOpts)
-            : await browserManager.navigate(act.url);
+          act.url = navUrl;
+          const blockedMatch = findMatchingFailedRoute(
+            navUrl,
+            options?.failedRoutes,
+            options?.userPrompt,
+            options?.myself
+          );
+          const provenanceCheck = blockedMatch
+            ? null
+            : validateNavigationUrlProvenance(navUrl, {
+                observedUrls: isChromiumManager && 'getObservedUrls' in browserManager ? browserManager.getObservedUrls() : [],
+                preState,
+                agentMemory: options?.agentMemory,
+                userPrompt: options?.userPrompt,
+                history: options?.history,
+              });
+          if (blockedMatch) {
+            failed = true;
+            errorMessage = `Blocked revisit to "${blockedMatch.route}" (recorded in failed_routes: ${blockedMatch.reason}). Pick a DIFFERENT website or route instead.`;
+            updatedBrowserState =
+              preState ||
+              (isChromiumManager
+                ? await browserManager.getState(actionStateOpts).catch(() => null)
+                : await browserManager.getState().catch(() => null));
+          } else if (provenanceCheck && !provenanceCheck.allowed) {
+            failed = true;
+            errorMessage = provenanceCheck.reason || `Blocked unverified URL "${navUrl}".`;
+            updatedBrowserState =
+              preState ||
+              (isChromiumManager
+                ? await browserManager.getState(actionStateOpts).catch(() => null)
+                : await browserManager.getState().catch(() => null));
+          } else {
+            updatedBrowserState = isChromiumManager
+              ? await browserManager.navigate(navUrl, actionStateOpts)
+              : await browserManager.navigate(navUrl);
+          }
         }
-      } else if (act.type === 'open_tab' && act.url) {
-        const blockedMatch = findMatchingFailedRoute(
-          act.url,
-          options?.failedRoutes,
-          options?.userPrompt,
-          options?.myself
-        );
-        const provenanceCheck = blockedMatch
-          ? null
-          : validateNavigationUrlProvenance(act.url, {
-              observedUrls: isChromiumManager && 'getObservedUrls' in browserManager ? browserManager.getObservedUrls() : [],
-              preState,
-              agentMemory: options?.agentMemory,
-              userPrompt: options?.userPrompt,
-              history: options?.history,
-            });
-        if (blockedMatch) {
+      } else if (actType === 'open_tab') {
+        const tabUrl = String(act.url || act.target || act.text || '').trim();
+        if (!tabUrl) {
           failed = true;
-          errorMessage = `Blocked revisit to "${blockedMatch.route}" in open_tab (recorded in failed_routes: ${blockedMatch.reason}). Pick a DIFFERENT website or route instead.`;
-          updatedBrowserState =
-            preState ||
-            (isChromiumManager
-              ? await browserManager.getState(actionStateOpts).catch(() => null)
-              : await browserManager.getState().catch(() => null));
-        } else if (provenanceCheck && !provenanceCheck.allowed) {
-          failed = true;
-          errorMessage = provenanceCheck.reason || `Blocked unverified URL "${act.url}".`;
-          updatedBrowserState =
-            preState ||
-            (isChromiumManager
-              ? await browserManager.getState(actionStateOpts).catch(() => null)
-              : await browserManager.getState().catch(() => null));
+          errorMessage = 'open_tab requires a non-empty url or search query.';
         } else {
-          updatedBrowserState = isChromiumManager
-            ? await browserManager.openTab(act.url, actionStateOpts)
-            : await browserManager.openTab(act.url);
+          act.url = tabUrl;
+          const blockedMatch = findMatchingFailedRoute(
+            tabUrl,
+            options?.failedRoutes,
+            options?.userPrompt,
+            options?.myself
+          );
+          const provenanceCheck = blockedMatch
+            ? null
+            : validateNavigationUrlProvenance(tabUrl, {
+                observedUrls: isChromiumManager && 'getObservedUrls' in browserManager ? browserManager.getObservedUrls() : [],
+                preState,
+                agentMemory: options?.agentMemory,
+                userPrompt: options?.userPrompt,
+                history: options?.history,
+              });
+          if (blockedMatch) {
+            failed = true;
+            errorMessage = `Blocked revisit to "${blockedMatch.route}" in open_tab (recorded in failed_routes: ${blockedMatch.reason}). Pick a DIFFERENT website or route instead.`;
+            updatedBrowserState =
+              preState ||
+              (isChromiumManager
+                ? await browserManager.getState(actionStateOpts).catch(() => null)
+                : await browserManager.getState().catch(() => null));
+          } else if (provenanceCheck && !provenanceCheck.allowed) {
+            failed = true;
+            errorMessage = provenanceCheck.reason || `Blocked unverified URL "${tabUrl}".`;
+            updatedBrowserState =
+              preState ||
+              (isChromiumManager
+                ? await browserManager.getState(actionStateOpts).catch(() => null)
+                : await browserManager.getState().catch(() => null));
+          } else {
+            updatedBrowserState = isChromiumManager
+              ? await browserManager.openTab(tabUrl, actionStateOpts)
+              : await browserManager.openTab(tabUrl);
+          }
         }
-      } else if (act.type === 'switch_tab') {
+      } else if (actType === 'switch_tab') {
         const stateSnapshot = preState || (await browserManager.getState(actionStateOpts).catch(() => null));
         const resolvedId = resolveRequestedTabId(act, stateSnapshot);
         if (!resolvedId) {
@@ -440,7 +564,7 @@ export async function executeBrowserAction(
             errorMessage = `switch_tab attempted "${resolvedId}", but active tab remained "${updatedBrowserState?.activeTabId || 'unknown'}".`;
           }
         }
-      } else if (act.type === 'close_tab') {
+      } else if (actType === 'close_tab') {
         const stateSnapshot = preState || (await browserManager.getState(actionStateOpts).catch(() => null));
         const resolvedId = resolveRequestedTabId(act, stateSnapshot);
         if (!resolvedId) {
@@ -462,22 +586,31 @@ export async function executeBrowserAction(
             errorMessage = `close_tab attempted "${resolvedId}", but the tab remained open.`;
           }
         }
-      } else if (act.type === 'request_screenshot') {
+      } else if (actType === 'request_screenshot') {
         executionResult = { success: true, message: 'Screenshot queued for immediate visual inspection on next turn.' };
-      } else if (act.type === 'request_replan') {
+        if (preState) updatedBrowserState = preState;
+      } else if (actType === 'request_replan') {
         executionResult = {
           success: true,
           changed: false,
           message: `Replan requested: ${String(act.why_failed || act.summary || 'Revise plan').slice(0, 160)}`,
         };
-      } else if (act.type === 'wait') {
+        if (preState) updatedBrowserState = preState;
+      } else if (actType === 'wait') {
         if (options?.isPauseWait) {
           executionResult = { success: true, changed: false, message: 'Paused for user input.' };
+          if (preState) updatedBrowserState = preState;
         } else if (isChromiumManager && 'smartWait' in browserManager) {
           executionResult = await (browserManager as any).smartWait(actionStateOpts);
         } else {
           await new Promise((r) => setTimeout(r, 450));
         }
+      } else if (actType === 'finish') {
+        executionResult = { success: true, changed: false, message: 'Task completed.' };
+        if (preState) updatedBrowserState = preState;
+      } else {
+        failed = true;
+        errorMessage = `Unsupported or unknown action type: "${String(act.type || '')}".`;
       }
 
       if (executionResult && executionResult.success === false) {
@@ -496,9 +629,11 @@ export async function executeBrowserAction(
   }
 
   if (!updatedBrowserState) {
-    updatedBrowserState = isChromiumManager
-      ? await browserManager.getState({ allowReuse: true, maxAgeMs: 15000, skipScreenshot: true }).catch(() => null)
-      : await browserManager.getState().catch(() => null);
+    updatedBrowserState = await timeExecVtr(() =>
+      isChromiumManager
+        ? browserManager.getState({ allowReuse: true, maxAgeMs: 15000, skipScreenshot: true }).catch(() => null)
+        : browserManager.getState().catch(() => null)
+    );
   }
 
   return { executionResult, updatedBrowserState, failed, errorMessage };

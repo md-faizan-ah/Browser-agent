@@ -13,6 +13,7 @@ import {
   waitForDomReady,
 } from '../cdpHelpers.ts';
 import { computePngPixelDiff } from '../../pngPixelTools.ts';
+import { timeExecSettle } from '../execTiming.ts';
 
 export type SemanticClickRegion = 'overlay' | 'modal' | 'sidebar' | 'main' | 'any';
 
@@ -22,6 +23,24 @@ export interface SemanticClickOptions {
   role?: string;
   region?: SemanticClickRegion;
   allowCoordFallback?: boolean;
+  x?: number;
+  y?: number;
+}
+
+async function dispatchSafeMouseClick(
+  page: any,
+  x: number,
+  y: number,
+  contextLabel: string
+): Promise<boolean> {
+  try {
+    // Non-zero delay forces Patchright to sequence move -> down -> up instead of Promise.all racing them with 0ms hold
+    await page.mouse.click(x, y, { delay: 6 });
+    return true;
+  } catch (err: any) {
+    console.warn(`[PointerActions] mouse.click failed (${contextLabel} @ ${x},${y}):`, err?.message || err);
+    return false;
+  }
 }
 
 export async function clickUnsafe(
@@ -34,14 +53,15 @@ export async function clickUnsafe(
   const stateOpts = { skipScreenshot: options?.skipScreenshot };
 
   try {
+    const vp = page.viewportSize() || { width: 1280, height: 800 };
     const selector = String(target || '').trim();
     if (!selector && options?.text) {
       return clickVisualUnsafe(runtime, options.text, undefined, undefined, options);
     }
 
-    // Check if reference points to a mapped link
-    if (selector.startsWith('#L') || selector.startsWith('L') || (selector.startsWith('[') && selector.includes('L'))) {
-      const cleanRef = selector.replace(/^[#\[]/, '').replace(/[\]]$/, '');
+    // Check if reference points strictly to a mapped link (#L1, L1, [#L1], [L1])
+    if (/^(?:#?L\d+|\[#?L\d+\])$/i.test(selector)) {
+      const cleanRef = selector.replace(/^[#\[]+/, '').replace(/[\]]+$/, '');
       const realUrl = runtime.linkMap.get(cleanRef) || runtime.linkMap.get(`#${cleanRef}`) || runtime.linkMap.get(`L${cleanRef}`);
       if (realUrl) {
         await runtime.fastGotoAndReady(page, realUrl, 12000, 650).catch(() => {});
@@ -54,17 +74,113 @@ export async function clickUnsafe(
     const preUrl = page.url();
     const axId = normalizeTargetId(selector);
     const axEntry = runtime.axTargetMap.get(axId);
-    const preDomSig = await readQuickDomSig(page, axEntry?.frame);
+    if (/^el-\d+$/i.test(axId) && !axEntry) {
+      const fallbackLabel = String(options?.text || '').trim();
+      const hasFallbackCoords = typeof options?.x === 'number' && typeof options?.y === 'number';
+      if (fallbackLabel.length >= 2) {
+        const healed = await clickVisualUnsafe(runtime, fallbackLabel, options?.x, options?.y, {
+          skipScreenshot: options?.skipScreenshot,
+          role: options?.role,
+          region: options?.region,
+          allowCoordFallback: hasFallbackCoords,
+        });
+        if (healed.success) {
+          return { ...healed, message: `Self-healed missing ${selector}: ${healed.message}` };
+        }
+      } else if (hasFallbackCoords) {
+        return clickAtUnsafe(runtime, options!.x!, options!.y!, options);
+      }
+      const state = await runtime.getStateUnsafe(stateOpts);
+      return { success: false, message: `Target ${selector} not found in current viewport elements`, state };
+    }
+    let lazyPreDomSig: string | null = null;
+    const ensurePreDomSig = async () => {
+      if (lazyPreDomSig === null) {
+        lazyPreDomSig = await readQuickDomSig(page, axEntry?.frame, true);
+      }
+      return lazyPreDomSig;
+    };
     const isCanvasTarget = axEntry?.role === 'canvas';
     let clicked = false;
     let changed = false;
 
+    const triggerDomClickOnFrame = async (frame: any, refKey: string) => {
+      await frame
+        .evaluate((rKey: string) => {
+          const raw = (window as any).__aiRefs?.get(rKey) as Element | undefined;
+          if (!raw || !raw.isConnected) return;
+          const doc = raw.ownerDocument || document;
+          const win = doc.defaultView || window;
+          let targetEl: Element = raw;
+          if (raw.tagName === 'INPUT') {
+            const tp = String((raw as HTMLInputElement).type || '').toLowerCase();
+            if (tp === 'checkbox' || tp === 'radio') {
+              const r = raw.getBoundingClientRect ? raw.getBoundingClientRect() : { width: 0, height: 0 };
+              const cs = win.getComputedStyle(raw);
+              if (r.width < 2 || r.height < 2 || (cs && (cs.pointerEvents === 'none' || Number(cs.opacity) <= 0))) {
+                const lbls = (raw as HTMLInputElement).labels;
+                let lbl: HTMLElement | null = lbls && lbls.length > 0 ? (lbls[0] as HTMLElement) : null;
+                if (!lbl && raw.id) {
+                  try {
+                    lbl = doc.querySelector(`label[for="${CSS.escape(raw.id)}"]`) as HTMLElement | null;
+                  } catch {}
+                }
+                if (lbl && lbl.getBoundingClientRect) {
+                  const lr = lbl.getBoundingClientRect();
+                  if (lr.width >= 4 && lr.height >= 4) targetEl = lbl;
+                }
+              }
+            }
+          }
+          const actEl =
+            typeof (targetEl as any).click === 'function'
+              ? (targetEl as HTMLElement)
+              : ((targetEl.closest?.('button, a, [role="button"], [role="menuitem"], [role="option"], [role="tab"], [onclick], label, input, summary') as HTMLElement | null) || targetEl);
+          if (typeof (actEl as any).focus === 'function') {
+            try { (actEl as any).focus(); } catch {}
+          }
+          const rect = actEl.getBoundingClientRect ? actEl.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+          const clientX = Math.round(rect.left + rect.width / 2);
+          const clientY = Math.round(rect.top + rect.height / 2);
+          const mOpts = { bubbles: true, cancelable: true, composed: true, view: win, clientX, clientY, button: 0, buttons: 1 };
+          const uOpts = { bubbles: true, cancelable: true, composed: true, view: win, clientX, clientY, button: 0, buttons: 0 };
+          try {
+            if (typeof win.PointerEvent === 'function') {
+              actEl.dispatchEvent(new win.PointerEvent('pointerdown', { ...mOpts, pointerId: 1, isPrimary: true, pointerType: 'mouse' }));
+            }
+            actEl.dispatchEvent(new win.MouseEvent('mousedown', mOpts));
+            if (typeof win.PointerEvent === 'function') {
+              actEl.dispatchEvent(new win.PointerEvent('pointerup', { ...uOpts, pointerId: 1, isPrimary: true, pointerType: 'mouse' }));
+            }
+            actEl.dispatchEvent(new win.MouseEvent('mouseup', uOpts));
+          } catch {}
+          if (typeof (actEl as any).click === 'function') {
+            (actEl as any).click();
+          } else {
+            try {
+              actEl.dispatchEvent(new win.MouseEvent('click', uOpts));
+            } catch {}
+          }
+        }, refKey)
+        .catch(() => {});
+    };
+
     if (axEntry) {
       if (axEntry.frame && axEntry.refKey) {
         const refKey = axEntry.refKey;
-        const offX = axEntry.frameOffX ?? 0;
-        const offY = axEntry.frameOffY ?? 0;
         const isChildFrame = axEntry.frame !== page.mainFrame();
+        let offX = axEntry.frameOffX ?? 0;
+        let offY = axEntry.frameOffY ?? 0;
+        if (isChildFrame) {
+          try {
+            const fEl = await axEntry.frame.frameElement();
+            const fBox = await fEl.boundingBox();
+            if (fBox) {
+              offX = fBox.x;
+              offY = fBox.y;
+            }
+          } catch {}
+        }
 
         const hitCheck: {
           stale?: boolean;
@@ -77,21 +193,68 @@ export async function clickUnsafe(
           hasPopupIntent?: boolean;
         } = await axEntry.frame
           .evaluate(
-            ({ rKey, frameOffX, frameOffY }: { rKey: string; frameOffX: number; frameOffY: number }) => {
+            ({ rKey, frameOffX, frameOffY, maxVw, maxVh }: { rKey: string; frameOffX: number; frameOffY: number; maxVw: number; maxVh: number }) => {
               const rawEl = (window as any).__aiRefs?.get(rKey) as HTMLElement | undefined;
               if (!rawEl || !rawEl.isConnected || typeof rawEl.getBoundingClientRect !== 'function') {
                 return { stale: true, canMouseClick: false };
               }
               const doc = rawEl.ownerDocument || document;
               const win = doc.defaultView || window;
-              const docVw = win.innerWidth || 1280;
-              const docVh = win.innerHeight || 800;
+              const docVw = win.innerWidth || maxVw || 1280;
+              const docVh = win.innerHeight || maxVh || 800;
               const tag = rawEl.tagName;
               const inpTp = tag === 'INPUT' ? String((rawEl as HTMLInputElement).type || '').toLowerCase() : '';
+              const roleAttr = (rawEl.getAttribute('role') || '').toLowerCase();
               const isLinkOrCheck =
                 (tag === 'A' && rawEl.hasAttribute('href')) ||
-                (tag === 'INPUT' && (inpTp === 'checkbox' || inpTp === 'radio'));
-              const elCs = win.getComputedStyle(rawEl);
+                (tag === 'INPUT' && (inpTp === 'checkbox' || inpTp === 'radio')) ||
+                roleAttr === 'checkbox' ||
+                roleAttr === 'radio' ||
+                roleAttr === 'switch';
+              const hasPopupIntent = Boolean(
+                rawEl.getAttribute('aria-haspopup') ||
+                  rawEl.getAttribute('aria-controls') ||
+                  rawEl.getAttribute('aria-expanded') !== null ||
+                  roleAttr === 'combobox' ||
+                  roleAttr === 'menuitem' ||
+                  tag === 'SELECT'
+              );
+              let clickTargetEl: HTMLElement = rawEl;
+              let r = rawEl.getBoundingClientRect();
+              let elCs = win.getComputedStyle(rawEl);
+              if (tag === 'INPUT' && (inpTp === 'checkbox' || inpTp === 'radio')) {
+                const inpHiddenOrZero =
+                  r.width < 4 ||
+                  r.height < 4 ||
+                  Boolean(elCs && (Number(elCs.opacity) <= 0 || elCs.pointerEvents === 'none' || elCs.visibility === 'hidden'));
+                if (inpHiddenOrZero) {
+                  const lbls = (rawEl as HTMLInputElement).labels;
+                  let lbl: HTMLElement | null = lbls && lbls.length > 0 ? (lbls[0] as HTMLElement) : null;
+                  if (!lbl && rawEl.id) {
+                    try {
+                      lbl = doc.querySelector(`label[for="${CSS.escape(rawEl.id)}"]`) as HTMLElement | null;
+                    } catch {}
+                  }
+                  if (lbl && lbl.getBoundingClientRect) {
+                    const lr = lbl.getBoundingClientRect();
+                    const lcs = win.getComputedStyle(lbl);
+                    if (
+                      lr.width >= 6 &&
+                      lr.height >= 6 &&
+                      lcs &&
+                      lcs.display !== 'none' &&
+                      lcs.visibility !== 'hidden' &&
+                      Number(lcs.opacity) > 0 &&
+                      lcs.pointerEvents !== 'none'
+                    ) {
+                      clickTargetEl = lbl;
+                      r = lr;
+                      elCs = lcs;
+                    }
+                  }
+                }
+              }
+
               let isHoverHidden = Boolean(
                 elCs &&
                   (elCs.pointerEvents === 'none' ||
@@ -100,7 +263,7 @@ export async function clickUnsafe(
                     elCs.visibility === 'collapse')
               );
               if (!isHoverHidden) {
-                let ap: HTMLElement | null = rawEl.parentElement;
+                let ap: HTMLElement | null = clickTargetEl.parentElement;
                 for (let d = 0; d < 4 && ap && ap !== doc.body; d++) {
                   const acs = win.getComputedStyle(ap);
                   if (
@@ -116,113 +279,139 @@ export async function clickUnsafe(
                   ap = ap.parentElement;
                 }
               }
-              let r = rawEl.getBoundingClientRect();
+
+              let scrolledIntoView = false;
               if (r.width <= 0 || r.height <= 0 || r.bottom <= 4 || r.top >= docVh - 4 || r.right <= 4 || r.left >= docVw - 4) {
-                rawEl.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior });
-                r = rawEl.getBoundingClientRect();
+                clickTargetEl.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+                scrolledIntoView = true;
+                r = clickTargetEl.getBoundingClientRect();
               }
-              if (r.width <= 0 || r.height <= 0) return { canMouseClick: false, isLinkOrCheck, needsHoverWake: isHoverHidden };
-              const visL = Math.max(0, r.left);
-              const visR = Math.min(docVw, r.right);
-              const visT = Math.max(0, r.top);
-              const visB = Math.min(docVh, r.bottom);
-              if (visR - visL < 2 || visB - visT < 2) return { canMouseClick: false, isLinkOrCheck, needsHoverWake: isHoverHidden };
-              const lcX = Math.max(1, Math.min(docVw - 1, Math.round((visL + visR) / 2)));
-              const lcY = Math.max(1, Math.min(docVh - 1, Math.round((visT + visB) / 2)));
-              const visW = visR - visL;
-              const visH = visB - visT;
-              const probePts: Array<[number, number]> = [
-                [lcX, lcY],
-                [Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.25))), lcY],
-                [Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.75))), lcY],
-                [lcX, Math.max(1, Math.min(docVh - 1, Math.round(visT + visH * 0.25)))],
-                [lcX, Math.max(1, Math.min(docVh - 1, Math.round(visT + visH * 0.75)))],
-              ];
-              const rootNode = rawEl.getRootNode ? (rawEl.getRootNode() as Document | ShadowRoot) : doc;
-              const elArea = Math.max(1, r.width * r.height);
+              if (r.width <= 0 || r.height <= 0) {
+                return { canMouseClick: false, isLinkOrCheck, needsHoverWake: isHoverHidden, hasPopupIntent };
+              }
+              const rootNode = clickTargetEl.getRootNode ? (clickTargetEl.getRootNode() as Document | ShadowRoot) : doc;
               const OVERLAY_SEL =
                 '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [aria-modal="true"], .notion-overlay-container, [data-radix-popper-content-wrapper], [data-floating-ui-portal], .MuiPopover-root, .ant-popover, .tippy-box';
 
-              for (let s = 0; s < probePts.length; s++) {
-                const sx = probePts[s][0];
-                const sy = probePts[s][1];
-                let hit: Element | null = null;
-                try {
-                  hit =
-                    (rootNode && typeof (rootNode as ShadowRoot).elementFromPoint === 'function'
-                      ? (rootNode as ShadowRoot).elementFromPoint(sx, sy)
-                      : null) || doc.elementFromPoint(sx, sy);
-                } catch {}
-                if (!hit) continue;
-                let ok = false;
-                let directMouseHit = false;
-                const hitLabel = hit.tagName === 'LABEL' ? (hit as HTMLLabelElement) : (hit.closest ? (hit.closest('label') as HTMLLabelElement | null) : null);
-                const hitOverlay: Element | null = typeof hit.closest === 'function' ? hit.closest(OVERLAY_SEL) : null;
-                if (hit === rawEl || rawEl.contains(hit)) {
-                  ok = true;
-                  directMouseHit = true;
-                } else if (hitLabel && (hitLabel.control === rawEl || (rawEl.id && hitLabel.getAttribute('for') === rawEl.id))) {
-                  ok = true;
-                  directMouseHit = true;
-                } else if (hit.contains(rawEl)) {
-                  if (isHoverHidden) {
-                    ok = true;
-                  } else if (!hitOverlay || hitOverlay.contains(rawEl)) {
-                    const hr = hit.getBoundingClientRect();
-                    ok =
-                      (hr.width * hr.height <= elArea * 2.4 && hr.width <= r.width * 1.8 + 20 && hr.height <= r.height * 1.8 + 20) ||
-                      (hr.height <= 90 && hr.width <= 520);
-                  }
-                } else if (rawEl.parentElement && rawEl.parentElement.contains(hit)) {
-                  if (isHoverHidden) {
-                    ok = true;
-                  } else if (!hitOverlay || hitOverlay.contains(rawEl)) {
-                    const pr = rawEl.parentElement.getBoundingClientRect();
-                    ok =
-                      (pr.width <= r.width * 1.8 + 20 && pr.height <= r.height * 1.8 + 20) ||
-                      (pr.height <= 90 && pr.width <= 520);
-                  }
-                } else if (isHoverHidden) {
-                  if (!hitOverlay || hitOverlay.contains(rawEl)) {
-                    let anc: HTMLElement | null = rawEl.parentElement;
-                    for (let up = 0; up < 4 && anc && anc !== doc.body && anc !== doc.documentElement; up++) {
-                      if (anc.contains(hit)) {
-                        const ar = anc.getBoundingClientRect();
-                        if (ar.height <= 260 && ar.width <= docVw * 0.96) {
-                          ok = true;
-                        }
-                        break;
-                      }
-                      anc = anc.parentElement;
+              const fn: any = {};
+              fn.probeRect = (rect: DOMRect) => {
+                const visL = Math.max(0, rect.left);
+                const visR = Math.min(docVw, rect.right);
+                const visT = Math.max(0, rect.top);
+                const visB = Math.min(docVh, rect.bottom);
+                if (visR - visL < 2 || visB - visT < 2) return null;
+                const lcX = Math.max(1, Math.min(docVw - 1, Math.round((visL + visR) / 2)));
+                const lcY = Math.max(1, Math.min(docVh - 1, Math.round((visT + visB) / 2)));
+                const visW = visR - visL;
+                const visH = visB - visT;
+                const probePts: Array<[number, number]> = [
+                  [lcX, lcY],
+                  [Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.25))), lcY],
+                  [Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.75))), lcY],
+                  [lcX, Math.max(1, Math.min(docVh - 1, Math.round(visT + visH * 0.25)))],
+                  [lcX, Math.max(1, Math.min(docVh - 1, Math.round(visT + visH * 0.75)))],
+                ];
+                if (rect.width > 100 && typeof clickTargetEl.getClientRects === 'function') {
+                  const crs = clickTargetEl.getClientRects();
+                  if (crs.length > 1) {
+                    const fr = crs[0];
+                    if (fr.width >= 6 && fr.height >= 6 && fr.bottom > 2 && fr.top < docVh - 2) {
+                      probePts.push([
+                        Math.max(1, Math.min(docVw - 1, Math.round(fr.left + fr.width / 2))),
+                        Math.max(1, Math.min(docVh - 1, Math.round(fr.top + fr.height / 2))),
+                      ]);
                     }
                   }
                 }
-                const hasPopupIntent = Boolean(
-                  rawEl.getAttribute('aria-haspopup') ||
-                    rawEl.getAttribute('aria-controls') ||
-                    rawEl.getAttribute('aria-expanded') !== null ||
-                    rawEl.getAttribute('role') === 'combobox' ||
-                    rawEl.getAttribute('role') === 'menuitem' ||
-                    tag === 'SELECT'
-                );
+                const elArea = Math.max(1, rect.width * rect.height);
+                let lastHit: Element | null = null;
+                for (let s = 0; s < probePts.length; s++) {
+                  const sx = probePts[s][0];
+                  const sy = probePts[s][1];
+                  let hit: Element | null = null;
+                  try {
+                    hit =
+                      (rootNode && typeof (rootNode as ShadowRoot).elementFromPoint === 'function'
+                        ? (rootNode as ShadowRoot).elementFromPoint(sx, sy)
+                        : null) || doc.elementFromPoint(sx, sy);
+                  } catch {}
+                  if (!hit) continue;
+                  lastHit = hit;
+                  let ok = false;
+                  let directMouseHit = false;
+                  const hitLabel = hit.tagName === 'LABEL' ? (hit as HTMLLabelElement) : (hit.closest ? (hit.closest('label') as HTMLLabelElement | null) : null);
+                  const hitOverlay: Element | null = typeof hit.closest === 'function' ? hit.closest(OVERLAY_SEL) : null;
+                  if (hit === clickTargetEl || clickTargetEl.contains(hit) || hit === rawEl || rawEl.contains(hit)) {
+                    ok = true;
+                    directMouseHit = true;
+                  } else if (hitLabel && (hitLabel.control === rawEl || (rawEl.id && hitLabel.getAttribute('for') === rawEl.id))) {
+                    ok = true;
+                    directMouseHit = true;
+                  } else if (isHoverHidden) {
+                    if (hit.contains(clickTargetEl) || hit.contains(rawEl)) {
+                      ok = true;
+                    } else if (clickTargetEl.parentElement && clickTargetEl.parentElement.contains(hit)) {
+                      ok = true;
+                    } else if (!hitOverlay || hitOverlay.contains(clickTargetEl)) {
+                      let anc: HTMLElement | null = clickTargetEl.parentElement;
+                      for (let up = 0; up < 4 && anc && anc !== doc.body && anc !== doc.documentElement; up++) {
+                        if (anc.contains(hit)) {
+                          const ar = anc.getBoundingClientRect();
+                          if (ar.height <= 260 && ar.width <= docVw * 0.96) {
+                            ok = true;
+                          }
+                          break;
+                        }
+                        anc = anc.parentElement;
+                      }
+                    }
+                  }
+                  if (ok) {
+                    const vx = Math.max(1, Math.min(maxVw - 1, Math.round(sx + frameOffX)));
+                    const vy = Math.max(1, Math.min(maxVh - 1, Math.round(sy + frameOffY)));
+                    return { hit: true as const, vx, vy, directMouseHit, lastHit };
+                  }
+                }
+                return { hit: false as const, lastHit };
+              };
 
-                if (ok) {
-                  const vx = Math.max(1, Math.min(1279, Math.round(sx + frameOffX)));
-                  const vy = Math.max(1, Math.min(799, Math.round(sy + frameOffY)));
-                  return {
-                    canMouseClick: true,
-                    cx: vx,
-                    cy: vy,
-                    isLinkOrCheck,
-                    needsHoverWake: isHoverHidden,
-                    directMouseHit,
-                    hasPopupIntent,
-                  };
+              let res = fn.probeRect(r);
+              if (res && !res.hit && !scrolledIntoView && !isHoverHidden) {
+                const lh = res.lastHit as HTMLElement | null;
+                let blockedByChrome = Boolean(lh && lh.closest && lh.closest('header, nav'));
+                if (!blockedByChrome && lh) {
+                  let p: HTMLElement | null = lh;
+                  for (let k = 0; k < 4 && p && p !== doc.body; k++) {
+                    const pcs = win.getComputedStyle(p);
+                    if (pcs && (pcs.position === 'fixed' || pcs.position === 'sticky')) {
+                      blockedByChrome = true;
+                      break;
+                    }
+                    p = p.parentElement;
+                  }
+                }
+                const nearEdge = r.top < 150 || r.bottom > docVh - 100 || r.left < 60 || r.right > docVw - 60;
+                if (nearEdge || blockedByChrome) {
+                  clickTargetEl.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+                  r = clickTargetEl.getBoundingClientRect();
+                  res = fn.probeRect(r);
                 }
               }
-              return { canMouseClick: false, isLinkOrCheck, needsHoverWake: isHoverHidden, hasPopupIntent: Boolean(rawEl.getAttribute('aria-haspopup') || rawEl.getAttribute('aria-controls') || rawEl.getAttribute('aria-expanded') !== null || tag === 'SELECT') };
+
+              if (res && res.hit) {
+                return {
+                  canMouseClick: true,
+                  cx: res.vx,
+                  cy: res.vy,
+                  isLinkOrCheck,
+                  needsHoverWake: isHoverHidden,
+                  directMouseHit: res.directMouseHit,
+                  hasPopupIntent,
+                };
+              }
+              return { canMouseClick: false, isLinkOrCheck, needsHoverWake: isHoverHidden, hasPopupIntent };
             },
-            { rKey: refKey, frameOffX: offX, frameOffY: offY }
+            { rKey: refKey, frameOffX: offX, frameOffY: offY, maxVw: vp.width, maxVh: vp.height }
           )
           .catch(() => ({ stale: true, canMouseClick: false }));
 
@@ -262,13 +451,15 @@ export async function clickUnsafe(
               };
             }
           }
-          await page.mouse.move(axEntry.fallbackPoint.x, axEntry.fallbackPoint.y, { steps: 1 }).catch(() => {});
-          await page.mouse.down().catch(() => {});
-          await new Promise((r) => setTimeout(r, 20));
-          await page.mouse.up().catch(() => {});
-          clicked = true;
-          changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, 240, undefined, true);
-          await waitConditionSpecificOverlaySettle(runtime, page, preUrl, axEntry.frame, 400);
+          const fbDomSig = await ensurePreDomSig();
+          const fbOk = await dispatchSafeMouseClick(page, axEntry.fallbackPoint.x, axEntry.fallbackPoint.y, `stale:${selector}`);
+          clicked = fbOk;
+          changed = fbOk
+            ? await waitFastSettle(runtime, page, preUrl, initialPagesCount, fbDomSig, 240, undefined, true)
+            : false;
+          if (fbOk) {
+            await waitConditionSpecificOverlaySettle(runtime, page, preUrl, axEntry.frame, 400);
+          }
         } else if (!hitCheck.stale) {
           if (hitCheck.canMouseClick && isChildFrame && typeof hitCheck.cx === 'number' && typeof hitCheck.cy === 'number') {
             const topIframeClear = await page
@@ -288,12 +479,12 @@ export async function clickUnsafe(
           }
 
           let usedMouse = false;
-          let clickSettleSig = preDomSig;
+          let clickSettleSig = '';
           if (hitCheck.canMouseClick && typeof hitCheck.cx === 'number' && typeof hitCheck.cy === 'number') {
-            await page.mouse.move(hitCheck.cx, hitCheck.cy, { steps: hitCheck.needsHoverWake ? 2 : 1 }).catch(() => {});
             let canProceedPointer = true;
             if (hitCheck.needsHoverWake) {
-              await new Promise((r) => setTimeout(r, 40));
+              await page.mouse.move(hitCheck.cx, hitCheck.cy, { steps: 2 }).catch(() => {});
+              await timeExecSettle(() => new Promise((r) => setTimeout(r, 40)));
               canProceedPointer = await axEntry.frame
                 .evaluate((rKey: string) => {
                   const t = (window as any).__aiRefs?.get(rKey) as HTMLElement | undefined;
@@ -304,38 +495,27 @@ export async function clickUnsafe(
                 .catch(() => false);
             }
             if (canProceedPointer) {
-              // Re-baseline DOM epoch after mouse.move so hover-highlight class changes don't make waitFastSettle skip waiting for async click effects
+              // Capture baseline DOM epoch before clicking (after any hover wake) so hover highlights do not prematurely end waitFastSettle
               if (page.url() === preUrl && !hasRecentDocNavigation(runtime.pageInFlightRequests, page, 1200)) {
                 const postMoveSig = await readQuickDomSig(page, axEntry.frame, true);
                 if (postMoveSig && postMoveSig !== '__NAV__') clickSettleSig = postMoveSig;
               }
-              await page.mouse.down().catch(() => {});
-              await new Promise((r) => setTimeout(r, 25));
-              await page.mouse.up().catch(() => {});
-              usedMouse = true;
-              clicked = true;
+              const mouseOk = await dispatchSafeMouseClick(page, hitCheck.cx, hitCheck.cy, selector);
+              if (mouseOk) {
+                usedMouse = true;
+                clicked = true;
+              } else {
+                await triggerDomClickOnFrame(axEntry.frame, refKey);
+                clicked = true;
+              }
             } else {
-              await axEntry.frame
-                .evaluate((rKey: string) => {
-                  const t = (window as any).__aiRefs?.get(rKey) as HTMLElement | undefined;
-                  if (t) {
-                    if (typeof t.focus === 'function') t.focus();
-                    if (typeof t.click === 'function') t.click();
-                  }
-                }, refKey)
-                .catch(() => {});
+              clickSettleSig = await ensurePreDomSig();
+              await triggerDomClickOnFrame(axEntry.frame, refKey);
               clicked = true;
             }
           } else {
-            await axEntry.frame
-              .evaluate((rKey: string) => {
-                const t = (window as any).__aiRefs?.get(rKey) as HTMLElement | undefined;
-                if (t) {
-                  if (typeof t.focus === 'function') t.focus();
-                  if (typeof t.click === 'function') t.click();
-                }
-              }, refKey)
-              .catch(() => {});
+            clickSettleSig = await ensurePreDomSig();
+            await triggerDomClickOnFrame(axEntry.frame, refKey);
             clicked = true;
           }
 
@@ -400,20 +580,11 @@ export async function clickUnsafe(
               !alreadyExpandedPopup &&
               !isCanvasTarget &&
               usedMouse &&
-              !hitCheck.isLinkOrCheck &&
-              !hitCheck.directMouseHit &&
+              (!hitCheck.directMouseHit || (!hitCheck.isLinkOrCheck && !hitCheck.hasPopupIntent)) &&
               !hasRecentDocNavigation(runtime.pageInFlightRequests, page, 1500)
             ) {
-              await axEntry.frame
-                .evaluate((rKey: string) => {
-                  const t = (window as any).__aiRefs?.get(rKey) as HTMLElement | undefined;
-                  if (t) {
-                    if (typeof t.focus === 'function') t.focus();
-                    if (typeof t.click === 'function') t.click();
-                  }
-                }, refKey)
-                .catch(() => {});
-              changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, clickSettleSig, 120, axEntry.frame, true);
+              await triggerDomClickOnFrame(axEntry.frame, refKey);
+              changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, clickSettleSig, 150, axEntry.frame, true);
               if (changed || hitCheck.hasPopupIntent) {
                 const overlaySettle = await waitConditionSpecificOverlaySettle(runtime, page, preUrl, axEntry.frame, 380);
                 if (overlaySettle.settledOverlay) changed = true;
@@ -423,78 +594,141 @@ export async function clickUnsafe(
         }
       } else if (axEntry.backendDOMNodeId) {
         const { cdp, box, objectId } = await resolveCdpTarget(runtime, page, axEntry.backendDOMNodeId);
-        const offX = axEntry.frameOffX ?? 0;
-        const offY = axEntry.frameOffY ?? 0;
+        let offX = axEntry.frameOffX ?? 0;
+        let offY = axEntry.frameOffY ?? 0;
+        if (axEntry.frame && axEntry.frame !== page.mainFrame()) {
+          try {
+            const fEl = await axEntry.frame.frameElement();
+            const fBox = await fEl.boundingBox();
+            if (fBox) {
+              offX = fBox.x;
+              offY = fBox.y;
+            }
+          } catch {}
+        }
 
+        const cdpPreDomSig = await ensurePreDomSig();
         // Tight multi-point hit-test & viewport check before firing pointer events
-        let hitCheck: { canMouseClick: boolean; cx?: number; cy?: number; inIframe?: boolean } = {
+        let hitCheck: { canMouseClick: boolean; cx?: number; cy?: number; inIframe?: boolean; isLinkOrCheck?: boolean } = {
           canMouseClick: false,
         };
         if (objectId) {
           try {
             const evalHit = await cdp.send('Runtime.callFunctionOn', {
               objectId,
-              arguments: [{ value: offX }, { value: offY }],
-              functionDeclaration: `function(frameOffX, frameOffY) {
+              arguments: [{ value: offX }, { value: offY }, { value: vp.width }, { value: vp.height }],
+              functionDeclaration: `function(frameOffX, frameOffY, maxVw, maxVh) {
                 const rawEl = this.nodeType === 3 ? this.parentElement : this;
                 if (!rawEl || typeof rawEl.getBoundingClientRect !== 'function') return { canMouseClick: false };
                 const doc = rawEl.ownerDocument || document;
                 const win = doc.defaultView || window;
-                const docVw = win.innerWidth || 1280;
-                const docVh = win.innerHeight || 800;
+                const docVw = win.innerWidth || maxVw || 1280;
+                const docVh = win.innerHeight || maxVh || 800;
                 const inIframe = doc !== document;
+                const tag = rawEl.tagName;
+                const inpTp = tag === 'INPUT' ? String(rawEl.type || '').toLowerCase() : '';
+                const roleAttr = (rawEl.getAttribute && rawEl.getAttribute('role') || '').toLowerCase();
+                const isLinkOrCheck =
+                  (tag === 'A' && rawEl.hasAttribute('href')) ||
+                  (tag === 'INPUT' && (inpTp === 'checkbox' || inpTp === 'radio')) ||
+                  roleAttr === 'checkbox' ||
+                  roleAttr === 'radio' ||
+                  roleAttr === 'switch';
+                let clickTargetEl = rawEl;
                 let r = rawEl.getBoundingClientRect();
+                if (tag === 'INPUT' && (inpTp === 'checkbox' || inpTp === 'radio')) {
+                  const initialCs = win.getComputedStyle(rawEl);
+                  if (r.width < 4 || r.height < 4 || (initialCs && (Number(initialCs.opacity) <= 0 || initialCs.pointerEvents === 'none' || initialCs.visibility === 'hidden'))) {
+                    const lbls = rawEl.labels;
+                    let lbl = lbls && lbls.length > 0 ? lbls[0] : null;
+                    if (!lbl && rawEl.id) {
+                      try { lbl = doc.querySelector('label[for="' + CSS.escape(rawEl.id) + '"]'); } catch {}
+                    }
+                    if (lbl && lbl.getBoundingClientRect) {
+                      const lr = lbl.getBoundingClientRect();
+                      const lcs = win.getComputedStyle(lbl);
+                      if (lr.width >= 6 && lr.height >= 6 && lcs && lcs.display !== 'none' && lcs.visibility !== 'hidden' && Number(lcs.opacity) > 0 && lcs.pointerEvents !== 'none') {
+                        clickTargetEl = lbl;
+                        r = lr;
+                      }
+                    }
+                  }
+                }
+                let scrolledIntoView = false;
                 if (r.width <= 0 || r.height <= 0 || r.bottom <= 4 || r.top >= docVh - 4 || r.right <= 4 || r.left >= docVw - 4) {
-                  rawEl.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior });
-                  r = rawEl.getBoundingClientRect();
+                  clickTargetEl.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+                  scrolledIntoView = true;
+                  r = clickTargetEl.getBoundingClientRect();
                 }
-                if (r.width <= 0 || r.height <= 0) return { canMouseClick: false, inIframe };
-                const visL = Math.max(0, r.left);
-                const visR = Math.min(docVw, r.right);
-                const visT = Math.max(0, r.top);
-                const visB = Math.min(docVh, r.bottom);
-                if (visR - visL < 2 || visB - visT < 2) return { canMouseClick: false, inIframe };
-                const lcX = Math.max(1, Math.min(docVw - 1, Math.round((visL + visR) / 2)));
-                const lcY = Math.max(1, Math.min(docVh - 1, Math.round((visT + visB) / 2)));
-                const visW = visR - visL;
-                const sampleXs = [
-                  lcX,
-                  Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.25))),
-                  Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.75))),
-                ];
-                const rootNode = rawEl.getRootNode ? rawEl.getRootNode() : doc;
-                const elArea = Math.max(1, r.width * r.height);
-
-                for (let s = 0; s < sampleXs.length; s++) {
-                  const sx = sampleXs[s];
-                  const sy = lcY;
-                  let hit = null;
-                  try {
-                    hit =
-                      (rootNode && typeof rootNode.elementFromPoint === 'function' ? rootNode.elementFromPoint(sx, sy) : null) ||
-                      doc.elementFromPoint(sx, sy);
-                  } catch {}
-                  if (!hit) continue;
-                  let ok = false;
-                  const hitLabel = hit.tagName === 'LABEL' ? hit : (hit.closest ? hit.closest('label') : null);
-                  if (hit === rawEl || rawEl.contains(hit)) {
-                    ok = true;
-                  } else if (hitLabel && (hitLabel.control === rawEl || (rawEl.id && hitLabel.getAttribute('for') === rawEl.id))) {
-                    ok = true;
-                  } else if (hit.contains(rawEl)) {
-                    const hr = hit.getBoundingClientRect();
-                    ok = hr.width * hr.height <= elArea * 2.4 && hr.width <= r.width * 1.8 + 20 && hr.height <= r.height * 1.8 + 20;
-                  } else if (rawEl.parentElement && rawEl.parentElement.contains(hit)) {
-                    const pr = rawEl.parentElement.getBoundingClientRect();
-                    ok = pr.width <= r.width * 1.8 + 20 && pr.height <= r.height * 1.8 + 20;
+                if (r.width <= 0 || r.height <= 0) return { canMouseClick: false, inIframe, isLinkOrCheck };
+                const rootNode = clickTargetEl.getRootNode ? clickTargetEl.getRootNode() : doc;
+                const probeRect = function(rect) {
+                  const visL = Math.max(0, rect.left);
+                  const visR = Math.min(docVw, rect.right);
+                  const visT = Math.max(0, rect.top);
+                  const visB = Math.min(docVh, rect.bottom);
+                  if (visR - visL < 2 || visB - visT < 2) return null;
+                  const lcX = Math.max(1, Math.min(docVw - 1, Math.round((visL + visR) / 2)));
+                  const lcY = Math.max(1, Math.min(docVh - 1, Math.round((visT + visB) / 2)));
+                  const visW = visR - visL;
+                  const sampleXs = [
+                    lcX,
+                    Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.25))),
+                    Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.75))),
+                  ];
+                  const elArea = Math.max(1, rect.width * rect.height);
+                  let lastHit = null;
+                  for (let s = 0; s < sampleXs.length; s++) {
+                    const sx = sampleXs[s];
+                    const sy = lcY;
+                    let hit = null;
+                    try {
+                      hit =
+                        (rootNode && typeof rootNode.elementFromPoint === 'function' ? rootNode.elementFromPoint(sx, sy) : null) ||
+                        doc.elementFromPoint(sx, sy);
+                    } catch {}
+                    if (!hit) continue;
+                    lastHit = hit;
+                    let ok = false;
+                    const hitLabel = hit.tagName === 'LABEL' ? hit : (hit.closest ? hit.closest('label') : null);
+                    if (hit === clickTargetEl || clickTargetEl.contains(hit) || hit === rawEl || rawEl.contains(hit)) {
+                      ok = true;
+                    } else if (hitLabel && (hitLabel.control === rawEl || (rawEl.id && hitLabel.getAttribute('for') === rawEl.id))) {
+                      ok = true;
+                    }
+                    if (ok) {
+                      const vx = Math.max(1, Math.min(maxVw - 1, Math.round(sx + frameOffX)));
+                      const vy = Math.max(1, Math.min(maxVh - 1, Math.round(sy + frameOffY)));
+                      return { hit: true, vx, vy, lastHit };
+                    }
                   }
-                  if (ok) {
-                    const vx = Math.max(1, Math.min(1279, Math.round(sx + frameOffX)));
-                    const vy = Math.max(1, Math.min(799, Math.round(sy + frameOffY)));
-                    return { canMouseClick: true, cx: vx, cy: vy, inIframe };
+                  return { hit: false, lastHit };
+                };
+                let res = probeRect(r);
+                if (res && !res.hit && !scrolledIntoView) {
+                  const lh = res.lastHit;
+                  let blockedByChrome = Boolean(lh && lh.closest && lh.closest('header, nav'));
+                  if (!blockedByChrome && lh) {
+                    let p = lh;
+                    for (let k = 0; k < 4 && p && p !== doc.body; k++) {
+                      const pcs = win.getComputedStyle(p);
+                      if (pcs && (pcs.position === 'fixed' || pcs.position === 'sticky')) {
+                        blockedByChrome = true;
+                        break;
+                      }
+                      p = p.parentElement;
+                    }
+                  }
+                  if (blockedByChrome || r.top < 150 || r.bottom > docVh - 100) {
+                    clickTargetEl.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+                    r = clickTargetEl.getBoundingClientRect();
+                    res = probeRect(r);
                   }
                 }
-                return { canMouseClick: false, inIframe };
+                if (res && res.hit) {
+                  return { canMouseClick: true, cx: res.vx, cy: res.vy, inIframe, isLinkOrCheck };
+                }
+                return { canMouseClick: false, inIframe, isLinkOrCheck };
               }`,
               returnByValue: true,
             });
@@ -522,37 +756,76 @@ export async function clickUnsafe(
           }
         }
 
+        const cdpDomActivateFn = `function() {
+          let raw = this.nodeType === 3 ? this.parentElement : this;
+          if (!raw) return;
+          const doc = raw.ownerDocument || document;
+          const win = doc.defaultView || window;
+          if (raw.tagName === 'INPUT') {
+            const tp = String(raw.type || '').toLowerCase();
+            if (tp === 'checkbox' || tp === 'radio') {
+              const r0 = raw.getBoundingClientRect ? raw.getBoundingClientRect() : { width: 0, height: 0 };
+              const cs0 = win.getComputedStyle(raw);
+              if (r0.width < 2 || r0.height < 2 || (cs0 && (cs0.pointerEvents === 'none' || Number(cs0.opacity) <= 0))) {
+                const lbls = raw.labels;
+                let lbl = lbls && lbls.length > 0 ? lbls[0] : null;
+                if (!lbl && raw.id) { try { lbl = doc.querySelector('label[for="' + CSS.escape(raw.id) + '"]'); } catch (e) {} }
+                if (lbl && lbl.getBoundingClientRect) {
+                  const lr = lbl.getBoundingClientRect();
+                  if (lr.width >= 4 && lr.height >= 4) raw = lbl;
+                }
+              }
+            }
+          }
+          const t = typeof raw.click === 'function' ? raw : ((raw.closest && raw.closest('button, a, [role="button"], [role="menuitem"], [role="option"], [role="tab"], [onclick], label, input, summary')) || raw);
+          if (typeof t.focus === 'function') { try { t.focus(); } catch (e) {} }
+          const r = t.getBoundingClientRect ? t.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+          const cx = Math.round(r.left + r.width / 2);
+          const cy = Math.round(r.top + r.height / 2);
+          try {
+            if (typeof win.PointerEvent === 'function') t.dispatchEvent(new win.PointerEvent('pointerdown', { bubbles: true, cancelable: true, composed: true, view: win, clientX: cx, clientY: cy, pointerId: 1, isPrimary: true, pointerType: 'mouse' }));
+            t.dispatchEvent(new win.MouseEvent('mousedown', { bubbles: true, cancelable: true, composed: true, view: win, clientX: cx, clientY: cy }));
+            if (typeof win.PointerEvent === 'function') t.dispatchEvent(new win.PointerEvent('pointerup', { bubbles: true, cancelable: true, composed: true, view: win, clientX: cx, clientY: cy, pointerId: 1, isPrimary: true, pointerType: 'mouse' }));
+            t.dispatchEvent(new win.MouseEvent('mouseup', { bubbles: true, cancelable: true, composed: true, view: win, clientX: cx, clientY: cy }));
+          } catch (e) {}
+          if (typeof t.click === 'function') t.click();
+          else { try { t.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: win, clientX: cx, clientY: cy })); } catch (e) {} }
+        }`;
+
         let usedMouse = false;
         if (hitCheck.canMouseClick && typeof hitCheck.cx === 'number' && typeof hitCheck.cy === 'number') {
-          await page.mouse.move(hitCheck.cx, hitCheck.cy, { steps: 2 }).catch(() => {});
-          await page.mouse.down().catch(() => {});
-          await new Promise((r) => setTimeout(r, 25));
-          await page.mouse.up().catch(() => {});
-          usedMouse = true;
-          clicked = true;
+          const mouseOk = await dispatchSafeMouseClick(page, hitCheck.cx, hitCheck.cy, `cdp:${selector}`);
+          if (mouseOk) {
+            usedMouse = true;
+            clicked = true;
+          } else if (objectId) {
+            await cdp
+              .send('Runtime.callFunctionOn', {
+                objectId,
+                functionDeclaration: cdpDomActivateFn,
+              })
+              .catch(() => {});
+            clicked = true;
+          }
         } else if (objectId) {
           // Element is covered by an overlay/sticky header or occluded -> trigger real DOM focus+click directly on exact target node
           await cdp
             .send('Runtime.callFunctionOn', {
               objectId,
-              functionDeclaration:
-                'function() { const t = this.nodeType === 3 ? this.parentElement : this; if (t) { if (typeof t.focus === "function") t.focus(); if (typeof t.click === "function") t.click(); } }',
+              functionDeclaration: cdpDomActivateFn,
             })
             .catch(() => {});
           clicked = true;
         } else if (box && offX === 0 && offY === 0) {
-          const clickX = Math.max(1, Math.min(1279, Math.round(box.x + box.width / 2)));
-          const clickY = Math.max(1, Math.min(799, Math.round(box.y + box.height / 2)));
-          await page.mouse.move(clickX, clickY, { steps: 2 }).catch(() => {});
-          await page.mouse.down().catch(() => {});
-          await new Promise((r) => setTimeout(r, 25));
-          await page.mouse.up().catch(() => {});
-          usedMouse = true;
-          clicked = true;
+          const clickX = Math.max(1, Math.min(vp.width - 1, Math.round(box.x + box.width / 2)));
+          const clickY = Math.max(1, Math.min(vp.height - 1, Math.round(box.y + box.height / 2)));
+          const mouseOk = await dispatchSafeMouseClick(page, clickX, clickY, `cdp-box:${selector}`);
+          usedMouse = mouseOk;
+          clicked = mouseOk;
         }
 
         if (clicked) {
-          changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, 220);
+          changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, cdpPreDomSig, 220);
           await waitConditionSpecificOverlaySettle(runtime, page, preUrl, axEntry.frame, 380);
 
           // Check if focus landed cleanly on the target (or inside its control/shadow/iframe)
@@ -585,15 +858,14 @@ export async function clickUnsafe(
           }
 
           // Instant auto-recovery if pointer click produced zero DOM/URL/tab/focus effect on non-canvas node
-          if (!changed && !isCanvasTarget && usedMouse && objectId) {
+          if (!changed && !isCanvasTarget && !hitCheck.isLinkOrCheck && usedMouse && objectId) {
             await cdp
               .send('Runtime.callFunctionOn', {
                 objectId,
-                functionDeclaration:
-                  'function() { const t = this.nodeType === 3 ? this.parentElement : this; if (t) { if (typeof t.focus === "function") t.focus(); if (typeof t.click === "function") t.click(); } }',
+                functionDeclaration: cdpDomActivateFn,
               })
               .catch(() => {});
-            changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, 180);
+            changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, cdpPreDomSig, 180);
           }
         }
       } else if (axEntry.fallbackPoint) {
@@ -609,50 +881,122 @@ export async function clickUnsafe(
             };
           }
         }
-        await page.mouse.move(axEntry.fallbackPoint.x, axEntry.fallbackPoint.y, { steps: 2 }).catch(() => {});
-        await page.mouse.down().catch(() => {});
-        await new Promise((r) => setTimeout(r, 25));
-        await page.mouse.up().catch(() => {});
-        clicked = true;
-        changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, 220);
+        const fbPreSig = await ensurePreDomSig();
+        const fbOk = await dispatchSafeMouseClick(page, axEntry.fallbackPoint.x, axEntry.fallbackPoint.y, `fallback:${selector}`);
+        clicked = fbOk;
+        changed = fbOk ? await waitFastSettle(runtime, page, preUrl, initialPagesCount, fbPreSig, 220) : false;
       }
     } else {
+      const cssPreDomSig = await ensurePreDomSig();
+      const isSelectorSyntax = /^[.#\[]|^(?:xpath|css|text|role)=|>>/.test(selector);
       let el = await page.$(selector).catch(() => null);
-      if (!el && !selector.startsWith('[') && !selector.startsWith('.') && !selector.startsWith('#')) {
-        el = await page.$(`button:has-text("${selector}"), a:has-text("${selector}")`).catch(() => null);
+      let frameOff = { x: 0, y: 0 };
+      if (!el && !isSelectorSyntax) {
+        const qLit = JSON.stringify(selector);
+        const textCss = `button:has-text(${qLit}), a:has-text(${qLit}), [role="button"]:has-text(${qLit}), [role="menuitem"]:has-text(${qLit}), [role="option"]:has-text(${qLit}), [role="tab"]:has-text(${qLit}), input[type="submit"][value*=${qLit}], input[type="button"][value*=${qLit}], summary:has-text(${qLit})`;
+        el = await page.$(textCss).catch(() => null);
+      }
+      if (!el) {
+        for (const frame of page.frames()) {
+          if (frame === page.mainFrame() || frame.isDetached() || isNoisyAdFrameUrl(frame.url())) continue;
+          el = await frame.$(selector).catch(() => null);
+          if (!el && !isSelectorSyntax) {
+            const qLit = JSON.stringify(selector);
+            const textCss = `button:has-text(${qLit}), a:has-text(${qLit}), [role="button"]:has-text(${qLit}), [role="menuitem"]:has-text(${qLit}), [role="option"]:has-text(${qLit}), [role="tab"]:has-text(${qLit}), summary:has-text(${qLit})`;
+            el = await frame.$(textCss).catch(() => null);
+          }
+          if (el) {
+            try {
+              const fEl = await frame.frameElement();
+              const fb = await fEl.boundingBox();
+              if (fb) frameOff = { x: fb.x, y: fb.y };
+            } catch {}
+            break;
+          }
+        }
       }
 
       if (el) {
+        const elMeta = await el
+          .evaluate((e: any) => {
+            const tag = e.tagName ? e.tagName.toLowerCase() : '';
+            const inpTp = tag === 'input' ? String(e.type || '').toLowerCase() : '';
+            const roleAttr = (e.getAttribute?.('role') || '').toLowerCase();
+            const isLinkOrCheck =
+              (tag === 'a' && e.hasAttribute?.('href')) ||
+              (tag === 'input' && (inpTp === 'checkbox' || inpTp === 'radio')) ||
+              roleAttr === 'checkbox' ||
+              roleAttr === 'radio' ||
+              roleAttr === 'switch';
+            return { isLinkOrCheck };
+          })
+          .catch(() => ({ isLinkOrCheck: false }));
         const box = await el.boundingBox();
-        const inView = Boolean(box && box.y >= 4 && box.y + box.height <= 796 && box.x >= 4 && box.x + box.width <= 1276);
+        const inView = Boolean(box && box.y >= 4 && box.y + box.height <= vp.height - 4 && box.x >= 4 && box.x + box.width <= vp.width - 4);
         if (!inView) {
           await el.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
         }
         const updatedBox = await el.boundingBox();
         if (updatedBox) {
-          const clickX = updatedBox.x + updatedBox.width / 2;
-          const clickY = updatedBox.y + updatedBox.height / 2;
-          await page.mouse.move(clickX, clickY, { steps: 2 }).catch(() => {});
-          await page.mouse.down().catch(() => {});
-          await new Promise((r) => setTimeout(r, 25));
-          await page.mouse.up().catch(() => {});
+          const clickX = Math.max(1, Math.min(vp.width - 1, Math.round(updatedBox.x + updatedBox.width / 2 + frameOff.x)));
+          const clickY = Math.max(1, Math.min(vp.height - 1, Math.round(updatedBox.y + updatedBox.height / 2 + frameOff.y)));
+          const mouseOk = await dispatchSafeMouseClick(page, clickX, clickY, `css:${selector}`);
+          if (!mouseOk) {
+            await el.evaluate((e: any) => {
+              const doc = e.ownerDocument || document;
+              const win = doc.defaultView || window;
+              const t = typeof e.click === 'function' ? e : ((e.closest && e.closest('button, a, [role="button"], [role="menuitem"], [role="option"], [role="tab"], [onclick], label, input, summary')) || e);
+              if (typeof t.focus === 'function') t.focus();
+              if (typeof t.click === 'function') t.click();
+              else t.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: win }));
+            }).catch(() => {});
+          }
         } else {
           await el.click({ timeout: 2000 }).catch(async () => {
-            await el!.evaluate((e: any) => e.click()).catch(() => {});
+            await el!.evaluate((e: any) => {
+              const doc = e.ownerDocument || document;
+              const win = doc.defaultView || window;
+              const t = typeof e.click === 'function' ? e : ((e.closest && e.closest('button, a, [role="button"], [role="menuitem"], [role="option"], [role="tab"], [onclick], label, input, summary')) || e);
+              if (typeof t.focus === 'function') t.focus();
+              try {
+                if (typeof win.PointerEvent === 'function') t.dispatchEvent(new win.PointerEvent('pointerdown', { bubbles: true, cancelable: true, composed: true, view: win, pointerId: 1, isPrimary: true }));
+                t.dispatchEvent(new win.MouseEvent('mousedown', { bubbles: true, cancelable: true, composed: true, view: win }));
+                if (typeof win.PointerEvent === 'function') t.dispatchEvent(new win.PointerEvent('pointerup', { bubbles: true, cancelable: true, composed: true, view: win, pointerId: 1, isPrimary: true }));
+                t.dispatchEvent(new win.MouseEvent('mouseup', { bubbles: true, cancelable: true, composed: true, view: win }));
+              } catch {}
+              if (typeof t.click === 'function') t.click();
+              else t.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: win }));
+            }).catch(() => {});
           });
         }
         clicked = true;
-        changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, 220);
-        if (!changed) {
-          await el.evaluate((e: any) => e.click()).catch(() => {});
-          changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, 180);
+        changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, cssPreDomSig, 220);
+        if (!changed && !elMeta.isLinkOrCheck && !hasRecentDocNavigation(runtime.pageInFlightRequests, page, 1500)) {
+          await el.evaluate((e: any) => {
+            const doc = e.ownerDocument || document;
+            const win = doc.defaultView || window;
+            const t = typeof e.click === 'function' ? e : ((e.closest && e.closest('button, a, [role="button"], [role="menuitem"], [role="option"], [role="tab"], [onclick], label, input, summary')) || e);
+            if (typeof t.focus === 'function') t.focus();
+            try {
+              if (typeof win.PointerEvent === 'function') t.dispatchEvent(new win.PointerEvent('pointerdown', { bubbles: true, cancelable: true, composed: true, view: win, pointerId: 1, isPrimary: true }));
+              t.dispatchEvent(new win.MouseEvent('mousedown', { bubbles: true, cancelable: true, composed: true, view: win }));
+              if (typeof win.PointerEvent === 'function') t.dispatchEvent(new win.PointerEvent('pointerup', { bubbles: true, cancelable: true, composed: true, view: win, pointerId: 1, isPrimary: true }));
+              t.dispatchEvent(new win.MouseEvent('mouseup', { bubbles: true, cancelable: true, composed: true, view: win }));
+            } catch {}
+            if (typeof t.click === 'function') t.click();
+            else t.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: win }));
+          }).catch(() => {});
+          changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, cssPreDomSig, 180);
         }
         await waitConditionSpecificOverlaySettle(runtime, page, preUrl, undefined, 380);
-      } else if (options?.text) {
-        return clickVisualUnsafe(runtime, options.text, undefined, undefined, {
+      } else if (options?.text || !isSelectorSyntax) {
+        const hasFallbackCoords = typeof options?.x === 'number' && typeof options?.y === 'number';
+        return clickVisualUnsafe(runtime, options?.text || selector, options?.x, options?.y, {
           ...options,
-          allowCoordFallback: false,
+          allowCoordFallback: hasFallbackCoords,
         });
+      } else if (typeof options?.x === 'number' && typeof options?.y === 'number') {
+        return clickAtUnsafe(runtime, options.x, options.y, options);
       }
     }
 
@@ -815,15 +1159,12 @@ export async function clickAtUnsafe(
       : null;
     const preCanvasPng = canvasClip ? await captureClipPng(page, canvasClip) : null;
 
-    await page.mouse.move(targetX, targetY, { steps: 1 }).catch(() => {});
-    await page.mouse.down().catch(() => {});
-    await new Promise((r) => setTimeout(r, 20));
-    await page.mouse.up().catch(() => {});
+    const mouseOk = await dispatchSafeMouseClick(page, targetX, targetY, 'clickAt');
 
-    let changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, 140);
+    let changed = mouseOk ? await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, 140) : false;
     let canvasDiffRatio: number | undefined;
     if (canvasClip && preCanvasPng) {
-      if (!changed) await page.waitForTimeout(35).catch(() => {});
+      if (!changed) await timeExecSettle(() => page.waitForTimeout(35).catch(() => {}));
       const postCanvasPng = await captureClipPng(page, canvasClip);
       const diff = computePngPixelDiff(preCanvasPng, postCanvasPng);
       canvasDiffRatio = diff.diffRatio;
@@ -949,6 +1290,7 @@ export async function clickVisualUnsafe(
   }
 
   try {
+    const vp = page.viewportSize() || { width: 1280, height: 800 };
     const initialPagesCount = runtime.context?.pages().length || 1;
     const preUrl = page.url();
     const preDomSig = await readQuickDomSig(page);
@@ -985,15 +1327,15 @@ export async function clickVisualUnsafe(
               try {
                 const fEl = await frame.frameElement();
                 const fBox = await fEl
-                  .evaluate((el) => {
+                  .evaluate((el, dims: { vw: number; vh: number }) => {
                     const elem = el as HTMLElement;
                     if (!elem || elem.closest('[aria-hidden="true"], [inert]')) return null;
                     const cs = window.getComputedStyle(elem);
                     if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0) return null;
                     const r = elem.getBoundingClientRect();
-                    if (r.width < 30 || r.height < 20 || r.bottom <= 4 || r.top >= 796 || r.right <= 4 || r.left >= 1276) return null;
+                    if (r.width < 30 || r.height < 20 || r.bottom <= 4 || r.top >= dims.vh - 4 || r.right <= 4 || r.left >= dims.vw - 4) return null;
                     return { x: r.left, y: r.top };
-                  })
+                  }, { vw: vp.width, vh: vp.height })
                   .catch(() => null);
                 if (!fBox) return [];
                 offX = fBox.x;
@@ -1236,8 +1578,8 @@ export async function clickVisualUnsafe(
                       const roleMatches = cvFn.matchesRole(el, tag, inputType, roleAttr, wantRole);
                       const roleBoost = wantRole ? (roleMatches ? 90 : -85) : 0;
                       const brevityBoost = Math.max(0, 28 - Math.round((normL.length - normQ.length) / 2));
-                      const vx = Math.max(1, Math.min(1279, Math.round(rect.left + ox + rect.width / 2)));
-                      const vy = Math.max(1, Math.min(799, Math.round(rect.top + oy + rect.height / 2)));
+                      const vx = Math.max(1, Math.min(docVw - 1, Math.round(rect.left + ox + rect.width / 2)));
+                      const vy = Math.max(1, Math.min(docVh - 1, Math.round(rect.top + oy + rect.height / 2)));
                       const inViewportBoost = vy >= 0 && vy <= docVh && vx >= 0 && vx <= docVw ? 20 : 0;
                       const dist = typeof hx === 'number' && typeof hy === 'number' ? Math.hypot(vx - hx, vy - hy) : 0;
                       const hasPopupIntent = Boolean(
@@ -1367,20 +1709,23 @@ export async function clickVisualUnsafe(
                 : null) || doc.elementFromPoint(lx, ly);
           } catch {}
 
-          const hr = hit ? hit.getBoundingClientRect() : null;
-          const elArea = Math.max(1, r.width * r.height);
           const directMouseHit = Boolean(hit && (hit === target || target.contains(hit)));
-          const canMouse = Boolean(
-            directMouseHit ||
-              (hit &&
-                hit.contains(target) &&
-                hr &&
-                ((hr.width * hr.height <= elArea * 2.4 && hr.width <= r.width * 1.8 + 20 && hr.height <= r.height * 1.8 + 20) ||
-                  (hr.height <= 90 && hr.width <= 520)))
-          );
+          const hitLabel = hit
+            ? (hit.tagName === 'LABEL' ? (hit as HTMLLabelElement) : (hit.closest ? (hit.closest('label') as HTMLLabelElement | null) : null))
+            : null;
+          const matchesLabel = Boolean(hitLabel && (hitLabel.control === target || (target.id && hitLabel.getAttribute('for') === target.id)));
+          const canMouse = directMouseHit || matchesLabel;
           if (!canMouse) {
-            if (typeof target.focus === 'function') target.focus();
-            if (typeof target.click === 'function') target.click();
+            const actEl = typeof (target as any).click === 'function' ? target : ((target.closest?.('button, a, [role="button"], [role="menuitem"], [role="option"], [role="tab"], [onclick], label, input, summary') as HTMLElement | null) || target);
+            if (typeof actEl.focus === 'function') actEl.focus();
+            try {
+              if (typeof win.PointerEvent === 'function') actEl.dispatchEvent(new win.PointerEvent('pointerdown', { bubbles: true, cancelable: true, composed: true, view: win, clientX: lx, clientY: ly, pointerId: 1, isPrimary: true }));
+              actEl.dispatchEvent(new win.MouseEvent('mousedown', { bubbles: true, cancelable: true, composed: true, view: win, clientX: lx, clientY: ly }));
+              if (typeof win.PointerEvent === 'function') actEl.dispatchEvent(new win.PointerEvent('pointerup', { bubbles: true, cancelable: true, composed: true, view: win, clientX: lx, clientY: ly, pointerId: 1, isPrimary: true }));
+              actEl.dispatchEvent(new win.MouseEvent('mouseup', { bubbles: true, cancelable: true, composed: true, view: win, clientX: lx, clientY: ly }));
+            } catch {}
+            if (typeof actEl.click === 'function') actEl.click();
+            else { try { actEl.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: win, clientX: lx, clientY: ly })); } catch {} }
             return {
               ok: true,
               usedDom: true,
@@ -1424,12 +1769,22 @@ export async function clickVisualUnsafe(
             const refMap = (window as any).__aiVisualRefs as Map<number, HTMLElement> | undefined;
             const target = refMap?.get(idx);
             if (!target) return false;
-            if (typeof target.focus === 'function') target.focus();
-            if (typeof target.click === 'function') {
-              target.click();
+            const doc = target.ownerDocument || document;
+            const win = doc.defaultView || window;
+            const actEl = typeof target.click === 'function' ? target : ((target.closest?.('button, a, [role="button"], [role="menuitem"], [role="option"], [role="tab"], [onclick], label, input, summary') as HTMLElement | null) || target);
+            if (typeof actEl.focus === 'function') actEl.focus();
+            try {
+              if (typeof win.PointerEvent === 'function') actEl.dispatchEvent(new win.PointerEvent('pointerdown', { bubbles: true, cancelable: true, composed: true, view: win, pointerId: 1, isPrimary: true }));
+              actEl.dispatchEvent(new win.MouseEvent('mousedown', { bubbles: true, cancelable: true, composed: true, view: win }));
+              if (typeof win.PointerEvent === 'function') actEl.dispatchEvent(new win.PointerEvent('pointerup', { bubbles: true, cancelable: true, composed: true, view: win, pointerId: 1, isPrimary: true }));
+              actEl.dispatchEvent(new win.MouseEvent('mouseup', { bubbles: true, cancelable: true, composed: true, view: win }));
+            } catch {}
+            if (typeof actEl.click === 'function') {
+              actEl.click();
               return true;
             }
-            return false;
+            actEl.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: win }));
+            return true;
           }, winner.candIndex)
           .catch(() => false);
         execPrep.usedDom = domClicked;
@@ -1438,13 +1793,28 @@ export async function clickVisualUnsafe(
 
     let usedMouse = false;
     if (execPrep.ok && execPrep.canMouse) {
-      const cx = Math.max(1, Math.min(1279, execPrep.inViewX));
-      const cy = Math.max(1, Math.min(799, execPrep.inViewY));
-      await page.mouse.move(cx, cy, { steps: 1 }).catch(() => {});
-      await page.mouse.down().catch(() => {});
-      await new Promise((r) => setTimeout(r, 20));
-      await page.mouse.up().catch(() => {});
-      usedMouse = true;
+      const cx = Math.max(1, Math.min(vp.width - 1, execPrep.inViewX));
+      const cy = Math.max(1, Math.min(vp.height - 1, execPrep.inViewY));
+      usedMouse = await dispatchSafeMouseClick(page, cx, cy, `visual:${query}`);
+      if (!usedMouse) {
+        execPrep.usedDom = await winFrame
+          .evaluate((idx: number) => {
+            const refMap = (window as any).__aiVisualRefs as Map<number, HTMLElement> | undefined;
+            const target = refMap?.get(idx);
+            if (!target || !target.isConnected) return false;
+            const doc = target.ownerDocument || document;
+            const win = doc.defaultView || window;
+            const actEl = typeof target.click === 'function' ? target : ((target.closest?.('button, a, [role="button"], [role="menuitem"], [role="option"], [role="tab"], [onclick], label, input, summary') as HTMLElement | null) || target);
+            if (typeof actEl.focus === 'function') actEl.focus();
+            if (typeof actEl.click === 'function') {
+              actEl.click();
+              return true;
+            }
+            actEl.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: win }));
+            return true;
+          }, winner.candIndex)
+          .catch(() => false);
+      }
     } else if (!execPrep.ok && allowCoordFallback && typeof hintX === 'number' && typeof hintY === 'number') {
       return clickAtUnsafe(runtime, hintX, hintY, options);
     }
@@ -1467,11 +1837,14 @@ export async function clickVisualUnsafe(
       if (alreadyExpandedPopup) changed = true;
     }
 
+    const isToggleOrLinkControl =
+      desiredRole === 'checkbox' || desiredRole === 'radio' || desiredRole === 'switch' || desiredRole === 'link';
     if (
       !changed &&
       !alreadyExpandedPopup &&
+      !isToggleOrLinkControl &&
+      !winner.hasPopupIntent &&
       usedMouse &&
-      !execPrep.directMouseHit &&
       page.url() === preUrl &&
       !hasRecentDocNavigation(runtime.pageInFlightRequests, page, 1500)
     ) {
@@ -1480,17 +1853,28 @@ export async function clickVisualUnsafe(
           const refMap = (window as any).__aiVisualRefs as Map<number, HTMLElement> | undefined;
           const target = refMap?.get(idx);
           if (target && target.isConnected) {
-            if (typeof target.focus === 'function') target.focus();
-            if (typeof target.click === 'function') {
-              target.click();
+            const doc = target.ownerDocument || document;
+            const win = doc.defaultView || window;
+            const actEl = typeof target.click === 'function' ? target : ((target.closest?.('button, a, [role="button"], [role="menuitem"], [role="option"], [role="tab"], [onclick], label, input, summary') as HTMLElement | null) || target);
+            if (typeof actEl.focus === 'function') actEl.focus();
+            try {
+              if (typeof win.PointerEvent === 'function') actEl.dispatchEvent(new win.PointerEvent('pointerdown', { bubbles: true, cancelable: true, composed: true, view: win, pointerId: 1, isPrimary: true }));
+              actEl.dispatchEvent(new win.MouseEvent('mousedown', { bubbles: true, cancelable: true, composed: true, view: win }));
+              if (typeof win.PointerEvent === 'function') actEl.dispatchEvent(new win.PointerEvent('pointerup', { bubbles: true, cancelable: true, composed: true, view: win, pointerId: 1, isPrimary: true }));
+              actEl.dispatchEvent(new win.MouseEvent('mouseup', { bubbles: true, cancelable: true, composed: true, view: win }));
+            } catch {}
+            if (typeof actEl.click === 'function') {
+              actEl.click();
               return true;
             }
+            actEl.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: win }));
+            return true;
           }
           return false;
         }, winner.candIndex)
         .catch(() => false);
       if (didDom) {
-        changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, 120, winFrame, true);
+        changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, 150, winFrame, true);
         if (changed || winner.hasPopupIntent) {
           const overlaySettle = await waitConditionSpecificOverlaySettle(runtime, page, preUrl, winFrame, 380);
           if (overlaySettle.settledOverlay) changed = true;
@@ -1581,7 +1965,7 @@ export function mouseClickCoordinates(
         }
       }, { x: targetX, y: targetY }).catch(() => {});
 
-      await page.waitForTimeout(250).catch(() => {});
+      await timeExecSettle(() => page.waitForTimeout(250).catch(() => {}));
     } catch (e) {
       console.warn('Mouse click error:', e);
     }
@@ -1592,48 +1976,99 @@ export function mouseClickCoordinates(
 export function rightClick(
   runtime: ChromiumRuntime,
   target: string,
-  options?: { skipScreenshot?: boolean }
-): Promise<{ success: boolean; message: string; state: RealBrowserState }> {
+  options?: { skipScreenshot?: boolean; x?: number; y?: number; text?: string }
+): Promise<{ success: boolean; changed?: boolean; message: string; state: RealBrowserState }> {
   return runtime.enqueueBrowserOp(async () => {
     await runtime.init();
     const page = await runtime.getActivePage();
     const stateOpts = { skipScreenshot: options?.skipScreenshot };
+    const vp = page.viewportSize() || { width: 1280, height: 800 };
 
     try {
-      const selector = target.trim();
-      const axId = normalizeTargetId(selector);
-      const axEntry = runtime.axTargetMap.get(axId);
+      const selector = String(target || '').trim();
+      const preDomSig = await readQuickDomSig(page);
+      let rx: number | undefined;
+      let ry: number | undefined;
+      let usedEl: any = null;
 
-      if (axEntry) {
-        const pt = await resolveAxEntryBox(runtime, page, axEntry);
-        const rx = pt ? pt.x + pt.width / 2 : axEntry.fallbackPoint?.x;
-        const ry = pt ? pt.y + pt.height / 2 : axEntry.fallbackPoint?.y;
-        if (typeof rx === 'number' && typeof ry === 'number') {
-          await page.mouse.move(rx, ry, { steps: 3 });
-          await page.mouse.click(rx, ry, { button: 'right' });
-          await page.waitForTimeout(25).catch(() => {});
+      if (selector) {
+        const axId = normalizeTargetId(selector);
+        const axEntry = runtime.axTargetMap.get(axId);
+        if (/^el-\d+$/i.test(axId) && !axEntry) {
           const state = await runtime.getStateUnsafe(stateOpts);
-          return { success: true, message: `Right-clicked ${selector}`, state };
+          return { success: false, message: `Target ${selector} not found in current viewport elements`, state };
         }
-      } else {
-        const el = await page.$(selector);
-        if (el) {
-          await el.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
-          const box = await el.boundingBox();
-          if (box) {
-            await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 3 });
-            await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2, { button: 'right' });
-          } else {
-            await el.click({ button: 'right', timeout: 3000 });
+
+        if (axEntry) {
+          const pt = await resolveAxEntryBox(runtime, page, axEntry);
+          rx = pt && pt.width > 0 ? pt.x + pt.width / 2 : pt ? pt.x : axEntry.fallbackPoint?.x;
+          ry = pt && pt.height > 0 ? pt.y + pt.height / 2 : pt ? pt.y : axEntry.fallbackPoint?.y;
+        } else {
+          let el = await page.$(selector).catch(() => null);
+          let frameOff = { x: 0, y: 0 };
+          if (!el && !selector.startsWith('[') && !selector.startsWith('.') && !selector.startsWith('#')) {
+            el = await page.$(`button:has-text("${selector}"), a:has-text("${selector}"), [role="button"]:has-text("${selector}")`).catch(() => null);
           }
-          await page.waitForTimeout(25).catch(() => {});
-          const state = await runtime.getStateUnsafe(stateOpts);
-          return { success: true, message: `Right-clicked ${selector}`, state };
+          if (!el) {
+            for (const frame of page.frames()) {
+              if (frame === page.mainFrame() || frame.isDetached() || isNoisyAdFrameUrl(frame.url())) continue;
+              el = await frame.$(selector).catch(() => null);
+              if (el) {
+                try {
+                  const fEl = await frame.frameElement();
+                  const fb = await fEl.boundingBox();
+                  if (fb) frameOff = { x: fb.x, y: fb.y };
+                } catch {}
+                break;
+              }
+            }
+          }
+          if (el) {
+            usedEl = el;
+            await el.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+            const box = await el.boundingBox().catch(() => null);
+            if (box) {
+              rx = box.x + box.width / 2 + frameOff.x;
+              ry = box.y + box.height / 2 + frameOff.y;
+            }
+          }
         }
       }
 
+      if ((typeof rx !== 'number' || typeof ry !== 'number') && typeof options?.x === 'number' && typeof options?.y === 'number' && Number.isFinite(options.x) && Number.isFinite(options.y)) {
+        rx = options.x;
+        ry = options.y;
+      }
+
+      if (typeof rx === 'number' && typeof ry === 'number' && Number.isFinite(rx) && Number.isFinite(ry)) {
+        const cx = Math.max(1, Math.min(vp.width - 2, Math.round(rx)));
+        const cy = Math.max(1, Math.min(vp.height - 2, Math.round(ry)));
+        await page.mouse.move(cx, cy, { steps: 3 });
+        await page.mouse.click(cx, cy, { button: 'right' });
+        await timeExecSettle(() => page.waitForTimeout(45).catch(() => {}));
+        const postDomSig = await readQuickDomSig(page);
+        const state = await runtime.getStateUnsafe(stateOpts);
+        return {
+          success: true,
+          changed: postDomSig !== preDomSig,
+          message: `Right-clicked ${selector || `(${cx}, ${cy})`}`,
+          state,
+        };
+      } else if (usedEl) {
+        await usedEl.click({ button: 'right', timeout: 3000 });
+        await timeExecSettle(() => page.waitForTimeout(45).catch(() => {}));
+        const postDomSig = await readQuickDomSig(page);
+        const state = await runtime.getStateUnsafe(stateOpts);
+        return {
+          success: true,
+          changed: postDomSig !== preDomSig,
+          message: `Right-clicked ${selector}`,
+          state,
+        };
+      }
+
       const state = await runtime.getStateUnsafe(stateOpts);
-      return { success: false, message: `Element not found: ${selector}`, state };
+      return { success: false, message: `Element not found: ${selector || options?.text || '(missing)'}`, state };
     } catch (err: any) {
       const state = await runtime.getStateUnsafe(stateOpts);
       return { success: false, message: `Right-click error: ${err.message}`, state };
@@ -1646,7 +2081,7 @@ export function doubleClick(
   target?: string,
   x?: number,
   y?: number,
-  options?: { skipScreenshot?: boolean }
+  options?: { skipScreenshot?: boolean; text?: string }
 ): Promise<{
   success: boolean;
   isCanvas?: boolean;
@@ -1671,6 +2106,7 @@ export function doubleClick(
       let desc = '';
 
       const selector = String(target || '').trim();
+      const fallbackText = String(options?.text || '').trim();
       if (selector) {
         const axId = normalizeTargetId(selector);
         const axEntry = runtime.axTargetMap.get(axId);
@@ -1683,12 +2119,15 @@ export function doubleClick(
 
         if (axEntry) {
           const pt = await resolveAxEntryBox(runtime, page, axEntry);
-          dx = pt ? pt.x + pt.width / 2 : axEntry.fallbackPoint?.x;
-          dy = pt ? pt.y + pt.height / 2 : axEntry.fallbackPoint?.y;
+          dx = pt && pt.width > 0 ? pt.x + pt.width / 2 : pt ? pt.x : axEntry.fallbackPoint?.x;
+          dy = pt && pt.height > 0 ? pt.y + pt.height / 2 : pt ? pt.y : axEntry.fallbackPoint?.y;
           desc = selector;
         } else {
           let el = await page.$(selector).catch(() => null);
           let frameOff = { x: 0, y: 0 };
+          if (!el && !selector.startsWith('[') && !selector.startsWith('.') && !selector.startsWith('#')) {
+            el = await page.$(`button:has-text("${selector}"), a:has-text("${selector}"), :text-is("${selector}")`).catch(() => null);
+          }
           if (!el) {
             for (const frame of page.frames()) {
               if (frame === page.mainFrame() || frame.isDetached() || isNoisyAdFrameUrl(frame.url())) continue;
@@ -1713,6 +2152,17 @@ export function doubleClick(
             }
           }
         }
+      } else if (fallbackText && (typeof x !== 'number' || typeof y !== 'number')) {
+        const textEl = await page.$(`:text-is("${fallbackText}")`).catch(() => null) || await page.$(`:text("${fallbackText}")`).catch(() => null);
+        if (textEl) {
+          await textEl.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+          const box = await textEl.boundingBox().catch(() => null);
+          if (box) {
+            dx = box.x + box.width / 2;
+            dy = box.y + box.height / 2;
+            desc = `"${fallbackText}"`;
+          }
+        }
       }
 
       if ((typeof dx !== 'number' || typeof dy !== 'number') && typeof x === 'number' && typeof y === 'number' && Number.isFinite(x) && Number.isFinite(y)) {
@@ -1723,7 +2173,7 @@ export function doubleClick(
 
       if (typeof dx !== 'number' || typeof dy !== 'number') {
         const state = await runtime.getStateUnsafe(stateOpts);
-        return { success: false, message: 'double_click requires a valid target ("el-X") or (x, y) viewport coordinates.', state };
+        return { success: false, message: 'double_click requires a valid target ("el-X"), visible text, or (x, y) viewport coordinates.', state };
       }
 
       const cx = Math.max(1, Math.min(vp.width - 2, Math.round(dx)));
@@ -1744,13 +2194,18 @@ export function doubleClick(
 
       await page.mouse.move(cx, cy, { steps: 3 });
       await page.mouse.dblclick(cx, cy, { delay: 45 });
-      let changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, 140);
+      let changed = await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, 160);
       let canvasDiffRatio: number | undefined;
       if (canvasClip && preCanvasPng) {
         const postCanvasPng = await captureClipPng(page, canvasClip);
         const diff = computePngPixelDiff(preCanvasPng, postCanvasPng);
         canvasDiffRatio = diff.diffRatio;
         if (diff.diffRatio >= 0.0008) changed = true;
+      }
+
+      if (page.url() !== preUrl || hasRecentDocNavigation(runtime.pageInFlightRequests, page, 2000)) {
+        await waitForDomReady(page, 650).catch(() => {});
+        changed = true;
       }
 
       const state = await runtime.getStateUnsafe(stateOpts);
@@ -1772,41 +2227,71 @@ export function doubleClick(
 export function hover(
   runtime: ChromiumRuntime,
   target: string,
-  options?: { skipScreenshot?: boolean }
-): Promise<{ success: boolean; message: string; state: RealBrowserState }> {
+  options?: { skipScreenshot?: boolean; text?: string }
+): Promise<{ success: boolean; changed?: boolean; message: string; state: RealBrowserState }> {
   return runtime.enqueueBrowserOp(async () => {
     await runtime.init();
     const page = await runtime.getActivePage();
     const stateOpts = { skipScreenshot: options?.skipScreenshot };
+    const vp = page.viewportSize() || { width: 1280, height: 800 };
 
     try {
-      const selector = target.trim();
+      const selector = String(target || '').trim();
+      const preDomSig = await readQuickDomSig(page);
       const axId = normalizeTargetId(selector);
       const axEntry = runtime.axTargetMap.get(axId);
+      if (/^el-\d+$/i.test(axId) && !axEntry) {
+        const state = await runtime.getStateUnsafe(stateOpts);
+        return { success: false, message: `Target ${selector} not found in current viewport elements`, state };
+      }
 
       if (axEntry) {
         const pt = await resolveAxEntryBox(runtime, page, axEntry);
-        const hx = pt ? pt.x + pt.width / 2 : axEntry.fallbackPoint?.x;
-        const hy = pt ? pt.y + pt.height / 2 : axEntry.fallbackPoint?.y;
-        if (typeof hx === 'number' && typeof hy === 'number') {
-          await page.mouse.move(hx, hy, { steps: 3 });
-          await page.waitForTimeout(90).catch(() => {});
+        const hx = pt && pt.width > 0 ? pt.x + pt.width / 2 : pt ? pt.x : axEntry.fallbackPoint?.x;
+        const hy = pt && pt.height > 0 ? pt.y + pt.height / 2 : pt ? pt.y : axEntry.fallbackPoint?.y;
+        if (typeof hx === 'number' && typeof hy === 'number' && Number.isFinite(hx) && Number.isFinite(hy)) {
+          const cx = Math.max(1, Math.min(vp.width - 2, Math.round(hx)));
+          const cy = Math.max(1, Math.min(vp.height - 2, Math.round(hy)));
+          await page.mouse.move(cx, cy, { steps: 3 });
+          await timeExecSettle(() => page.waitForTimeout(105).catch(() => {}));
+          const postDomSig = await readQuickDomSig(page);
           const state = await runtime.getStateUnsafe(stateOpts);
-          return { success: true, message: `Hovered over ${selector}`, state };
+          return { success: true, changed: postDomSig !== preDomSig, message: `Hovered over ${selector}`, state };
         }
-      } else {
-        const el = await page.$(selector);
+      } else if (selector) {
+        let el = await page.$(selector).catch(() => null);
+        let frameOff = { x: 0, y: 0 };
+        if (!el && !selector.startsWith('[') && !selector.startsWith('.') && !selector.startsWith('#')) {
+          el = await page.$(`button:has-text("${selector}"), a:has-text("${selector}"), [role="button"]:has-text("${selector}")`).catch(() => null);
+        }
+        if (!el) {
+          for (const frame of page.frames()) {
+            if (frame === page.mainFrame() || frame.isDetached() || isNoisyAdFrameUrl(frame.url())) continue;
+            el = await frame.$(selector).catch(() => null);
+            if (el) {
+              try {
+                const fEl = await frame.frameElement();
+                const fb = await fEl.boundingBox();
+                if (fb) frameOff = { x: fb.x, y: fb.y };
+              } catch {}
+              break;
+            }
+          }
+        }
         if (el) {
           await el.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
           const box = await el.boundingBox();
           if (box) {
-            await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 3 });
+            const cx = Math.max(1, Math.min(vp.width - 2, Math.round(box.x + box.width / 2 + frameOff.x)));
+            const cy = Math.max(1, Math.min(vp.height - 2, Math.round(box.y + box.height / 2 + frameOff.y)));
+            await page.mouse.move(cx, cy, { steps: 3 });
           } else {
             await el.hover({ timeout: 3000 });
           }
-          await page.waitForTimeout(90).catch(() => {});
+          await timeExecSettle(() => page.waitForTimeout(105).catch(() => {}));
+          const postDomSig = await readQuickDomSig(page);
           const state = await runtime.getStateUnsafe(stateOpts);
-          return { success: true, message: `Hovered over ${selector}`, state };
+          return { success: true, changed: postDomSig !== preDomSig, message: `Hovered over ${selector}`, state };
         }
       }
 
@@ -1856,7 +2341,7 @@ export function hoverAt(
       const prePng = await captureClipPng(page, clip);
 
       await page.mouse.move(cx, cy, { steps: 3 }).catch(() => {});
-      await page.waitForTimeout(115).catch(() => {});
+      await timeExecSettle(() => page.waitForTimeout(115).catch(() => {}));
 
       const [probe, postDomSig, postPng] = await Promise.all([
         page

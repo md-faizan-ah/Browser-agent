@@ -8,6 +8,7 @@ import { beginAgentTask } from '../../contracts/management/activity.ts';
 import { getCoreAuthConfig } from '../../contracts/portal/auth.ts';
 import { getActiveBrowserManager } from './browserTarget.ts';
 import { executeBrowserAction } from './actionExecutor.ts';
+import { runWithExecTiming } from '../../chromium/execTiming.ts';
 import {
   buildAgentResponseSchema,
   buildAgentTurnContext,
@@ -193,29 +194,45 @@ export async function executeAgentStep(input: ExecuteAgentStepInput) {
   });
 
   const isRequestReplanAction = actionTypeFinal === 'request_replan';
-  const skipDomExecution = isRequestScreenshotAction || isRequestReplanAction;
+  const isFinishAction = actionTypeFinal === 'finish';
+  const isPauseWaitAction =
+    actionTypeFinal === 'wait' && (decision.task_status === 'pause' || !decision.should_call_myself);
+  const skipDomExecution =
+    isRequestScreenshotAction || isRequestReplanAction || isFinishAction || isPauseWaitAction;
 
   const tBeforeExec = Date.now();
-  const execOutcome =
+  const timedExec =
     execute_action && decision.action && !skipDomExecution
-      ? await executeBrowserAction(browserManager, decision.action, currentLiveState, {
-          isPauseWait: decision.task_status === 'pause' || !decision.should_call_myself,
-          failedRoutes: decision.agent_memory?.failed_routes,
-          userPrompt: user_prompt,
-          myself,
-          agentMemory: decision.agent_memory || agent_memory,
-          history,
-        })
-      : {
-          executionResult: isRequestReplanAction
-            ? { success: true, message: 'Replan requested from planner agent.' }
-            : isRequestScreenshotAction
-              ? { success: true, message: 'Screenshot requested for next turn.' }
-              : null,
-          updatedBrowserState: currentLiveState,
-          failed: false,
-        };
+      ? await runWithExecTiming(() =>
+          executeBrowserAction(browserManager, decision.action, currentLiveState, {
+            isPauseWait: decision.task_status === 'pause' || !decision.should_call_myself,
+            failedRoutes: decision.agent_memory?.failed_routes,
+            userPrompt: user_prompt,
+            myself,
+            agentMemory: decision.agent_memory || agent_memory,
+            history,
+          })
+        )
+      : null;
+  const execOutcome = timedExec
+    ? timedExec.result
+    : {
+        executionResult: isRequestReplanAction
+          ? { success: true, message: 'Replan requested from planner agent.' }
+          : isRequestScreenshotAction
+            ? { success: true, message: 'Screenshot requested for next turn.' }
+            : isFinishAction
+              ? { success: true, changed: false, message: 'Task completed.' }
+              : isPauseWaitAction
+                ? { success: true, changed: false, message: 'Paused for user input.' }
+                : null,
+        updatedBrowserState: currentLiveState,
+        failed: false,
+      };
   const tExec = Date.now() - tBeforeExec;
+  const tExecVtr = Math.min(tExec, timedExec?.vtrMs || 0);
+  const tExecSettle = Math.min(Math.max(0, tExec - tExecVtr), timedExec?.settleMs || 0);
+  const tExecAction = Math.max(0, tExec - tExecSettle - tExecVtr);
   const actionReceipt: ActionReceipt | undefined =
     execute_action && decision.action && !skipDomExecution
       ? buildActionReceipt(decision.action, currentLiveState, execOutcome)
@@ -256,8 +273,14 @@ export async function executeAgentStep(input: ExecuteAgentStepInput) {
   const totalLatencyMs = Math.max(1, Date.now() - t0);
   decision.timestamp = completedAt;
 
+  const usageMeta = llmResult.usageMetadata;
+  const promptToks = Number(usageMeta?.promptTokenCount || 0);
+  const cachedToks = Number(usageMeta?.cachedContentTokenCount || 0);
+  const cachePct = promptToks > 0 ? Math.round((cachedToks / promptToks) * 100) : 0;
+  const tokenLogPart = promptToks > 0 ? ` tokens=${promptToks}(cached=${cachedToks}/${cachePct}%)` : '';
+
   console.log(
-    `[AgentStep] ${brainProvider}:${brainModel} (${llmResult.routeReason}) attempts=${llmResult.attemptsUsed || 1} screenshot=${turnCtx.hasScreenshot ? turnCtx.screenshotReason : 'none'} getState=${tState}ms llm=${tLlm}ms exec=${tExec}ms total=${totalLatencyMs}ms action=${decision.action?.type || 'none'} status=${decision.task_status}`
+    `[AgentStep] ${brainProvider}:${brainModel} (${llmResult.routeReason}) attempts=${llmResult.attemptsUsed || 1} screenshot=${turnCtx.hasScreenshot ? turnCtx.screenshotReason : 'none'} getState=${tState}ms llm=${tLlm}ms exec=${tExec}ms(action=${tExecAction}ms, settle=${tExecSettle}ms, VTR=${tExecVtr}ms) total=${totalLatencyMs}ms action=${decision.action?.type || 'none'} status=${decision.task_status}${tokenLogPart}`
   );
 
   return {

@@ -3,6 +3,7 @@ import type { MacroStep } from '../../src/types/browser.ts';
 import type { AxTargetEntry, ChromiumRuntime, RealBrowserState } from '../types.ts';
 import { isNoisyAdFrameUrl, normalizeKeyboardShortcut, normalizeTargetId } from '../runtimeUtils.ts';
 import { captureClipPng, readQuickDomSig, resolveAxEntryBox, waitForDomReady } from '../cdpHelpers.ts';
+import { timeExecSettle } from '../execTiming.ts';
 import { computePngPixelDiff, renderZoomGridPngDataUrl } from '../../pngPixelTools.ts';
 
 async function focusTargetForClipboard(
@@ -20,15 +21,16 @@ async function focusTargetForClipboard(
   if (axEntry) {
     const box = await resolveAxEntryBox(runtime, page, axEntry);
     if (box && box.width > 0 && box.height > 0) {
-      const tx = Math.max(1, Math.min(1278, Math.round(box.x + box.width / 2)));
-      const ty = Math.max(1, Math.min(798, Math.round(box.y + box.height / 2)));
+      const vp = page.viewportSize() || { width: 1280, height: 800 };
+      const tx = Math.max(1, Math.min(vp.width - 2, Math.round(box.x + box.width / 2)));
+      const ty = Math.max(1, Math.min(vp.height - 2, Math.round(box.y + box.height / 2)));
       await page.mouse.click(tx, ty).catch(() => {});
-      await page.waitForTimeout(25).catch(() => {});
+      await timeExecSettle(() => page.waitForTimeout(25).catch(() => {}));
       return { ok: true };
     }
     if (axEntry.fallbackPoint) {
       await page.mouse.click(axEntry.fallbackPoint.x, axEntry.fallbackPoint.y).catch(() => {});
-      await page.waitForTimeout(25).catch(() => {});
+      await timeExecSettle(() => page.waitForTimeout(25).catch(() => {}));
       return { ok: true };
     }
   }
@@ -234,7 +236,7 @@ export function pasteData(
         await page.keyboard.insertText(rawData.slice(0, 4000));
       }
 
-      await page.waitForTimeout(160).catch(() => {});
+      await timeExecSettle(() => page.waitForTimeout(160).catch(() => {}));
       const postDomSig = await readQuickDomSig(page);
       let changed = postDomSig !== preDomSig;
       let canvasDiffRatio: number | undefined;
@@ -323,10 +325,10 @@ export function copyRead(
 
       if (params?.selectAll) {
         await page.keyboard.press(`${mod}+a`);
-        await page.waitForTimeout(45).catch(() => {});
+        await timeExecSettle(() => page.waitForTimeout(45).catch(() => {}));
       }
       await page.keyboard.press(`${mod}+c`);
-      await page.waitForTimeout(70).catch(() => {});
+      await timeExecSettle(() => page.waitForTimeout(70).catch(() => {}));
 
       const copiedText = await page
         .evaluate(async () => {
@@ -467,7 +469,7 @@ export function runMacro(
         executed++;
       }
 
-      await page.waitForTimeout(120).catch(() => {});
+      await timeExecSettle(() => page.waitForTimeout(120).catch(() => {}));
       const postDomSig = await readQuickDomSig(page);
       let changed = postDomSig !== preDomSig;
       let canvasDiffRatio: number | undefined;
@@ -828,7 +830,7 @@ export function dragAndDrop(
         }
       }
 
-      await page.waitForTimeout(30).catch(() => {});
+      await timeExecSettle(() => page.waitForTimeout(30).catch(() => {}));
 
       let postDomSig = await readQuickDomSig(page);
       let postProbe = await sampleCanvasAt(startPt.x, startPt.y);
@@ -912,7 +914,7 @@ export function dragAndDrop(
             )
             .catch(() => {});
         }
-        await page.waitForTimeout(45).catch(() => {});
+        await timeExecSettle(() => page.waitForTimeout(45).catch(() => {}));
         postDomSig = await readQuickDomSig(page);
         postProbe = await sampleCanvasAt(startPt.x, startPt.y);
         changed =
@@ -953,7 +955,7 @@ export function scroll(
   return runtime.enqueueBrowserOp(async () => {
     await runtime.init();
     const page = await runtime.getActivePage();
-    const dir = direction === 'up' ? 'up' : 'down';
+    const dir = String(direction || 'down').trim().toLowerCase() === 'up' ? 'up' : 'down';
     const dist = Math.max(40, Math.min(2500, Math.round(Number(amount) || 400)));
     const delta = dir === 'up' ? -dist : dist;
 
@@ -1146,7 +1148,7 @@ export function scroll(
 
         await page.mouse.move(hintX, hintY, { steps: 1 }).catch(() => {});
         await page.mouse.wheel(0, delta).catch(() => {});
-        await page.waitForTimeout(25).catch(() => {});
+        await timeExecSettle(() => page.waitForTimeout(25).catch(() => {}));
 
         let check = await targetFrame
           .evaluate(
@@ -1183,7 +1185,7 @@ export function scroll(
 
         if (Math.abs(check.movedBy) < 2 && Math.abs(check.docMovedBy) < 2) {
           // Brief settle wait for CSS scroll-behavior: smooth animations triggered by wheel
-          await page.waitForTimeout(45).catch(() => {});
+          await timeExecSettle(() => page.waitForTimeout(45).catch(() => {}));
           check = await targetFrame
             .evaluate(
               ({ beforeTop, docBeforeTop, scrollDelta }: { beforeTop: number; docBeforeTop: number; scrollDelta: number }) => {
@@ -1419,7 +1421,7 @@ export function scroll(
         if (mainScan.mode === 'inner' || mainScan.mode === 'page') {
           await page.mouse.move(mainScan.x, mainScan.y, { steps: 1 }).catch(() => {});
           await page.mouse.wheel(0, delta).catch(() => {});
-          await page.waitForTimeout(18).catch(() => {});
+          await timeExecSettle(() => page.waitForTimeout(18).catch(() => {}));
 
           const movedBy = await page
             .evaluate(
@@ -1510,7 +1512,7 @@ export function scroll(
               const fy = Math.max(1, Math.min(vp.height - 1, Math.round(vf.offY + vf.h / 2)));
               await page.mouse.move(fx, fy, { steps: 1 }).catch(() => {});
               await page.mouse.wheel(0, delta).catch(() => {});
-              await page.waitForTimeout(25).catch(() => {});
+              await timeExecSettle(() => page.waitForTimeout(25).catch(() => {}));
               const fMovedBy = await vf.frame
                 .evaluate(
                   ({ beforeTop, scrollDelta }: { beforeTop: number; scrollDelta: number }) => {
@@ -1690,7 +1692,7 @@ export function scrollToText(
         return { success: false, moved: false, message: `Text "${cleanQuery}" was not found on the current page.`, state };
       }
 
-      await page.waitForTimeout(30).catch(() => {});
+      await timeExecSettle(() => page.waitForTimeout(30).catch(() => {}));
       const state = await runtime.getStateUnsafe(stateOpts);
       const actuallyMoved = scrolledMatch.movedPx >= 15 || !scrolledMatch.inViewBefore;
       if (!actuallyMoved) {
@@ -1732,74 +1734,76 @@ export function smartWait(
     let changed = false;
     let reason = 'Page remained static while waiting';
 
-    try {
-      const preUrl = page.url();
-      const initialPagesCount = (runtime.context?.pages() || []).length;
-      const preDomSig = await readQuickDomSig(page);
+    await timeExecSettle(async () => {
+      try {
+        const preUrl = page.url();
+        const initialPagesCount = (runtime.context?.pages() || []).length;
+        const preDomSig = await readQuickDomSig(page);
 
-      while (Date.now() - startAt < MAX_WAIT_MS) {
-        await new Promise((r) => setTimeout(r, POLL_MS));
-        if (page.isClosed()) break;
+        while (Date.now() - startAt < MAX_WAIT_MS) {
+          await new Promise((r) => setTimeout(r, POLL_MS));
+          if (page.isClosed()) break;
 
-        const pagesNow = (runtime.context?.pages() || []).length;
-        if (pagesNow > initialPagesCount || page.url() !== preUrl) {
-          await waitForDomReady(page, 450).catch(() => {});
-          changed = true;
-          reason = `Page updated (URL/tab transition after ${Date.now() - startAt}ms)`;
-          break;
-        }
-
-        const sigNow = await readQuickDomSig(page);
-        if (sigNow && sigNow !== preDomSig) {
-          // Brief quiet window to let burst renders settle before capturing AXT
-          await new Promise((r) => setTimeout(r, SETTLE_QUIET_MS));
-          changed = true;
-          reason = `DOM content updated after ${Date.now() - startAt}ms`;
-          break;
-        }
-
-        const elapsed = Date.now() - startAt;
-        if (elapsed >= IDLE_DEAD_MS) {
-          const now = Date.now();
-          const reqMap = runtime.pageInFlightRequests.get(page);
-          let recentInFlight = 0;
-          if (reqMap) {
-            for (const [req, ts] of reqMap.entries()) {
-              if (now - ts > 6000) reqMap.delete(req);
-              else recentInFlight++;
-            }
-          }
-
-          const pageBusy = await page
-            .evaluate(() => {
-              if (document.readyState !== 'complete') return true;
-              const busy = document.querySelector('[aria-busy="true"], [role="progressbar"]');
-              if (!busy) return false;
-              const r = (busy as HTMLElement).getBoundingClientRect();
-              return r.width > 0 && r.height > 0;
-            })
-            .catch(() => false);
-
-          if (!pageBusy && recentInFlight === 0) {
-            changed = false;
-            reason = `Page idle for ${elapsed}ms with no active network requests or DOM changes`;
+          const pagesNow = (runtime.context?.pages() || []).length;
+          if (pagesNow > initialPagesCount || page.url() !== preUrl) {
+            await waitForDomReady(page, 450).catch(() => {});
+            changed = true;
+            reason = `Page updated (URL/tab transition after ${Date.now() - startAt}ms)`;
             break;
           }
-        }
-      }
 
-      if (!changed && !page.isClosed()) {
-        const finalSig = await readQuickDomSig(page);
-        if (page.url() !== preUrl || (finalSig && finalSig !== preDomSig)) {
-          changed = true;
-          reason = `Page updated near end of wait (${Date.now() - startAt}ms)`;
-        } else {
-          reason = `Waited ${Date.now() - startAt}ms up to server cap; page remained unchanged`;
+          const sigNow = await readQuickDomSig(page);
+          if (sigNow && sigNow !== preDomSig) {
+            // Brief quiet window to let burst renders settle before capturing AXT
+            await new Promise((r) => setTimeout(r, SETTLE_QUIET_MS));
+            changed = true;
+            reason = `DOM content updated after ${Date.now() - startAt}ms`;
+            break;
+          }
+
+          const elapsed = Date.now() - startAt;
+          if (elapsed >= IDLE_DEAD_MS) {
+            const now = Date.now();
+            const reqMap = runtime.pageInFlightRequests.get(page);
+            let recentInFlight = 0;
+            if (reqMap) {
+              for (const [req, ts] of reqMap.entries()) {
+                if (now - ts > 6000) reqMap.delete(req);
+                else recentInFlight++;
+              }
+            }
+
+            const pageBusy = await page
+              .evaluate(() => {
+                if (document.readyState !== 'complete') return true;
+                const busy = document.querySelector('[aria-busy="true"], [role="progressbar"]');
+                if (!busy) return false;
+                const r = (busy as HTMLElement).getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              })
+              .catch(() => false);
+
+            if (!pageBusy && recentInFlight === 0) {
+              changed = false;
+              reason = `Page idle for ${elapsed}ms with no active network requests or DOM changes`;
+              break;
+            }
+          }
         }
+
+        if (!changed && !page.isClosed()) {
+          const finalSig = await readQuickDomSig(page);
+          if (page.url() !== preUrl || (finalSig && finalSig !== preDomSig)) {
+            changed = true;
+            reason = `Page updated near end of wait (${Date.now() - startAt}ms)`;
+          } else {
+            reason = `Waited ${Date.now() - startAt}ms up to server cap; page remained unchanged`;
+          }
+        }
+      } catch (err: any) {
+        reason = `Wait interrupted: ${err?.message || err}`;
       }
-    } catch (err: any) {
-      reason = `Wait interrupted: ${err?.message || err}`;
-    }
+    });
 
     const state = await runtime.getStateUnsafe(stateOpts);
     return { success: true, changed, message: reason, state };

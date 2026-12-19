@@ -39,6 +39,7 @@ import {
   syncActiveTaskSubTasks,
   taskDbNeedsInitialPlanning,
 } from './taskDb.ts';
+import { selectPromptHistoryWindow } from './promptBuilder.ts';
 import {
   AgentTargetNotConnectedError,
   classifyAgentStepError,
@@ -460,7 +461,7 @@ export class AgentRunManager {
   }
 
   private buildHistoryPayload(messages: ChatMessage[]) {
-    return messages.slice(-10).map((m) => ({
+    return selectPromptHistoryWindow(messages).map((m) => ({
       role: m.sender,
       text: m.text,
       agent_text: m.text,

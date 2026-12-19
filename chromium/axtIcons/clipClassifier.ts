@@ -203,7 +203,7 @@ export function isClipClassifierReady(): boolean {
 
 export async function classifyIconsWithClip(
   svgs: Array<{ hash: string; svg: string }>,
-  options?: { waitForReady?: boolean; maxWaitMs?: number }
+  options?: { waitForReady?: boolean; maxWaitMs?: number; chunkSize?: number; shouldYield?: () => boolean }
 ): Promise<Map<string, ClipMatchResult>> {
   const out = new Map<string, ClipMatchResult>();
   if (svgs.length === 0 || clipFailedPermanently) return out;
@@ -231,16 +231,19 @@ export async function classifyIconsWithClip(
 
   const validItems: Array<{ hash: string; image: RawImage }> = [];
   for (const item of svgs) {
+    if (options?.shouldYield?.()) break;
     const img = rasterizeSvgToRawImage(item.svg);
     if (img) validItems.push({ hash: item.hash, image: img });
   }
   if (validItems.length === 0) return out;
 
-  const CLIP_INFER_CHUNK_SIZE = 8;
+  const CLIP_INFER_CHUNK_SIZE = Math.max(1, Math.min(8, Number(options?.chunkSize ?? 2)));
   const vecs: Float32Array[] = [];
   for (let i = 0; i < validItems.length; i += CLIP_INFER_CHUNK_SIZE) {
+    if (options?.shouldYield?.()) break;
     if (i > 0) {
       await new Promise<void>((resolve) => setImmediate(resolve));
+      if (options?.shouldYield?.()) break;
     }
     const chunk = validItems.slice(i, i + CLIP_INFER_CHUNK_SIZE);
     const chunkVecs = await embedImages(

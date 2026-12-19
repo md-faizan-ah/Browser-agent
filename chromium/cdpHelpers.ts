@@ -1,6 +1,7 @@
 import type { Page } from 'patchright';
 import type { ActiveControlSnapshot, AxTargetEntry, ChromiumRuntime } from './types.ts';
 import { quadToBox } from './runtimeUtils.ts';
+import { timeExecSettle } from './execTiming.ts';
 
 export async function resolveCdpTarget(
   runtime: ChromiumRuntime,
@@ -39,6 +40,7 @@ export async function resolveCdpTarget(
     box = await readBoxFromCdp(cdp);
   }
 
+  const vp = page.viewportSize() || { width: 1280, height: 800 };
   // Only scroll into view if element is missing box or actually clipped/outside safe viewport bounds
   const isComfortablyInView = Boolean(
     box &&
@@ -46,14 +48,14 @@ export async function resolveCdpTarget(
       box.height > 0 &&
       box.x >= 2 &&
       box.y >= 2 &&
-      box.x + box.width <= 1278 &&
-      box.y + box.height <= 798
+      box.x + box.width <= vp.width - 2 &&
+      box.y + box.height <= vp.height - 2
   );
 
   if (!isComfortablyInView) {
     try {
       await cdp.send('DOM.scrollIntoViewIfNeeded', { backendNodeId: backendDOMNodeId }).catch(() => {});
-      await new Promise((r) => setTimeout(r, 35));
+      await timeExecSettle(() => new Promise((r) => setTimeout(r, 35)));
       const scrolledBox = await readBoxFromCdp(cdp);
       if (scrolledBox) box = scrolledBox;
     } catch {}
@@ -82,7 +84,7 @@ export async function resolveCdpTarget(
           const vw = window.innerWidth || 1280;
           const vh = window.innerHeight || 800;
           if (r.width <= 0 || r.height <= 0 || r.bottom <= 4 || r.top >= vh - 4 || r.right <= 4 || r.left >= vw - 4) {
-            el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior });
+            el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
             r = el.getBoundingClientRect();
           }
           return { x: r.left, y: r.top, width: r.width, height: r.height };
@@ -104,23 +106,36 @@ export async function resolveAxEntryBox(
   page: Page,
   axEntry: AxTargetEntry
 ): Promise<{ x: number; y: number; width: number; height: number } | null> {
+  let offX = axEntry.frameOffX ?? 0;
+  let offY = axEntry.frameOffY ?? 0;
+  if (axEntry.frame && axEntry.frame !== page.mainFrame()) {
+    try {
+      const fEl = await axEntry.frame.frameElement();
+      const fBox = await fEl.boundingBox();
+      if (fBox) {
+        offX = fBox.x;
+        offY = fBox.y;
+      }
+    } catch {}
+  }
+
   if (axEntry.frame && axEntry.refKey) {
     const box = await axEntry.frame
       .evaluate(
-        ({ refKey, offX, offY }: { refKey: string; offX: number; offY: number }) => {
+        ({ refKey, offX: fx, offY: fy }: { refKey: string; offX: number; offY: number }) => {
           const el = (window as any).__aiRefs?.get(refKey);
           if (!el || !el.isConnected || typeof el.getBoundingClientRect !== 'function') return null;
           const vh = window.innerHeight || 800;
           const vw = window.innerWidth || 1280;
           let r = el.getBoundingClientRect();
           if (r.width <= 0 || r.height <= 0 || r.bottom <= 4 || r.top >= vh - 4 || r.right <= 4 || r.left >= vw - 4) {
-            el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior });
+            el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
             r = el.getBoundingClientRect();
           }
           if (r.width <= 0 || r.height <= 0) return null;
-          return { x: r.left + offX, y: r.top + offY, width: r.width, height: r.height };
+          return { x: r.left + fx, y: r.top + fy, width: r.width, height: r.height };
         },
-        { refKey: axEntry.refKey, offX: axEntry.frameOffX ?? 0, offY: axEntry.frameOffY ?? 0 }
+        { refKey: axEntry.refKey, offX, offY }
       )
       .catch(() => null);
     if (box) return box;
@@ -129,8 +144,8 @@ export async function resolveAxEntryBox(
     const pt = (await resolveCdpTarget(runtime, page, axEntry.backendDOMNodeId)).box;
     if (pt) {
       return {
-        x: pt.x + (axEntry.frameOffX ?? 0),
-        y: pt.y + (axEntry.frameOffY ?? 0),
+        x: pt.x + offX,
+        y: pt.y + offY,
         width: pt.width,
         height: pt.height,
       };
@@ -197,35 +212,42 @@ export async function captureClipPng(
 
 // Wait just until interactive/readable DOM renders after commit (avoids trailing <script defer> stalls AND unhydrated empty SPAs)
 export async function waitForDomReady(page: Page, maxWaitMs: number = 650): Promise<void> {
-  const deadline = Date.now() + maxWaitMs;
-  while (Date.now() < deadline) {
-    if (page.isClosed()) return;
-    const status = await page
-      .evaluate(() => {
-        const rs = document.readyState;
-        const body = document.body;
-        if (!body) return 'wait';
-        const interactiveLen = document.querySelectorAll(
-          'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="searchbox"]'
-        ).length;
-        if (interactiveLen >= 3) return 'ready';
-        const contentLen = document.querySelectorAll('h1, h2, h3, p, article, main, li').length;
-        if (contentLen >= 3) return 'ready';
-        if (rs === 'complete') {
-          const hasEmptySpaRoot = interactiveLen === 0 && Boolean(document.querySelector('#root, #app, #__next'));
-          if (!hasEmptySpaRoot) return 'ready';
-        }
-        return 'wait';
-      })
-      .catch((err: any) => {
-        const msg = String(err?.message || '');
-        return msg.includes('Target closed') || msg.includes('Session closed') ? 'done' : 'wait';
-      });
-    if (status === 'ready' || status === 'done') return;
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) return;
-    await new Promise((r) => setTimeout(r, Math.min(40, remaining)));
-  }
+  return timeExecSettle(async () => {
+    const deadline = Date.now() + maxWaitMs;
+    while (Date.now() < deadline) {
+      if (page.isClosed()) return;
+      const status = await page
+        .evaluate(() => {
+          const rs = document.readyState;
+          const body = document.body;
+          if (!body) return 'wait';
+          const hasMainContent = Boolean(
+            document.querySelector('main a[href], [role="main"] a[href], #search a[href], #rso a[href], article p, article h1, article h2')
+          );
+          if (hasMainContent) return 'ready';
+          if (rs === 'loading') return 'wait';
+          const interactiveLen = document.querySelectorAll(
+            'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="searchbox"]'
+          ).length;
+          if (interactiveLen >= 3) return 'ready';
+          const contentLen = document.querySelectorAll('h1, h2, h3, p, article, main, li').length;
+          if (contentLen >= 3) return 'ready';
+          if (rs === 'complete') {
+            const hasEmptySpaRoot = interactiveLen === 0 && Boolean(document.querySelector('#root, #app, #__next'));
+            if (!hasEmptySpaRoot) return 'ready';
+          }
+          return 'wait';
+        })
+        .catch((err: any) => {
+          const msg = String(err?.message || '');
+          return msg.includes('Target closed') || msg.includes('Session closed') ? 'done' : 'wait';
+        });
+      if (status === 'ready' || status === 'done') return;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return;
+      await new Promise((r) => setTimeout(r, Math.min(40, remaining)));
+    }
+  });
 }
 
 export async function readActiveControlSnapshot(page: Page): Promise<ActiveControlSnapshot> {
@@ -293,15 +315,18 @@ export async function readActiveControlSnapshot(page: Page): Promise<ActiveContr
         '[data-floating-ui-portal] button, .MuiPopover-root button, .ant-popover button'
       );
       let visibleOpts = 0;
+      const optSamples: string[] = [];
       for (let i = 0; i < optEls.length && i < 60; i++) {
         const o = optEls[i] as HTMLElement;
         if (o.closest && o.closest('[aria-hidden="true"], [inert]')) continue;
-        if (!(o.textContent || '').trim()) continue;
+        const optText = (o.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!optText) continue;
         const r = o.getBoundingClientRect();
         if (r.width >= 6 && r.height >= 6) {
           const cs = window.getComputedStyle(o);
           if (cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) > 0) {
             visibleOpts++;
+            if (optSamples.length < 4) optSamples.push(optText.slice(0, 32));
             if (o.getAttribute('aria-selected') === 'true') hasActiveOption = true;
           }
         }
@@ -313,9 +338,10 @@ export async function readActiveControlSnapshot(page: Page): Promise<ActiveContr
         hasOpenListbox: expanded || visibleOpts > 0,
         hasActiveOption,
         optionCount: visibleOpts,
+        optionsSig: visibleOpts > 0 ? `${visibleOpts}|${optSamples.join('||')}` : '',
       };
     })
-    .catch(() => ({ value: '', isCombobox: false, isSearchbox: false, hasOpenListbox: false, hasActiveOption: false, optionCount: 0 }));
+    .catch(() => ({ value: '', isCombobox: false, isSearchbox: false, hasOpenListbox: false, hasActiveOption: false, optionCount: 0, optionsSig: '' }));
 }
 
 export function resolveUrlFromRef(linkMap: ReadonlyMap<string, string>, ref: string): string | null {
@@ -386,10 +412,6 @@ export async function readQuickDomSig(page: Page, targetFrame?: any, fastPoll: b
                 const role = t.getAttribute ? String(t.getAttribute('role') || '').toLowerCase() : '';
                 if (
                   tTag === 'DIALOG' ||
-                  tTag === 'BUTTON' ||
-                  tTag === 'A' ||
-                  tTag === 'INPUT' ||
-                  tTag === 'SELECT' ||
                   role === 'dialog' ||
                   role === 'menu' ||
                   role === 'listbox' ||
@@ -572,43 +594,45 @@ export async function waitFastSettle(
   targetFrame?: any,
   ignoreNonInputFocusOnly: boolean = false
 ): Promise<boolean> {
-  const start = Date.now();
-  let step = 0;
-  // Strip static elCount (and optionally focus on non-editable buttons/divs) when polling fast
-  const stripElCount = (sig: string): string => {
-    if (!sig || sig === '__NAV__') return sig;
-    const parts = sig.split('|f:');
-    const normalizeMain = (m: string): string => {
-      const fields = m.split(':');
-      if (fields.length >= 2) fields[1] = '0';
-      if (ignoreNonInputFocusOnly && fields.length >= 9 && fields[8] !== '1') {
-        fields[3] = '';
-        fields[4] = '';
-      }
-      return fields.join(':');
+  return timeExecSettle(async () => {
+    const start = Date.now();
+    let step = 0;
+    // Strip static elCount (and optionally focus on non-editable buttons/divs) when polling fast
+    const stripElCount = (sig: string): string => {
+      if (!sig || sig === '__NAV__') return sig;
+      const parts = sig.split('|f:');
+      const normalizeMain = (m: string): string => {
+        const fields = m.split(':');
+        if (fields.length >= 2) fields[1] = '0';
+        if (ignoreNonInputFocusOnly && fields.length >= 9 && fields[8] !== '1') {
+          fields[3] = '';
+          fields[4] = '';
+        }
+        return fields.join(':');
+      };
+      const normMain = normalizeMain(parts[0]);
+      const normFrame = parts[1] ? parts[1].replace(/^(\d+):\d+:/, '$1:0:') : '';
+      return normFrame ? `${normMain}|f:${normFrame}` : normMain;
     };
-    const normMain = normalizeMain(parts[0]);
-    const normFrame = parts[1] ? parts[1].replace(/^(\d+):\d+:/, '$1:0:') : '';
-    return normFrame ? `${normMain}|f:${normFrame}` : normMain;
-  };
-  const baseSig = stripElCount(preDomSig);
+    const baseSig = stripElCount(preDomSig);
 
-  while (Date.now() - start < maxWaitMs) {
-    await new Promise((r) => setTimeout(r, step === 0 ? 18 : 30));
-    step++;
-    const pagesNow = (runtime.context?.pages() || []).length;
-    if (
-      pagesNow > initialPagesCount ||
-      page.url() !== preUrl ||
-      hasRecentDocNavigation(runtime.pageInFlightRequests, page, 1200)
-    ) {
-      return true;
+    while (Date.now() - start < maxWaitMs) {
+      await new Promise((r) => setTimeout(r, step === 0 ? 18 : 30));
+      step++;
+      const pagesNow = (runtime.context?.pages() || []).length;
+      if (
+        pagesNow > initialPagesCount ||
+        page.url() !== preUrl ||
+        hasRecentDocNavigation(runtime.pageInFlightRequests, page, 1200)
+      ) {
+        return true;
+      }
+      const sigNow = await readQuickDomSig(page, targetFrame, true);
+      if (sigNow === '__NAV__') return true;
+      if (sigNow && stripElCount(sigNow) !== baseSig) return true;
     }
-    const sigNow = await readQuickDomSig(page, targetFrame, true);
-    if (sigNow === '__NAV__') return true;
-    if (sigNow && stripElCount(sigNow) !== baseSig) return true;
-  }
-  return false;
+    return false;
+  });
 }
 
 export interface OverlayAnimationProbe {
@@ -818,27 +842,29 @@ export async function waitConditionSpecificOverlaySettle(
   targetFrame?: any,
   maxWaitMs: number = 400
 ): Promise<{ waitedMs: number; settledOverlay: boolean }> {
-  const initialProbe = await probeOverlayAnimationState(page, targetFrame);
-  if (!initialProbe.hasPendingOverlay) {
-    return { waitedMs: 0, settledOverlay: false };
-  }
+  return timeExecSettle(async () => {
+    const initialProbe = await probeOverlayAnimationState(page, targetFrame);
+    if (!initialProbe.hasPendingOverlay) {
+      return { waitedMs: 0, settledOverlay: false };
+    }
 
-  const start = Date.now();
-  while (Date.now() - start < maxWaitMs) {
-    await new Promise((r) => setTimeout(r, 25));
-    if (
-      page.isClosed() ||
-      page.url() !== preUrl ||
-      hasRecentDocNavigation(runtime.pageInFlightRequests, page, 1200)
-    ) {
-      return { waitedMs: Date.now() - start, settledOverlay: true };
+    const start = Date.now();
+    while (Date.now() - start < maxWaitMs) {
+      await new Promise((r) => setTimeout(r, 25));
+      if (
+        page.isClosed() ||
+        page.url() !== preUrl ||
+        hasRecentDocNavigation(runtime.pageInFlightRequests, page, 1200)
+      ) {
+        return { waitedMs: Date.now() - start, settledOverlay: true };
+      }
+      const probe = await probeOverlayAnimationState(page, targetFrame);
+      if (!probe.hasPendingOverlay) {
+        return { waitedMs: Date.now() - start, settledOverlay: true };
+      }
     }
-    const probe = await probeOverlayAnimationState(page, targetFrame);
-    if (!probe.hasPendingOverlay) {
-      return { waitedMs: Date.now() - start, settledOverlay: true };
-    }
-  }
-  return { waitedMs: Date.now() - start, settledOverlay: false };
+    return { waitedMs: Date.now() - start, settledOverlay: false };
+  });
 }
 
 export async function verifyTargetAtPoint(

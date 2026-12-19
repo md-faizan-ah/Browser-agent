@@ -10,10 +10,134 @@
   // Global map for quick element lookup
   const elementMap = new Map();
   const linkMap = new Map();
+  const linkElementMap = new Map();
+
+  function isTextLikeElement(el) {
+    return (
+      el instanceof HTMLInputElement ||
+      el instanceof HTMLTextAreaElement ||
+      (el instanceof HTMLElement && el.isContentEditable)
+    );
+  }
+
+  function getElementLabelText(el) {
+    if (!el) return '';
+    return String(
+      (typeof el.innerText === 'string' && el.innerText) ||
+        el.getAttribute?.('aria-label') ||
+        el.getAttribute?.('title') ||
+        el.getAttribute?.('placeholder') ||
+        ('value' in el && el.tagName?.toLowerCase() !== 'select' ? el.value : '') ||
+        el.textContent ||
+        ''
+    )
+      .trim()
+      .replace(/\s+/g, ' ');
+  }
+
+  function resolveClickableNode(el) {
+    if (!el || !(el instanceof Element)) return el;
+    if (typeof el.click === 'function') return el;
+    const interactiveAncestor = el.closest(
+      'button, a[href], [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"], summary, [tabindex], [onclick]'
+    );
+    return interactiveAncestor || el;
+  }
+
+  function dispatchPointerAndMouseClick(rawEl, clientX, clientY, detail = 1) {
+    const el = resolveClickableNode(rawEl);
+    if (!el) return;
+    if (typeof el.focus === 'function') {
+      try {
+        el.focus({ preventScroll: true });
+      } catch (_) {
+        try {
+          el.focus();
+        } catch (_) {}
+      }
+    }
+
+    const pointerOpts = {
+      bubbles: true,
+      cancelable: true,
+      view: window,
+      clientX,
+      clientY,
+      pointerId: 1,
+      pointerType: 'mouse',
+      isPrimary: true,
+      button: 0,
+      buttons: 1,
+    };
+    const mouseOpts = {
+      bubbles: true,
+      cancelable: true,
+      view: window,
+      clientX,
+      clientY,
+      detail,
+      button: 0,
+      buttons: 1,
+    };
+
+    if (typeof PointerEvent === 'function') {
+      el.dispatchEvent(new PointerEvent('pointerover', { ...pointerOpts, buttons: 0 }));
+      el.dispatchEvent(new PointerEvent('pointerenter', { ...pointerOpts, bubbles: false, buttons: 0 }));
+      el.dispatchEvent(new PointerEvent('pointerdown', pointerOpts));
+    }
+    el.dispatchEvent(new MouseEvent('mouseover', { ...mouseOpts, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent('mouseenter', { ...mouseOpts, bubbles: false, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent('mousedown', mouseOpts));
+
+    if (typeof PointerEvent === 'function') {
+      el.dispatchEvent(new PointerEvent('pointerup', { ...pointerOpts, buttons: 0 }));
+    }
+    el.dispatchEvent(new MouseEvent('mouseup', { ...mouseOpts, buttons: 0 }));
+
+    if (typeof el.click === 'function') {
+      el.click();
+    } else {
+      el.dispatchEvent(new MouseEvent('click', { ...mouseOpts, buttons: 0 }));
+    }
+  }
+
+  function selectOptionOnElement(selectEl, desired) {
+    if (!(selectEl instanceof HTMLSelectElement)) {
+      return { success: false, message: 'Target is not a <select> element.' };
+    }
+    const want = String(desired ?? '').trim();
+    const wantLower = want.toLowerCase();
+    const options = Array.from(selectEl.options || []);
+    let matched =
+      options.find((opt) => opt.value === want || opt.text.trim() === want) ||
+      options.find((opt) => opt.value.toLowerCase() === wantLower || opt.text.trim().toLowerCase() === wantLower) ||
+      options.find((opt) => opt.value.toLowerCase().includes(wantLower) || opt.text.trim().toLowerCase().includes(wantLower));
+
+    if (!matched) {
+      return {
+        success: false,
+        message: `Option "${want}" not found in <select> (available: ${options
+          .slice(0, 8)
+          .map((o) => o.text.trim() || o.value)
+          .join(', ')})`,
+      };
+    }
+
+    const descriptor = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+    if (descriptor && typeof descriptor.set === 'function') {
+      descriptor.set.call(selectEl, matched.value);
+    } else {
+      selectEl.value = matched.value;
+    }
+    selectEl.dispatchEvent(new Event('input', { bubbles: true }));
+    selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+    return { success: true, message: `Selected option "${matched.text.trim() || matched.value}"` };
+  }
 
   function scanInteractiveElements() {
     elementMap.clear();
     linkMap.clear();
+    linkElementMap.clear();
 
     const selector = [
       'a[href]',
@@ -29,7 +153,12 @@
       '[role="tab"]',
       '[role="menuitem"]',
       '[role="option"]',
+      '[role="checkbox"]',
+      '[role="radio"]',
+      '[role="switch"]',
+      '[contenteditable="true"]',
       '[tabindex="0"]',
+      '[onclick]',
       'summary',
     ].join(', ');
 
@@ -39,7 +168,9 @@
     let linkCounter = 1;
 
     for (const el of allCandidates) {
-      if (!(el instanceof HTMLElement)) continue;
+      if (!(el instanceof Element)) continue;
+      // Skip decorative inner SVG primitives unless explicitly marked with a role
+      if (!(el instanceof HTMLElement) && !el.getAttribute('role')) continue;
 
       // Check visibility
       const style = window.getComputedStyle(el);
@@ -64,7 +195,7 @@
 
       const tagName = el.tagName.toLowerCase();
       const role = el.getAttribute('role') || tagName;
-      let text = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().replace(/\s+/g, ' ');
+      let text = getElementLabelText(el);
       if (text.length > 80) text = text.substring(0, 77) + '...';
 
       let details = '';
@@ -73,7 +204,9 @@
         const href = el.href;
         const refId = `#L${linkCounter++}`;
         linkMap.set(refId, href);
+        linkMap.set(refId.toLowerCase(), href);
         linkMap.set(agentId, href);
+        linkElementMap.set(refId.toLowerCase(), el);
         details = ` [ref="${refId}"] [url="${href}"]`;
       } else if (tagName === 'input' || tagName === 'textarea') {
         const type = el.type || 'text';
@@ -91,13 +224,14 @@
       treeLines.push(`[${agentId}] ${role.toUpperCase()}: "${text}"${details}${isFocused} ${pos}`);
     }
 
-    const focusedEl = document.activeElement instanceof HTMLElement ? {
-      tagName: document.activeElement.tagName.toLowerCase(),
-      type: document.activeElement.type,
-      placeholder: document.activeElement.placeholder,
-      name: document.activeElement.name,
-      value: document.activeElement.value,
-      isInput: ['input', 'textarea', 'select'].includes(document.activeElement.tagName.toLowerCase()),
+    const active = document.activeElement;
+    const focusedEl = active instanceof Element ? {
+      tagName: active.tagName.toLowerCase(),
+      type: active.type,
+      placeholder: active.placeholder,
+      name: active.name,
+      value: active.value,
+      isInput: ['input', 'textarea', 'select'].includes(active.tagName.toLowerCase()) || (active instanceof HTMLElement && active.isContentEditable),
     } : null;
 
     return {
@@ -108,28 +242,58 @@
     };
   }
 
+  function resolveLinkRef(target) {
+    const clean = String(target || '').trim().replace(/^\[+|\]+$/g, '').trim();
+    const match = clean.match(/^#?L(\d+)$/i);
+    if (!match) return null;
+    const refKey = `#l${match[1]}`;
+    const el = linkElementMap.get(refKey);
+    const href = linkMap.get(refKey) || linkMap.get(`#L${match[1]}`);
+    if (!el && !href) return null;
+    return { refId: `#L${match[1]}`, el: el && el.isConnected ? el : null, href: href || '' };
+  }
+
   function findElement(target) {
     if (!target) return null;
-    const clean = target.trim();
+    const clean = String(target).trim();
+    const unbracketed = clean.replace(/^\[+|\]+$/g, '').trim();
 
-    // Check data-agent-id
+    // Check data-agent-id (including bracketed [el-5] and case variations)
     if (elementMap.has(clean)) return elementMap.get(clean);
+    if (elementMap.has(unbracketed)) return elementMap.get(unbracketed);
+    if (elementMap.has(unbracketed.toLowerCase())) return elementMap.get(unbracketed.toLowerCase());
+
     if (clean.startsWith('[data-agent-id=')) {
       const match = clean.match(/data-agent-id=['"]([^'"]+)['"]/);
       if (match && elementMap.has(match[1])) return elementMap.get(match[1]);
     }
-    const byAttr = document.querySelector(`[data-agent-id="${clean}"]`);
-    if (byAttr instanceof HTMLElement) return byAttr;
+
+    const byAttr =
+      document.querySelector(`[data-agent-id="${unbracketed}"]`) ||
+      (unbracketed !== clean ? document.querySelector(`[data-agent-id="${clean}"]`) : null);
+    if (byAttr instanceof Element) return byAttr;
+
+    // Check link reference (#L1 / [#L1])
+    const linkRef = resolveLinkRef(clean);
+    if (linkRef?.el) return linkRef.el;
 
     // Check CSS selector
     try {
       const byQuery = document.querySelector(clean);
-      if (byQuery instanceof HTMLElement) return byQuery;
+      if (byQuery instanceof Element) return byQuery;
     } catch (_) {}
 
-    // Check text fallback
+    // Check text / attribute fallback (exact match first, then substring)
+    const lowerTarget = unbracketed.toLowerCase();
     for (const [, el] of elementMap.entries()) {
-      if (el.innerText && el.innerText.trim().toLowerCase() === clean.toLowerCase()) {
+      const label = getElementLabelText(el).toLowerCase();
+      if (label && label === lowerTarget) {
+        return el;
+      }
+    }
+    for (const [, el] of elementMap.entries()) {
+      const label = getElementLabelText(el).toLowerCase();
+      if (label && label.includes(lowerTarget)) {
         return el;
       }
     }
@@ -137,9 +301,22 @@
     return null;
   }
 
+  function resolveTargetOrCoords(params) {
+    const rawTarget = String(params?.target || '').trim();
+    if (rawTarget) {
+      const el = findElement(rawTarget);
+      if (el) return { el, clientX: null, clientY: null };
+    }
+    if (typeof params?.x === 'number' && Number.isFinite(params.x) && typeof params?.y === 'number' && Number.isFinite(params.y)) {
+      const el = document.elementFromPoint(params.x, params.y) || document.body || document.documentElement;
+      return { el, clientX: params.x, clientY: params.y };
+    }
+    return { el: null, clientX: null, clientY: null };
+  }
+
   // Listen for actions dispatched from extension background.js
   browser.runtime.onMessage.addListener((request, _sender, sendResponse) => {
-    const { action, params } = request;
+    const { action, params = {} } = request;
 
     if (action === 'getPageData') {
       const data = scanInteractiveElements();
@@ -148,43 +325,128 @@
     }
 
     if (action === 'click') {
-      const el = findElement(params.target);
+      const linkRef = resolveLinkRef(params.target);
+      if (linkRef && !linkRef.el && linkRef.href) {
+        const lowerHref = linkRef.href.toLowerCase();
+        if (lowerHref.startsWith('http://') || lowerHref.startsWith('https://') || lowerHref.startsWith('/')) {
+          sendResponse({ success: true, message: `Navigating to link ${linkRef.refId}` });
+          window.location.assign(linkRef.href);
+          return true;
+        }
+      }
+
+      const { el, clientX: optX, clientY: optY } = resolveTargetOrCoords(params);
       if (!el) {
-        sendResponse({ success: false, message: `Element not found: ${params.target}` });
+        sendResponse({ success: false, message: `Element not found: ${params.target || '(no target)'}` });
         return true;
       }
 
-      el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-      el.focus();
-
+      if (typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+      }
       const rect = el.getBoundingClientRect();
-      const clientX = rect.left + rect.width / 2;
-      const clientY = rect.top + rect.height / 2;
+      const clientX = optX !== null ? optX : rect.left + rect.width / 2;
+      const clientY = optY !== null ? optY : rect.top + rect.height / 2;
 
-      const opts = { bubbles: true, cancelable: true, view: window, clientX, clientY };
-      el.dispatchEvent(new MouseEvent('mouseenter', opts));
-      el.dispatchEvent(new MouseEvent('mouseover', opts));
-      el.dispatchEvent(new MouseEvent('mousedown', opts));
-      el.dispatchEvent(new MouseEvent('mouseup', opts));
-      el.click();
+      dispatchPointerAndMouseClick(el, clientX, clientY, 1);
 
       setTimeout(() => {
-        sendResponse({ success: true, message: `Clicked ${params.target}` });
-      }, 300);
+        sendResponse({ success: true, message: `Clicked ${params.target || `(${clientX}, ${clientY})`}` });
+      }, 250);
+      return true;
+    }
+
+    if (action === 'double_click') {
+      const { el, clientX: optX, clientY: optY } = resolveTargetOrCoords(params);
+      if (!el) {
+        sendResponse({ success: false, message: `Element not found for double_click: ${params.target || '(no target)'}` });
+        return true;
+      }
+      if (typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+      }
+      const rect = el.getBoundingClientRect();
+      const clientX = optX !== null ? optX : rect.left + rect.width / 2;
+      const clientY = optY !== null ? optY : rect.top + rect.height / 2;
+
+      dispatchPointerAndMouseClick(el, clientX, clientY, 1);
+      dispatchPointerAndMouseClick(el, clientX, clientY, 2);
+      const clickTarget = resolveClickableNode(el);
+      clickTarget.dispatchEvent(
+        new MouseEvent('dblclick', {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          clientX,
+          clientY,
+          detail: 2,
+          button: 0,
+        })
+      );
+
+      setTimeout(() => {
+        sendResponse({ success: true, message: `Double-clicked ${params.target || `(${clientX}, ${clientY})`}` });
+      }, 250);
+      return true;
+    }
+
+    if (action === 'right_click') {
+      const { el, clientX: optX, clientY: optY } = resolveTargetOrCoords(params);
+      if (!el) {
+        sendResponse({ success: false, message: `Element not found for right_click: ${params.target || '(no target)'}` });
+        return true;
+      }
+      if (typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+      }
+      const rect = el.getBoundingClientRect();
+      const clientX = optX !== null ? optX : rect.left + rect.width / 2;
+      const clientY = optY !== null ? optY : rect.top + rect.height / 2;
+      const opts = { bubbles: true, cancelable: true, view: window, clientX, clientY, button: 2, buttons: 2 };
+      if (typeof PointerEvent === 'function') {
+        el.dispatchEvent(new PointerEvent('pointerdown', { ...opts, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+      }
+      el.dispatchEvent(new MouseEvent('mousedown', opts));
+      if (typeof PointerEvent === 'function') {
+        el.dispatchEvent(new PointerEvent('pointerup', { ...opts, buttons: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+      }
+      el.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+      el.dispatchEvent(new MouseEvent('contextmenu', { ...opts, buttons: 0 }));
+
+      setTimeout(() => {
+        sendResponse({ success: true, message: `Right-clicked ${params.target || `(${clientX}, ${clientY})`}` });
+      }, 250);
       return true;
     }
 
     if (action === 'type') {
-      const el = findElement(params.target);
+      const hasTarget = String(params.target || '').trim().length > 0;
+      let el = hasTarget ? findElement(params.target) : document.activeElement;
+      if (!hasTarget && (!el || el === document.body || el === document.documentElement)) {
+        el = null;
+      }
       if (!el) {
-        sendResponse({ success: false, message: `Input element not found: ${params.target}` });
+        sendResponse({
+          success: false,
+          message: hasTarget ? `Input element not found: ${params.target}` : 'No target specified and no editable element is currently focused.',
+        });
         return true;
       }
 
-      el.scrollIntoView({ behavior: 'instant', block: 'center' });
-      el.focus();
+      if (typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'instant', block: 'center' });
+      }
+      if (typeof el.focus === 'function') el.focus();
 
-      const nextVal = params.value || '';
+      const nextVal = String(params.value ?? '');
+      if (el instanceof HTMLSelectElement) {
+        const selRes = selectOptionOnElement(el, nextVal);
+        setTimeout(() => {
+          sendResponse(selRes);
+        }, 200);
+        return true;
+      }
+
       if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
         const proto = el instanceof HTMLTextAreaElement
           ? HTMLTextAreaElement.prototype
@@ -197,21 +459,25 @@
         }
       } else if ('value' in el) {
         el.value = nextVal;
+      } else if (el instanceof HTMLElement && el.isContentEditable) {
+        el.textContent = nextVal;
+      } else if (isTextLikeElement(el)) {
+        el.textContent = nextVal;
       } else {
-        el.innerText = nextVal;
+        el.textContent = nextVal;
       }
 
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
 
       if (params.submit) {
-        const form = el.form || el.closest('form');
+        const form = el.form || el.closest?.('form');
         if (form) {
           if (typeof form.requestSubmit === 'function') {
             form.requestSubmit();
           } else {
             form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-            form.submit();
+            if (typeof form.submit === 'function') form.submit();
           }
         } else {
           el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
@@ -220,18 +486,184 @@
       }
 
       setTimeout(() => {
-        sendResponse({ success: true, message: `Typed into ${params.target}` });
-      }, 300);
+        sendResponse({ success: true, message: `Typed into ${params.target || 'active element'}` });
+      }, 250);
+      return true;
+    }
+
+    if (action === 'select_option') {
+      let el = findElement(params.target);
+      if (el && !(el instanceof HTMLSelectElement)) {
+        el = el.closest?.('select') || el.querySelector?.('select') || el;
+      }
+      if (!el) {
+        sendResponse({ success: false, message: `Select element not found: ${params.target}` });
+        return true;
+      }
+      if (typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'instant', block: 'center' });
+      }
+      const res = selectOptionOnElement(el, params.value);
+      setTimeout(() => {
+        sendResponse(res);
+      }, 200);
+      return true;
+    }
+
+    if (action === 'drag_and_drop') {
+      const srcEl = findElement(params.source) ||
+        (typeof params.from_x === 'number' && typeof params.from_y === 'number'
+          ? document.elementFromPoint(params.from_x, params.from_y)
+          : null);
+      const dstEl = findElement(params.target) ||
+        (typeof params.x === 'number' && typeof params.y === 'number'
+          ? document.elementFromPoint(params.x, params.y)
+          : null);
+      if (!srcEl || !dstEl) {
+        sendResponse({
+          success: false,
+          message: `drag_and_drop could not resolve ${!srcEl ? `source (${params.source})` : `target (${params.target})`}`,
+        });
+        return true;
+      }
+      if (typeof srcEl.scrollIntoView === 'function') srcEl.scrollIntoView({ behavior: 'instant', block: 'center' });
+      if (typeof dstEl.scrollIntoView === 'function') dstEl.scrollIntoView({ behavior: 'instant', block: 'center' });
+      const sRect = srcEl.getBoundingClientRect();
+      const dRect = dstEl.getBoundingClientRect();
+      const sx = typeof params.from_x === 'number' ? params.from_x : sRect.left + sRect.width / 2;
+      const sy = typeof params.from_y === 'number' ? params.from_y : sRect.top + sRect.height / 2;
+      const dx = typeof params.x === 'number' ? params.x : dRect.left + dRect.width / 2;
+      const dy = typeof params.y === 'number' ? params.y : dRect.top + dRect.height / 2;
+
+      let dataTransfer = null;
+      try {
+        if (typeof DataTransfer === 'function') dataTransfer = new DataTransfer();
+      } catch (_) {}
+
+      const startOpts = { bubbles: true, cancelable: true, view: window, clientX: sx, clientY: sy, button: 0, buttons: 1 };
+      const dropOpts = { bubbles: true, cancelable: true, view: window, clientX: dx, clientY: dy, button: 0, buttons: 0 };
+
+      if (typeof PointerEvent === 'function') {
+        srcEl.dispatchEvent(new PointerEvent('pointerdown', { ...startOpts, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+      }
+      srcEl.dispatchEvent(new MouseEvent('mousedown', startOpts));
+
+      try {
+        if (typeof DragEvent === 'function') {
+          srcEl.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, clientX: sx, clientY: sy, dataTransfer }));
+          dstEl.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, clientX: dx, clientY: dy, dataTransfer }));
+          dstEl.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, clientX: dx, clientY: dy, dataTransfer }));
+          dstEl.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, clientX: dx, clientY: dy, dataTransfer }));
+          srcEl.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, clientX: dx, clientY: dy, dataTransfer }));
+        }
+      } catch (_) {}
+
+      dstEl.dispatchEvent(new MouseEvent('mousemove', { ...dropOpts, buttons: 1 }));
+      if (typeof PointerEvent === 'function') {
+        dstEl.dispatchEvent(new PointerEvent('pointerup', { ...dropOpts, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+      }
+      dstEl.dispatchEvent(new MouseEvent('mouseup', dropOpts));
+
+      setTimeout(() => {
+        sendResponse({ success: true, message: `Dragged ${params.source} to ${params.target}` });
+      }, 250);
       return true;
     }
 
     if (action === 'scroll') {
-      const dir = params.direction === 'up' ? -1 : 1;
-      const amount = (params.amount || 400) * dir;
-      window.scrollBy({ top: amount, behavior: 'instant' });
+      const normalizedDir = String(params.direction || 'down').trim().toLowerCase() === 'up' ? 'up' : 'down';
+      const dir = normalizedDir === 'up' ? -1 : 1;
+      const requestedAmount = (Number(params.amount) || 400) * dir;
+      let moved = false;
+      let actualDelta = 0;
+
+      // Try inner scrollable container at (x, y) if provided
+      if (typeof params.x === 'number' && Number.isFinite(params.x) && typeof params.y === 'number' && Number.isFinite(params.y)) {
+        let node = document.elementFromPoint(params.x, params.y);
+        while (node && node !== document.body && node !== document.documentElement) {
+          const style = window.getComputedStyle(node);
+          const scrollable =
+            node.scrollHeight > node.clientHeight + 2 &&
+            /(auto|scroll|overlay)/.test(style.overflowY || style.overflow || '');
+          if (scrollable) {
+            const beforeTop = node.scrollTop;
+            node.scrollTop += requestedAmount;
+            actualDelta = node.scrollTop - beforeTop;
+            moved = Math.abs(actualDelta) >= 1;
+            break;
+          }
+          node = node.parentElement;
+        }
+      }
+
+      if (!moved) {
+        const beforeY = window.scrollY;
+        window.scrollBy({ top: requestedAmount, behavior: 'instant' });
+        actualDelta = window.scrollY - beforeY;
+        moved = Math.abs(actualDelta) >= 1;
+      }
+
       setTimeout(() => {
-        sendResponse({ success: true, message: `Scrolled ${params.direction}` });
+        sendResponse({
+          success: true,
+          message: moved ? `Scrolled ${normalizedDir}` : `scroll(${normalizedDir}) reached scroll limit (moved 0px).`,
+          lastScrollResult: {
+            moved,
+            deltaY: actualDelta,
+            ...(moved ? {} : { error: `scroll(${normalizedDir}) moved 0px.` }),
+          },
+        });
       }, 200);
+      return true;
+    }
+
+    if (action === 'scroll_to_text') {
+      const query = String(params.text || '').trim().toLowerCase();
+      if (!query) {
+        sendResponse({ success: false, message: 'scroll_to_text requires a non-empty text query.' });
+        return true;
+      }
+      const candidates = Array.from(document.querySelectorAll('h1,h2,h3,h4,p,li,a,button,span,div,td,th,label'));
+      let best = null;
+      let bestLen = Infinity;
+      for (const node of candidates) {
+        if (!(node instanceof Element)) continue;
+        const txt = String(node.textContent || '').trim();
+        if (!txt || txt.length > bestLen) continue;
+        if (txt.toLowerCase().includes(query)) {
+          const rect = node.getBoundingClientRect();
+          if (rect.width > 0 || rect.height > 0) {
+            best = node;
+            bestLen = txt.length;
+          }
+        }
+      }
+      if (!best) {
+        sendResponse({ success: false, message: `Text "${params.text}" not found on page.` });
+        return true;
+      }
+      if (typeof best.scrollIntoView === 'function') {
+        best.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+      }
+      setTimeout(() => {
+        sendResponse({ success: true, message: `Scrolled to text "${params.text}"` });
+      }, 200);
+      return true;
+    }
+
+    if (action === 'go_back') {
+      window.history.back();
+      setTimeout(() => {
+        sendResponse({ success: true, message: 'Navigated back in history' });
+      }, 250);
+      return true;
+    }
+
+    if (action === 'go_forward') {
+      window.history.forward();
+      setTimeout(() => {
+        sendResponse({ success: true, message: 'Navigated forward in history' });
+      }, 250);
       return true;
     }
 
@@ -257,27 +689,35 @@
     }
 
     if (action === 'hover') {
-      const el = findElement(params.target);
+      const { el, clientX: optX, clientY: optY } = resolveTargetOrCoords(params);
       if (el) {
-        el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
-        el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-        sendResponse({ success: true, message: `Hovered ${params.target}` });
+        if (typeof el.scrollIntoView === 'function') {
+          el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+        }
+        const rect = el.getBoundingClientRect();
+        const clientX = optX !== null ? optX : rect.left + rect.width / 2;
+        const clientY = optY !== null ? optY : rect.top + rect.height / 2;
+        const opts = { bubbles: true, cancelable: true, view: window, clientX, clientY };
+        if (typeof PointerEvent === 'function') {
+          el.dispatchEvent(new PointerEvent('pointerover', { ...opts, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+          el.dispatchEvent(new PointerEvent('pointerenter', { ...opts, bubbles: false, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+        }
+        el.dispatchEvent(new MouseEvent('mouseover', opts));
+        el.dispatchEvent(new MouseEvent('mouseenter', { ...opts, bubbles: false }));
+        el.dispatchEvent(new MouseEvent('mousemove', opts));
+        sendResponse({ success: true, message: `Hovered ${params.target || `(${clientX}, ${clientY})`}` });
       } else {
-        sendResponse({ success: false, message: `Target not found for hover` });
+        sendResponse({ success: false, message: `Target not found for hover: ${params.target || '(no coords)'}` });
       }
       return true;
     }
 
     if (action === 'mouse_click') {
-      const clientX = params.x || 0;
-      const clientY = params.y || 0;
+      const clientX = Number(params.x) || 0;
+      const clientY = Number(params.y) || 0;
       const el = document.elementFromPoint(clientX, clientY) || document.body;
-      if (el instanceof HTMLElement) {
-        el.focus();
-        const opts = { bubbles: true, cancelable: true, view: window, clientX, clientY };
-        el.dispatchEvent(new MouseEvent('mousedown', opts));
-        el.dispatchEvent(new MouseEvent('mouseup', opts));
-        el.click();
+      if (el) {
+        dispatchPointerAndMouseClick(el, clientX, clientY, 1);
       }
       setTimeout(() => {
         sendResponse({ success: true, message: `Clicked at (${clientX}, ${clientY})` });
@@ -337,9 +777,20 @@
     if (action === 'clear_input') {
       const active = document.activeElement;
       if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
-        active.value = '';
+        const proto = active instanceof HTMLTextAreaElement
+          ? HTMLTextAreaElement.prototype
+          : HTMLInputElement.prototype;
+        const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+        if (descriptor && typeof descriptor.set === 'function') {
+          descriptor.set.call(active, '');
+        } else {
+          active.value = '';
+        }
         active.dispatchEvent(new Event('input', { bubbles: true }));
         active.dispatchEvent(new Event('change', { bubbles: true }));
+      } else if (active instanceof HTMLElement && active.isContentEditable) {
+        active.textContent = '';
+        active.dispatchEvent(new Event('input', { bubbles: true }));
       }
       setTimeout(() => {
         sendResponse({ success: true, message: 'Cleared input' });

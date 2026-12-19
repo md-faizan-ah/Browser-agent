@@ -82,11 +82,7 @@ export function registerBrowserNamingAndIcons(): void {
       txt = tParts.join(' ').trim();
     }
     if (!txt) {
-      if ((role === 'option' || role === 'menuitem') && el.childElementCount > 0) {
-        txt = (el as HTMLElement).innerText || el.textContent || '';
-      } else {
-        txt = el.textContent || '';
-      }
+      txt = el.textContent || '';
     }
     if ((!txt || !txt.trim()) && el.childElementCount > 0) {
       const altImg = el.querySelector('img[alt], [aria-label], [title]');
@@ -158,10 +154,16 @@ export function registerBrowserNamingAndIcons(): void {
   ): { hash: string; mode: 'name' | 'trailing' | 'badge' | 'input' } | undefined => {
     if (uniqueIconSvgs.length >= 56) return undefined;
 
+    const ctx = fn._ctx;
+    const includeAllIconSvgs = Boolean(ctx && ctx.includeAllIconSvgs);
+    const sentIconHashes: Set<string> | null = ctx && ctx.sentIconHashes ? ctx.sentIconHashes : null;
+    const svgHashCache: WeakMap<Element, { sig: string; hash: string }> =
+      w.__aiSvgHashCache || (w.__aiSvgHashCache = new WeakMap());
+
     let targetSvg: SVGSVGElement | null = null;
     if (mode === 'name') {
       if (el.tagName && el.tagName.toUpperCase() === 'SVG') {
-        const sr = el.getBoundingClientRect();
+        const sr = ctx ? fn.getRect(el) : el.getBoundingClientRect();
         if (sr.width >= 8 && sr.height >= 8 && sr.width <= 64 && sr.height <= 64) {
           targetSvg = el as unknown as SVGSVGElement;
         }
@@ -169,9 +171,9 @@ export function registerBrowserNamingAndIcons(): void {
         const svgs = el.querySelectorAll('svg');
         for (let si = 0; si < svgs.length; si++) {
           const cand = svgs[si] as SVGSVGElement;
-          const scs = window.getComputedStyle(cand);
+          const scs = ctx ? fn.getCs(cand) : window.getComputedStyle(cand);
           if (!scs || scs.display === 'none' || scs.visibility === 'hidden' || Number(scs.opacity) <= 0) continue;
-          const sr = cand.getBoundingClientRect();
+          const sr = ctx ? fn.getRect(cand) : cand.getBoundingClientRect();
           if (sr.width >= 8 && sr.height >= 8 && sr.width <= 64 && sr.height <= 64) {
             targetSvg = cand;
             break;
@@ -181,16 +183,16 @@ export function registerBrowserNamingAndIcons(): void {
     } else if (mode === 'input') {
       let wrap: HTMLElement | null = el.parentElement;
       for (let up = 0; up < 2 && wrap && wrap !== body; up++) {
-        const wr = wrap.getBoundingClientRect();
+        const wr = ctx ? fn.getRect(wrap) : wrap.getBoundingClientRect();
         if (wr.height > 72 || wr.width > 760) break;
         if (wrap.querySelectorAll('input:not([type="hidden"]), textarea, select').length !== 1) break;
         const svgs = wrap.querySelectorAll('svg');
         for (let si = 0; si < svgs.length; si++) {
           const cand = svgs[si] as SVGSVGElement;
           if (cand.closest && cand.closest('button, a, [role="button"], [role="link"]')) continue;
-          const scs = window.getComputedStyle(cand);
+          const scs = ctx ? fn.getCs(cand) : window.getComputedStyle(cand);
           if (!scs || scs.display === 'none' || scs.visibility === 'hidden' || Number(scs.opacity) <= 0) continue;
-          const sr = cand.getBoundingClientRect();
+          const sr = ctx ? fn.getRect(cand) : cand.getBoundingClientRect();
           if (sr.width >= 8 && sr.height >= 8 && sr.width <= 32 && sr.height <= 32) {
             targetSvg = cand;
             break;
@@ -204,9 +206,9 @@ export function registerBrowserNamingAndIcons(): void {
       if (svgs.length === 0 || svgs.length > 2) return undefined;
       for (let si = 0; si < svgs.length; si++) {
         const cand = svgs[si] as SVGSVGElement;
-        const scs = window.getComputedStyle(cand);
+        const scs = ctx ? fn.getCs(cand) : window.getComputedStyle(cand);
         if (!scs || scs.display === 'none' || scs.visibility === 'hidden' || Number(scs.opacity) <= 0) continue;
-        const sr = cand.getBoundingClientRect();
+        const sr = ctx ? fn.getRect(cand) : cand.getBoundingClientRect();
         if (sr.width >= 8 && sr.height >= 8 && sr.width <= 36 && sr.height <= 36) {
           targetSvg = cand;
           break;
@@ -215,13 +217,13 @@ export function registerBrowserNamingAndIcons(): void {
     } else {
       const svgs = el.querySelectorAll('svg');
       if (svgs.length === 0 || svgs.length > 2) return undefined;
-      const btnRect = el.getBoundingClientRect();
+      const btnRect = ctx ? fn.getRect(el) : el.getBoundingClientRect();
       let bestRight = -Infinity;
       for (let si = 0; si < svgs.length; si++) {
         const cand = svgs[si] as SVGSVGElement;
-        const scs = window.getComputedStyle(cand);
+        const scs = ctx ? fn.getCs(cand) : window.getComputedStyle(cand);
         if (!scs || scs.display === 'none' || scs.visibility === 'hidden' || Number(scs.opacity) <= 0) continue;
-        const sr = cand.getBoundingClientRect();
+        const sr = ctx ? fn.getRect(cand) : cand.getBoundingClientRect();
         if (sr.width < 6 || sr.height < 6 || sr.width > 28 || sr.height > 28) continue;
         if (svgs.length > 1 && sr.left + sr.width * 0.5 < btnRect.left + btnRect.width * 0.45) continue;
         if (sr.right >= bestRight) {
@@ -234,6 +236,20 @@ export function registerBrowserNamingAndIcons(): void {
     if (!targetSvg) return undefined;
 
     try {
+      const svgCs: CSSStyleDeclaration = ctx ? fn.getCs(targetSvg) : window.getComputedStyle(targetSvg);
+      const cssTf = (svgCs.transform || '').trim();
+      const firstChildEl = targetSvg.firstElementChild;
+      const quickSig =
+        `${targetSvg.getAttribute('class') || ''}|${cssTf}|${targetSvg.childElementCount}|` +
+        `${targetSvg.getAttribute('viewBox') || ''}|${firstChildEl?.getAttribute('d')?.slice(0, 28) || ''}|` +
+        `${firstChildEl?.getAttribute('href') || firstChildEl?.getAttribute('xlink:href') || ''}`;
+      if (!includeAllIconSvgs && sentIconHashes) {
+        const cachedSvg = svgHashCache.get(targetSvg);
+        if (cachedSvg && cachedSvg.sig === quickSig && sentIconHashes.has(cachedSvg.hash)) {
+          return { hash: cachedSvg.hash, mode };
+        }
+      }
+
       const clone = targetSvg.cloneNode(true) as SVGSVGElement;
       const noiseNodes = clone.querySelectorAll('title, desc, script, style, animate, animateTransform, animateMotion');
       for (let ni = noiseNodes.length - 1; ni >= 0; ni--) {
@@ -278,7 +294,7 @@ export function registerBrowserNamingAndIcons(): void {
         for (let pi = 0; pi < cloneShapes.length; pi++) {
           const oShape = origShapes[pi];
           const cShape = cloneShapes[pi];
-          const pcs = window.getComputedStyle(oShape);
+          const pcs = ctx ? fn.getCs(oShape) : window.getComputedStyle(oShape);
           if (pcs.display === 'none' || pcs.visibility === 'hidden') {
             cShape.setAttribute('display', 'none');
             continue;
@@ -307,14 +323,13 @@ export function registerBrowserNamingAndIcons(): void {
         }
       }
 
-      const svgCs = window.getComputedStyle(targetSvg);
       let vb = (clone.getAttribute('viewBox') || '').trim();
       if (!vb) {
         const baseVal = targetSvg.viewBox?.baseVal;
         if (baseVal && baseVal.width > 0 && baseVal.height > 0) {
           vb = `${baseVal.x} ${baseVal.y} ${baseVal.width} ${baseVal.height}`;
         } else {
-          const sr = targetSvg.getBoundingClientRect();
+          const sr = ctx ? fn.getRect(targetSvg) : targetSvg.getBoundingClientRect();
           const vwAttr = parseFloat(clone.getAttribute('width') || '0');
           const vhAttr = parseFloat(clone.getAttribute('height') || '0');
           const vbW = vwAttr > 0 ? vwAttr : Math.max(16, Math.round(sr.width || 24));
@@ -325,7 +340,6 @@ export function registerBrowserNamingAndIcons(): void {
       }
 
       // Bake CSS 2D transform (e.g. rotate(180deg) / rotate(90deg) chevrons) into SVG coordinates
-      const cssTf = (svgCs.transform || '').trim();
       if (cssTf && cssTf !== 'none' && cssTf.startsWith('matrix(')) {
         const parts = cssTf
           .slice(7, -1)
@@ -378,9 +392,14 @@ export function registerBrowserNamingAndIcons(): void {
         h = Math.imul(h, 16777619);
       }
       const hash = (h >>> 0).toString(36);
-      if (!seenIconHashes.has(hash)) {
+      svgHashCache.set(targetSvg, { sig: quickSig, hash });
+      const alreadySent = !includeAllIconSvgs && Boolean(sentIconHashes && sentIconHashes.has(hash));
+      if (!alreadySent && !seenIconHashes.has(hash)) {
         seenIconHashes.add(hash);
         uniqueIconSvgs.push({ hash, svg: markup });
+        if (sentIconHashes && sentIconHashes.size < 600) {
+          sentIconHashes.add(hash);
+        }
       }
       return { hash, mode };
     } catch {

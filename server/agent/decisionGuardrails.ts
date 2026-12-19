@@ -1,4 +1,11 @@
-import { isGenericSearchHost, parseAxtSnapshot } from '../../actionVerification.ts';
+import {
+  coerceFiniteNumber,
+  isGenericSearchHost,
+  normalizeActionPayload,
+  normalizeActionType,
+  parseAxtSnapshot,
+} from '../../actionVerification.ts';
+export { coerceFiniteNumber, normalizeActionPayload, normalizeActionType };
 import type { ActionReceipt, UiProfile } from '../../src/types/browser.ts';
 import {
   extractNormalizedHost,
@@ -35,8 +42,10 @@ const ACTIVE_BROWSER_ACTIONS = new Set([
   'request_replan',
 ]);
 
+// Canonical aliases & payload normalization live in actionVerification.ts so both guardrails and receipts share one source.
+
 export function buildSemanticRepeatKey(action: any, preTree: string = ''): string | undefined {
-  const type = String(action?.type || '').toLowerCase().trim();
+  const type = normalizeActionType(action?.type);
   if (
     !type ||
     type === 'wait' ||
@@ -61,19 +70,21 @@ export function buildSemanticRepeatKey(action: any, preTree: string = ''): strin
     return `click_visual:${labelPart}${rolePart}${regPart}`;
   }
   if (type === 'click_at' || type === 'hover_at') {
-    if (typeof action?.x === 'number' && typeof action?.y === 'number') {
-      return `${type}:${Math.round(action.x)},${Math.round(action.y)}`;
+    const nx = coerceFiniteNumber(action?.x);
+    const ny = coerceFiniteNumber(action?.y);
+    if (nx !== undefined && ny !== undefined) {
+      return `${type}:${Math.round(nx)},${Math.round(ny)}`;
     }
     return `${type}:unknown`;
   }
   if (type === 'press_key') {
-    return `press_key:${String(action?.key || '').trim().toLowerCase()}:${String(action?.target || 'focused').trim().toLowerCase()}`;
+    return `press_key:${String(action?.key || action?.value || '').trim().toLowerCase()}:${String(action?.target || 'focused').trim().toLowerCase()}`;
   }
   if (type === 'switch_tab' || type === 'close_tab') {
     return `${type}:${String(action?.tab_id || action?.target || 'missing').trim().toLowerCase()}`;
   }
 
-  const targetId = typeof action?.target === 'string' ? action.target.trim().toLowerCase() : '';
+  const targetId = typeof action?.target === 'string' ? action.target.trim().replace(/^\[+|\]+$/g, '').toLowerCase() : '';
   const preSnapNode = targetId && preTree ? parseAxtSnapshot(preTree).byId.get(targetId) : undefined;
   const fallbackTextIdentity = !targetId && action?.text
     ? `${action?.role ? `${String(action.role).trim().toLowerCase()}:` : ''}"${String(action.text).toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 40)}"${action?.region && action.region !== 'any' ? `:${action.region}` : ''}`
@@ -83,13 +94,13 @@ export function buildSemanticRepeatKey(action: any, preTree: string = ''): strin
     : fallbackTextIdentity || targetId || 'focused';
 
   if (type === 'type') {
-    return `type:${targetIdentity}:${String(action?.value ?? '').trim().slice(0, 32)}`;
+    return `type:${targetIdentity}:${String(action?.value ?? action?.text ?? '').trim().slice(0, 32)}`;
   }
   if (type === 'select_option') {
     return `select_option:${targetIdentity}:${String(action?.value ?? action?.text ?? '').trim().toLowerCase().slice(0, 32)}`;
   }
   if (type === 'paste_data') {
-    return `paste_data:${targetIdentity}:${String(action?.value ?? action?.text ?? '').trim().slice(0, 32)}`;
+    return `paste_data:${targetIdentity}:${String(action?.value ?? action?.data ?? action?.text ?? '').trim().slice(0, 32)}`;
   }
   return `${type}:${targetIdentity}`;
 }
@@ -128,8 +139,10 @@ export function normalizeAgentDecision(input: {
     const explicitShouldCallMyself =
       typeof decision.should_call_myself === 'boolean' ? decision.should_call_myself : null;
 
-    if (!decision.action || typeof decision.action !== 'object' || !decision.action.type) {
+    if (!decision.action || typeof decision.action !== 'object' || !normalizeActionType(decision.action.type)) {
       decision.action = { type: 'wait', summary: 'Waiting for browser update' };
+    } else {
+      normalizeActionPayload(decision.action);
     }
     if (!decision.thought) decision.thought = '';
     if (!decision.visual_summary) decision.visual_summary = '';
@@ -137,11 +150,11 @@ export function normalizeAgentDecision(input: {
     if (!decision.timestamp) decision.timestamp = new Date().toISOString();
     if ('should_bother_user' in decision) delete decision.should_bother_user;
     if (typeof decision.should_call_myself !== 'boolean') {
-      decision.should_call_myself = String(decision.action.type).toLowerCase() !== 'finish';
+      decision.should_call_myself = normalizeActionType(decision.action.type) !== 'finish';
     }
 
     const textLower = (decision.agent_text || '').toLowerCase().trim();
-    const actionTypeLower = String(decision.action?.type || '').toLowerCase();
+    const actionTypeLower = normalizeActionType(decision.action?.type);
 
     const hasQuestionToUser =
       textLower.includes('please specify') ||
@@ -170,7 +183,10 @@ export function normalizeAgentDecision(input: {
     const isAskingUser =
       actionTypeLower !== 'finish' &&
       decision.task_status !== 'stop' &&
-      hasQuestionToUser;
+      hasQuestionToUser &&
+      (!ACTIVE_BROWSER_ACTIONS.has(actionTypeLower) ||
+        explicitShouldCallMyself === false ||
+        decision.task_status === 'pause');
 
     if (decision.task_status) {
       const s = String(decision.task_status).toLowerCase();
@@ -395,89 +411,99 @@ export function normalizeAgentDecision(input: {
 }
 
 export function buildBrainActionKey(action: any, preTree: string): string | undefined {
-  const preTargetSnapBrain = action?.target
-    ? parseAxtSnapshot(preTree).byId.get(String(action.target).trim().toLowerCase())
+  const type = normalizeActionType(action?.type);
+  const targetClean = typeof action?.target === 'string' ? action.target.trim().replace(/^\[+|\]+$/g, '') : '';
+  const preTargetSnapBrain = targetClean
+    ? parseAxtSnapshot(preTree).byId.get(targetClean.toLowerCase())
     : undefined;
   const semanticTargetSuffix = preTargetSnapBrain?.name
     ? `:"${preTargetSnapBrain.name.slice(0, 32)}"`
     : '';
+  const nx = coerceFiniteNumber(action?.x);
+  const ny = coerceFiniteNumber(action?.y);
+  const nFromX = coerceFiniteNumber(action?.from_x);
+  const nFromY = coerceFiniteNumber(action?.from_y);
 
-  if (action?.type === 'click_visual' && (action?.text || action?.target)) {
+  if (type === 'click_visual' && (action?.text || targetClean)) {
     const rolePart = action?.role ? `:role=${String(action.role).toLowerCase().trim()}` : '';
     const regPart = action?.region && action.region !== 'any' ? `:reg=${String(action.region).toLowerCase().trim()}` : '';
-    return `click_visual:${String(action.text || action.target).toLowerCase().trim().slice(0, 40)}${rolePart}${regPart}`;
+    return `click_visual:${String(action.text || targetClean).toLowerCase().trim().slice(0, 40)}${rolePart}${regPart}`;
   }
-  if (action?.type === 'click_at' && typeof action?.x === 'number' && typeof action?.y === 'number') {
-    return `click_at:${Math.round(action.x)},${Math.round(action.y)}`;
+  if (type === 'click_at' && nx !== undefined && ny !== undefined) {
+    return `click_at:${Math.round(nx)},${Math.round(ny)}`;
   }
-  if (action?.type === 'hover_at' && typeof action?.x === 'number' && typeof action?.y === 'number') {
-    return `hover_at:${Math.round(action.x)},${Math.round(action.y)}`;
+  if (type === 'hover_at' && nx !== undefined && ny !== undefined) {
+    return `hover_at:${Math.round(nx)},${Math.round(ny)}`;
   }
-  if (action?.type === 'zoom_inspect' && typeof action?.x === 'number' && typeof action?.y === 'number') {
-    return `zoom_inspect:${Math.round(action.x)},${Math.round(action.y)}`;
+  if (type === 'zoom_inspect' && nx !== undefined && ny !== undefined) {
+    return `zoom_inspect:${Math.round(nx)},${Math.round(ny)}`;
   }
-  if (action?.type === 'paste_data') {
-    return `paste_data:${action.format || 'text'}:${String(action.value || action.text || '').slice(0, 28)}`;
+  if (type === 'paste_data') {
+    return `paste_data:${action.format || 'text'}:${String(action.value ?? action.data ?? action.text ?? '').slice(0, 28)}`;
   }
-  if (action?.type === 'copy_read') {
-    return `copy_read:${action.select_all ? 'all' : 'sel'}:${action.target || 'focused'}`;
+  if (type === 'copy_read') {
+    return `copy_read:${action.select_all ? 'all' : 'sel'}:${targetClean || 'focused'}`;
   }
-  if (action?.type === 'run_macro') {
+  if (type === 'run_macro') {
     return `run_macro:${Array.isArray(action.steps) ? action.steps.length : 0}:${JSON.stringify((action.steps || []).slice(0, 2)).slice(0, 36)}`;
   }
-  if (action?.type === 'double_click') {
+  if (type === 'double_click') {
     const targetPart =
-      action.target ||
-      (typeof action.x === 'number' && typeof action.y === 'number'
-        ? `${Math.round(action.x)},${Math.round(action.y)}`
+      targetClean ||
+      (nx !== undefined && ny !== undefined
+        ? `${Math.round(nx)},${Math.round(ny)}`
         : 'unknown');
     return `double_click:${targetPart}${semanticTargetSuffix}`;
   }
-  if (action?.type === 'type' && !action?.target) {
-    return `type:focused:${String(action.value || '').slice(0, 24)}`;
+  if (type === 'type' && !targetClean) {
+    return `type:focused:${String(action.value ?? action.text ?? '').slice(0, 24)}`;
   }
-  if (action?.type === 'drag_and_drop') {
+  if (type === 'drag_and_drop') {
     const fromPart =
       action.source ||
-      (typeof action.from_x === 'number' && typeof action.from_y === 'number'
-        ? `${Math.round(action.from_x)},${Math.round(action.from_y)}`
+      (nFromX !== undefined && nFromY !== undefined
+        ? `${Math.round(nFromX)},${Math.round(nFromY)}`
         : 'path');
     const toPart =
-      action.target ||
-      (typeof action.x === 'number' && typeof action.y === 'number'
-        ? `${Math.round(action.x)},${Math.round(action.y)}`
+      targetClean ||
+      (nx !== undefined && ny !== undefined
+        ? `${Math.round(nx)},${Math.round(ny)}`
         : `pts${Array.isArray(action.path) ? action.path.length : 0}`);
     return `drag_and_drop:${fromPart}:${toPart}`;
   }
-  if (action?.type === 'scroll') {
+  if (type === 'scroll') {
     const coordPart =
-      typeof action.x === 'number' && typeof action.y === 'number'
-        ? `${Math.round(action.x)},${Math.round(action.y)}`
+      nx !== undefined && ny !== undefined
+        ? `${Math.round(nx)},${Math.round(ny)}`
         : 'auto';
-    return `scroll:${action.direction || 'down'}:${coordPart}`;
+    const dir = String(action.direction || 'down').trim().toLowerCase() === 'up' ? 'up' : 'down';
+    return `scroll:${dir}:${coordPart}`;
   }
-  if (action?.type === 'scroll_to_text' && (action?.text || action?.value || action?.target)) {
-    return `scroll_to_text:${String(action.text || action.value || action.target).toLowerCase().trim().slice(0, 35)}`;
+  if (type === 'scroll_to_text' && (action?.text || action?.value || targetClean)) {
+    return `scroll_to_text:${String(action.text || action.value || targetClean).toLowerCase().trim().slice(0, 35)}`;
   }
-  if (action?.type === 'select_option' && action?.target) {
-    return `select_option:${action.target}:${String(action.value || action.text || '').toLowerCase().trim().slice(0, 30)}`;
+  if (type === 'select_option' && targetClean) {
+    return `select_option:${targetClean}:${String(action.value ?? action.text ?? '').toLowerCase().trim().slice(0, 30)}`;
   }
-  if (action?.type === 'wait') {
+  if (type === 'wait') {
     return 'wait';
   }
-  if (action?.type === 'switch_tab' || action?.type === 'close_tab') {
-    return `${action.type}:${String(action.tab_id || action.target || 'missing_tab_id')}`;
+  if (type === 'switch_tab' || type === 'close_tab') {
+    return `${type}:${String(action.tab_id || targetClean || 'missing_tab_id')}`;
   }
-  if (action?.type === 'type' && action?.target) {
-    return `type:${action.target}${semanticTargetSuffix}:${String(action.value || '').slice(0, 24)}`;
+  if (type === 'type' && targetClean) {
+    return `type:${targetClean}${semanticTargetSuffix}:${String(action.value ?? action.text ?? '').slice(0, 24)}`;
   }
-  if (action?.type === 'click' && !action?.target && action?.text) {
+  if (type === 'click' && !targetClean && action?.text) {
     const rolePart = action?.role ? `:role=${String(action.role).toLowerCase().trim()}` : '';
     const regPart = action?.region && action.region !== 'any' ? `:reg=${String(action.region).toLowerCase().trim()}` : '';
     return `click:text="${String(action.text).toLowerCase().trim().slice(0, 36)}"${rolePart}${regPart}`;
   }
-  if (action?.type && action?.target) {
-    return `${action.type}:${action.target}${semanticTargetSuffix}`;
+  if (type && targetClean) {
+    return `${type}:${targetClean}${semanticTargetSuffix}`;
+  }
+  if (type === 'click' && !targetClean && !action?.text && nx !== undefined && ny !== undefined) {
+    return `click_at:${Math.round(nx)},${Math.round(ny)}`;
   }
   return undefined;
 }

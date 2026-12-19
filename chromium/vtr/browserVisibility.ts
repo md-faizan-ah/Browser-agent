@@ -3,18 +3,23 @@ export function registerBrowserVisibility(): void {
   const fn = (w.__aiVtr || (w.__aiVtr = {}));
 
   fn.hasOpaquePaintSurface = (el: Element): boolean => {
-    const cs = window.getComputedStyle(el);
-    if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0.05) return false;
-    const ptrNone = cs.pointerEvents === 'none';
-    const bg = (cs.backgroundColor || '').trim().toLowerCase();
-    if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') {
-      const m = bg.match(/rgba\([^)]*,\s*([0-9.]+)\s*\)/);
-      const alpha = m ? parseFloat(m[1]) : 1;
-      if (ptrNone ? alpha >= 0.75 : alpha > 0.12) return true;
+    const ctx = fn._ctx;
+    if (ctx && ctx.opaqueCache.has(el)) return ctx.opaqueCache.get(el);
+    const cs = ctx ? fn.getCs(el) : window.getComputedStyle(el);
+    let opaque = false;
+    if (cs && cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) > 0.05) {
+      const ptrNone = cs.pointerEvents === 'none';
+      const bg = (cs.backgroundColor || '').trim().toLowerCase();
+      if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') {
+        const m = bg.match(/rgba\([^)]*,\s*([0-9.]+)\s*\)/);
+        const alpha = m ? parseFloat(m[1]) : 1;
+        if (ptrNone ? alpha >= 0.75 : alpha > 0.12) opaque = true;
+      }
+      if (!opaque && !ptrNone && cs.backdropFilter && cs.backdropFilter !== 'none') opaque = true;
+      if (!opaque && !ptrNone && cs.backgroundImage && cs.backgroundImage !== 'none') opaque = true;
     }
-    if (!ptrNone && cs.backdropFilter && cs.backdropFilter !== 'none') return true;
-    if (!ptrNone && cs.backgroundImage && cs.backgroundImage !== 'none') return true;
-    return false;
+    if (ctx) ctx.opaqueCache.set(el, opaque);
+    return opaque;
   };
 
   fn.isElementUnoccluded = (
@@ -45,13 +50,16 @@ export function registerBrowserVisibility(): void {
     const lcY = Math.max(1, Math.min(docVh - 1, Math.round((visT + visB) / 2)));
     const visW = visR - visL;
     const visH = visB - visT;
-    const probePts: Array<[number, number]> = [
-      [lcX, lcY],
-      [Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.25))), lcY],
-      [Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.75))), lcY],
-      [lcX, Math.max(1, Math.min(docVh - 1, Math.round(visT + visH * 0.25)))],
-      [lcX, Math.max(1, Math.min(docVh - 1, Math.round(visT + visH * 0.75)))],
-    ];
+    const probePts: Array<[number, number]> =
+      visW < 24 && visH < 24
+        ? [[lcX, lcY]]
+        : [
+            [lcX, lcY],
+            [Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.25))), lcY],
+            [Math.max(1, Math.min(docVw - 1, Math.round(visL + visW * 0.75))), lcY],
+            [lcX, Math.max(1, Math.min(docVh - 1, Math.round(visT + visH * 0.25)))],
+            [lcX, Math.max(1, Math.min(docVh - 1, Math.round(visT + visH * 0.75)))],
+          ];
     const rootNode = el.getRootNode ? (el.getRootNode() as Document | ShadowRoot) : document;
     const shadowHost: Element | null =
       rootNode && (rootNode as ShadowRoot).host ? (rootNode as ShadowRoot).host : null;
@@ -62,22 +70,31 @@ export function registerBrowserVisibility(): void {
       '[data-floating-ui-portal], [data-popper-placement], .atlaskit-portal, .atlaskit-portal-container, [data-ds--portal], ' +
       '.MuiPopover-root, .MuiMenu-root, .ant-popover, .ant-dropdown, .ant-select-dropdown, .tippy-box';
 
+    const ctx = fn._ctx;
     for (let s = 0; s < probePts.length; s++) {
       const sx = probePts[s][0];
       const sy = probePts[s][1];
 
-      // Inspect Blink's exact front-to-back paint stack when available
+      // Inspect Blink's exact front-to-back paint stack when available (memoized per coordinate per walk)
       let paintStack: Element[] | null = null;
-      try {
-        paintStack =
-          rootNode && typeof (rootNode as ShadowRoot).elementsFromPoint === 'function'
-            ? (rootNode as ShadowRoot).elementsFromPoint(sx, sy)
-            : document.elementsFromPoint(sx, sy);
-      } catch {}
+      const useDocStack = !(rootNode && (rootNode as ShadowRoot).host && typeof (rootNode as ShadowRoot).elementsFromPoint === 'function');
+      const ptKey = useDocStack && ctx ? `${sx},${sy}` : '';
+      if (ptKey && ctx.pointStackCache.has(ptKey)) {
+        paintStack = ctx.pointStackCache.get(ptKey);
+      } else {
+        try {
+          if (ctx) ctx.hitTests++;
+          paintStack = useDocStack
+            ? document.elementsFromPoint(sx, sy)
+            : (rootNode as ShadowRoot).elementsFromPoint(sx, sy);
+          if (ptKey && paintStack) ctx.pointStackCache.set(ptKey, paintStack);
+        } catch {}
+      }
 
       let hit: Element | null = paintStack && paintStack.length > 0 ? paintStack[0] : null;
       if (!hit) {
         try {
+          if (ctx) ctx.hitTests++;
           hit =
             (rootNode && typeof (rootNode as ShadowRoot).elementFromPoint === 'function'
               ? (rootNode as ShadowRoot).elementFromPoint(sx, sy)
@@ -103,7 +120,7 @@ export function registerBrowserVisibility(): void {
           const pLbl = pEl.tagName === 'LABEL' ? (pEl as HTMLLabelElement) : null;
           if (pLbl && (pLbl.control === el || (el.id && pLbl.getAttribute('for') === el.id))) break;
           if (el.parentElement && el.parentElement.contains(pEl)) {
-            const pCs = window.getComputedStyle(pEl);
+            const pCs = ctx ? fn.getCs(pEl) : window.getComputedStyle(pEl);
             if (pCs.position !== 'fixed' && pCs.position !== 'sticky') continue;
           }
           if (fn.hasOpaquePaintSurface(pEl)) {
@@ -124,7 +141,7 @@ export function registerBrowserVisibility(): void {
         if (allowHoverFallthrough) {
           ok = true;
         } else {
-          const hr = hit.getBoundingClientRect();
+          const hr = ctx ? fn.getRect(hit) : hit.getBoundingClientRect();
           ok =
             (hr.width * hr.height <= elArea * 2.8 && hr.width <= r.width * 2.0 + 28 && hr.height <= r.height * 2.0 + 28) ||
             (inOverlayCtx && hr.height <= 90 && hr.width <= 560);
@@ -133,7 +150,7 @@ export function registerBrowserVisibility(): void {
         if (allowHoverFallthrough) {
           ok = true;
         } else {
-          const pr = el.parentElement.getBoundingClientRect();
+          const pr = ctx ? fn.getRect(el.parentElement) : el.parentElement.getBoundingClientRect();
           ok =
             (pr.width <= r.width * 2.0 + 28 && pr.height <= r.height * 2.0 + 28) ||
             (inOverlayCtx && pr.height <= 90 && pr.width <= 560);
@@ -145,7 +162,7 @@ export function registerBrowserVisibility(): void {
           let anc: HTMLElement | null = el.parentElement;
           for (let up = 0; up < 4 && anc && anc !== body && anc !== document.documentElement; up++) {
             if (anc.contains(hit)) {
-              const ar = anc.getBoundingClientRect();
+              const ar = ctx ? fn.getRect(anc) : anc.getBoundingClientRect();
               if (ar.height <= 260 && ar.width <= docVw * 0.96) {
                 ok = true;
               }
@@ -186,22 +203,40 @@ export function registerBrowserVisibility(): void {
     const visB = Math.min(docVh, cB, r.bottom);
     if (visR - visL < 4 || visB - visT < 4) return false;
 
+    const ctx = fn._ctx;
+    if (ctx && ctx.textVisCache.has(el)) return ctx.textVisCache.get(el);
+
     const rootNode = el.getRootNode ? el.getRootNode() : document;
     const shadowHost: Element | null =
       rootNode && (rootNode as ShadowRoot).host ? (rootNode as ShadowRoot).host : null;
 
-    // Fast multi-point paint-stack check against fixed bars / overlays covering this text box
-    const pts: Array<[number, number]> = [
-      [Math.max(1, Math.min(docVw - 1, Math.round((visL + visR) / 2))), Math.max(1, Math.min(docVh - 1, Math.round((visT + visB) / 2)))],
-      [Math.max(1, Math.min(docVw - 1, Math.round(visL + Math.min(24, (visR - visL) * 0.25)))), Math.max(1, Math.min(docVh - 1, Math.round(visT + (visB - visT) * 0.5)))],
-      [Math.max(1, Math.min(docVw - 1, Math.round(visR - Math.min(24, (visR - visL) * 0.25)))), Math.max(1, Math.min(docVh - 1, Math.round(visT + (visB - visT) * 0.5)))],
-    ];
+    // Fast paint-stack check against fixed bars / overlays covering this text box (1 point for compact text)
+    const cx = Math.max(1, Math.min(docVw - 1, Math.round((visL + visR) / 2)));
+    const cy = Math.max(1, Math.min(docVh - 1, Math.round((visT + visB) / 2)));
+    const pts: Array<[number, number]> =
+      visR - visL < 180 && visB - visT < 60
+        ? [[cx, cy]]
+        : [
+            [cx, cy],
+            [Math.max(1, Math.min(docVw - 1, Math.round(visL + Math.min(24, (visR - visL) * 0.25)))), Math.max(1, Math.min(docVh - 1, Math.round(visT + (visB - visT) * 0.5)))],
+            [Math.max(1, Math.min(docVw - 1, Math.round(visR - Math.min(24, (visR - visL) * 0.25)))), Math.max(1, Math.min(docVh - 1, Math.round(visT + (visB - visT) * 0.5)))],
+          ];
     for (let pi = 0; pi < pts.length; pi++) {
       let stack: Element[] | null = null;
-      try {
-        stack = document.elementsFromPoint(pts[pi][0], pts[pi][1]);
-      } catch {}
-      if (!stack || stack.length === 0) return true;
+      const ptKey = ctx ? `${pts[pi][0]},${pts[pi][1]}` : '';
+      if (ptKey && ctx.pointStackCache.has(ptKey)) {
+        stack = ctx.pointStackCache.get(ptKey);
+      } else {
+        try {
+          if (ctx) ctx.hitTests++;
+          stack = document.elementsFromPoint(pts[pi][0], pts[pi][1]);
+          if (ptKey && stack) ctx.pointStackCache.set(ptKey, stack);
+        } catch {}
+      }
+      if (!stack || stack.length === 0) {
+        if (ctx) ctx.textVisCache.set(el, true);
+        return true;
+      }
       let blocked = false;
       for (let si = 0; si < stack.length; si++) {
         const sEl = stack[si];
@@ -211,6 +246,7 @@ export function registerBrowserVisibility(): void {
           sEl.contains(el) ||
           (shadowHost && (sEl === shadowHost || sEl.contains(shadowHost)))
         ) {
+          if (ctx) ctx.textVisCache.set(el, true);
           return true;
         }
         if (sEl === body || sEl === document.documentElement) continue;
@@ -219,8 +255,12 @@ export function registerBrowserVisibility(): void {
           break;
         }
       }
-      if (!blocked) return true;
+      if (!blocked) {
+        if (ctx) ctx.textVisCache.set(el, true);
+        return true;
+      }
     }
+    if (ctx) ctx.textVisCache.set(el, false);
     return false;
   };
 
@@ -252,10 +292,19 @@ export function registerBrowserVisibility(): void {
     let safeY = Math.max(1, Math.min(docVh - 1, Math.round((visT + visB) / 2)));
     let foundUnoccluded = false;
     const elRoot = el.getRootNode ? el.getRootNode() : document;
+    const ctx = fn._ctx;
     for (let c = 0; c < PANE_LOC_OFFSETS.length; c++) {
       const tx = Math.max(1, Math.min(docVw - 1, Math.round(visL + (visR - visL) * PANE_LOC_OFFSETS[c][0])));
       const ty = Math.max(1, Math.min(docVh - 1, Math.round(visT + (visB - visT) * PANE_LOC_OFFSETS[c][1])));
-      const hit = document.elementFromPoint(tx, ty);
+      const ptKey = ctx ? `${tx},${ty}` : '';
+      let hit: Element | null = null;
+      if (ptKey && ctx.pointStackCache.has(ptKey)) {
+        const cachedStack = ctx.pointStackCache.get(ptKey);
+        hit = cachedStack && cachedStack.length > 0 ? cachedStack[0] : null;
+      } else {
+        if (ctx) ctx.hitTests++;
+        hit = document.elementFromPoint(tx, ty);
+      }
       if (
         hit &&
         (hit === el ||
@@ -269,7 +318,15 @@ export function registerBrowserVisibility(): void {
       }
     }
     if (!foundUnoccluded) {
-      const topHit = document.elementFromPoint(safeX, safeY);
+      const sKey = ctx ? `${safeX},${safeY}` : '';
+      let topHit: Element | null = null;
+      if (sKey && ctx.pointStackCache.has(sKey)) {
+        const cachedStack = ctx.pointStackCache.get(sKey);
+        topHit = cachedStack && cachedStack.length > 0 ? cachedStack[0] : null;
+      } else {
+        if (ctx) ctx.hitTests++;
+        topHit = document.elementFromPoint(safeX, safeY);
+      }
       foundUnoccluded = Boolean(!topHit || el.contains(topHit) || topHit === el);
     }
     if (!foundUnoccluded) return null;

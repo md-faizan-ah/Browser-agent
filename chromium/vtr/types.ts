@@ -22,6 +22,40 @@ export interface VtrRenderResult {
   scrollProgress: NonNullable<RealBrowserState['scrollProgress']>;
   scrollablePanes: ScrollablePaneInfo[];
   suspectedClosedShadow: boolean;
+  timing?: {
+    mainMs: number;
+    jsMs?: number;
+    ipcMs?: number;
+    preMs?: number;
+    postMs?: number;
+    coldInit?: boolean;
+    cacheMissReason?: string;
+    framesMs: number;
+    iconsMs: number;
+    composeMs: number;
+    iconCount: number;
+    childFrameCount: number;
+    visited?: number;
+    hitTests?: number;
+    styleReads?: number;
+    rectReads?: number;
+  };
+}
+
+export interface VtrCacheCheckInput {
+  majorEpoch: number;
+  scrollY: number;
+  elCount: number;
+  elDriftLimit: number;
+  focusSig: string;
+}
+
+export interface VtrCacheHitResult {
+  cacheHit: true;
+  chkMs: number;
+  jsMs?: number;
+  preMs?: number;
+  postMs?: number;
 }
 
 export interface VtrGroupTag {
@@ -56,6 +90,7 @@ export interface VtrElEntry {
   extras: string[];
   iconProbe?: IconProbeRef;
   groupStack?: VtrGroupTag[];
+  groupIds?: number[];
   expandedMeta?: {
     controlsIds?: string[];
     rect: { x: number; y: number; w: number; h: number };
@@ -74,6 +109,7 @@ export interface VtrLineEntry {
   inlineGroupId?: number;
   rawText?: string;
   groupStack?: VtrGroupTag[];
+  groupIds?: number[];
 }
 
 export type VtrEntry = VtrElEntry | VtrLineEntry;
@@ -103,11 +139,14 @@ export interface VtrFrameEvalParams {
   vh: number;
   isMain: boolean;
   includeProse: boolean;
+  iconCacheEpoch?: number;
+  includeAllIconSvgs?: boolean;
 }
 
 export interface VtrFrameEvalResult {
   title: string;
   entries: VtrEntry[];
+  groupTable?: VtrGroupTag[];
   emittedInteractive: number;
   offscreenAboveCount: number;
   offscreenBelowCount: number;
@@ -129,6 +168,17 @@ export interface VtrFrameEvalResult {
   scrollablePanes: ScrollablePaneInfo[];
   suspectedClosedShadow: boolean;
   uniqueIconSvgs: Array<{ hash: string; svg: string }>;
+  stats?: {
+    jsMs?: number;
+    preMs?: number;
+    postMs?: number;
+    cacheMissReason?: string;
+    coldInit?: boolean;
+    visited: number;
+    hitTests: number;
+    styleReads: number;
+    rectReads: number;
+  };
 }
 
 export interface VtrChildFrameBox {

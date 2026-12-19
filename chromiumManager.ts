@@ -25,11 +25,12 @@ import {
   setDetectedChromeVersion,
 } from './chromium/stealth.ts';
 import { capturePageJpegBase64 } from './chromium/cdpHelpers.ts';
+import { timeExecVtr } from './chromium/execTiming.ts';
 import { ScreencastCoordinator } from './chromium/screencast.ts';
 import { ManualInputDispatcher, type ManualInputEvent } from './chromium/manualInput.ts';
 import { extractNativeAccessibilityTree } from './chromium/nativeAxExtractor.ts';
-import { renderViewportText } from './chromium/vtrEngine.ts';
-import { warmUpAxtIconClassifier } from './chromium/axtIcons/index.ts';
+import { renderViewportText, renderViewportTextOrCacheHit, type VtrCacheCheckInput } from './chromium/vtrEngine.ts';
+import { runWithBackgroundClipPaused, warmUpAxtIconClassifier } from './chromium/axtIcons/index.ts';
 import * as navigationOps from './chromium/navigation.ts';
 import * as pointerActions from './chromium/actions/pointerActions.ts';
 import * as inputActions from './chromium/actions/inputActions.ts';
@@ -190,7 +191,10 @@ class ChromiumManager {
   }
 
   private enqueueBrowserOp<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.opQueue.then(fn, fn);
+    const run = this.opQueue.then(
+      () => runWithBackgroundClipPaused(fn),
+      () => runWithBackgroundClipPaused(fn)
+    );
     this.opQueue = run.then(
       () => undefined,
       () => undefined
@@ -582,15 +586,85 @@ class ChromiumManager {
     return cdp;
   }
 
-  private async _getStateUnsafe(options?: { skipScreenshot?: boolean }): Promise<RealBrowserState> {
-    await this.init();
-    const page = await this.getActivePage();
+  private async _getStateUnsafe(
+    options?: {
+      skipScreenshot?: boolean;
+      cacheCheck?: VtrCacheCheckInput;
+      reuseSnap?: StateSnapshotCache;
+      reuseAgeMs?: number;
+      verifiedPage?: Page;
+    },
+    diag?: {
+      missReason?: string;
+      qMs?: number;
+      chkMs?: number;
+      startMs?: number;
+    }
+  ): Promise<RealBrowserState> {
+    return timeExecVtr(async () => {
+    const tUnsafeStart = performance.now();
+    let page: Page;
+    if (options?.verifiedPage && !options.verifiedPage.isClosed()) {
+      page = options.verifiedPage;
+    } else {
+      await this.init();
+      page = await this.getActivePage();
+    }
     const url = page.url();
+    const prepMs = Math.round(performance.now() - tUnsafeStart);
 
-    const vtrPromise = renderViewportText(this.runtime, page);
-    const shotPromise = !options?.skipScreenshot ? capturePageJpegBase64(this.runtime, page) : Promise.resolve('');
-    const [vtrState, screenshotBase64] = await Promise.all([vtrPromise, shotPromise]);
+    const tVtrStart = performance.now();
+    let vtrMs = 0;
+    let shotMs = 0;
+    const reuseSnap = options?.cacheCheck && options?.reuseSnap ? options.reuseSnap : undefined;
+    const shouldEagerShot =
+      !options?.skipScreenshot && (!reuseSnap || !reuseSnap.state.screenshotBase64);
+    const tShotStart = performance.now();
+    const shotPromise = shouldEagerShot
+      ? capturePageJpegBase64(this.runtime, page).then((res) => {
+          shotMs = Math.round(performance.now() - tShotStart);
+          return res;
+        })
+      : Promise.resolve('');
+
+    const vtrOrHit = reuseSnap
+      ? await renderViewportTextOrCacheHit(this.runtime, page, { cacheCheck: options?.cacheCheck })
+      : await renderViewportText(this.runtime, page);
+    if ('cacheHit' in vtrOrHit && vtrOrHit.cacheHit && reuseSnap) {
+      if (shouldEagerShot) {
+        const fastB64 = await shotPromise;
+        if (fastB64) reuseSnap.state.screenshotBase64 = fastB64;
+      }
+      const totalHitMs = Math.round(
+        diag?.startMs !== undefined ? performance.now() - diag.startMs : performance.now() - tUnsafeStart
+      );
+      if (totalHitMs >= 50) {
+        const chkDetail =
+          typeof vtrOrHit.preMs === 'number' && typeof vtrOrHit.postMs === 'number'
+            ? `(js=${vtrOrHit.jsMs ?? 0}ms,wait=${vtrOrHit.preMs}ms,ser=${vtrOrHit.postMs}ms)`
+            : '';
+        console.log(
+          `[GetState] ${totalHitMs}ms cache=hit q=${diag?.qMs ?? 0}ms chk=${vtrOrHit.chkMs}ms${chkDetail} shot=${shotMs}ms age=${options?.reuseAgeMs ?? 0}ms`
+        );
+      }
+      return reuseSnap.state;
+    }
+
+    const vtrState = vtrOrHit as Exclude<typeof vtrOrHit, { cacheHit: true }>;
+    vtrMs = Math.round(performance.now() - tVtrStart);
+
+    let screenshotBase64 = '';
+    if (shouldEagerShot) {
+      screenshotBase64 = await shotPromise;
+    } else if (!options?.skipScreenshot) {
+      const tLateShot = performance.now();
+      screenshotBase64 = await capturePageJpegBase64(this.runtime, page);
+      shotMs = Math.round(performance.now() - tLateShot);
+    }
+
+    const tTabsStart = performance.now();
     const tabs = await this.getTabs(vtrState.title || undefined);
+    const tabsMs = Math.round(performance.now() - tTabsStart);
     const activeTabEntry = tabs.find((t) => t.id === this.activePageId);
     const title = vtrState.title || activeTabEntry?.title || 'Chromium';
     let {
@@ -607,8 +681,10 @@ class ChromiumManager {
       scrollablePanes,
     } = vtrState;
 
-    // Rare closed-Shadow-DOM automatic safety fallback -> full CDP Accessibility Tree (capped at 500ms)
-    if (vtrState.suspectedClosedShadow) {
+    // Rare closed-Shadow-DOM automatic safety fallback -> full CDP Accessibility Tree (capped at 300ms)
+    let axMs = 0;
+    if (vtrState.suspectedClosedShadow && url && url !== 'about:blank') {
+      const tAxStart = performance.now();
       const legacyAbort = new AbortController();
       let legacyTimer: NodeJS.Timeout | null = null;
       const legacyAx = await Promise.race([
@@ -617,11 +693,12 @@ class ChromiumManager {
           legacyTimer = setTimeout(() => {
             legacyAbort.abort();
             resolve(null);
-          }, 500);
+          }, 300);
         }),
       ]).finally(() => {
         if (legacyTimer) clearTimeout(legacyTimer);
       });
+      axMs = Math.round(performance.now() - tAxStart);
       if (
         legacyAx &&
         (legacyAx.elementCount > 0 || legacyAx.accessibilityTree.trim().length > vtrState.accessibilityTree.trim().length)
@@ -734,7 +811,34 @@ class ChromiumManager {
       };
     }
 
+    const totalMs = Math.round(
+      diag?.startMs !== undefined ? performance.now() - diag.startMs : performance.now() - tUnsafeStart
+    );
+    if (totalMs >= 50) {
+      const vt = vtrState.timing;
+      const walkStat =
+        vt && typeof vt.visited === 'number'
+          ? `{v=${vt.visited},hit=${vt.hitTests ?? 0},cs=${vt.styleReads ?? 0},rect=${vt.rectReads ?? 0}}`
+          : '';
+      const mainSplit =
+        vt && typeof vt.jsMs === 'number'
+          ? typeof vt.preMs === 'number' && typeof vt.postMs === 'number'
+            ? `(js=${vt.jsMs}ms,wait=${vt.preMs}ms,ser=${vt.postMs}ms${vt.coldInit ? ',init' : ''})`
+            : `(js=${vt.jsMs}ms,ipc=${vt.ipcMs ?? 0}ms${vt.coldInit ? ',init' : ''})`
+          : vt?.coldInit
+          ? '(init)'
+          : '';
+      const vtrDetail = vt
+        ? `(main=${vt.mainMs}ms${mainSplit}${walkStat},frames=${vt.framesMs}ms[${vt.childFrameCount}],icons=${vt.iconsMs}ms[${vt.iconCount}],compose=${vt.composeMs}ms)`
+        : '';
+      const finalMissReason = vt?.cacheMissReason || diag?.missReason || 'direct';
+      console.log(
+        `[GetState] ${totalMs}ms cache=miss(${finalMissReason}) q=${diag?.qMs ?? 0}ms chk=${diag?.chkMs ?? 0}ms prep=${prepMs}ms vtr=${vtrMs}ms${vtrDetail} shot=${shotMs}ms ax=${axMs}ms tabs=${tabsMs}ms`
+      );
+    }
+
     return builtState;
+    });
   }
 
   public getState(options?: {
@@ -742,77 +846,62 @@ class ChromiumManager {
     maxAgeMs?: number;
     skipScreenshot?: boolean;
   }): Promise<RealBrowserState> {
-    return this.enqueueBrowserOp(async () => {
+    const startMs = performance.now();
+    return this.enqueueBrowserOp(() => timeExecVtr(async () => {
+      const qMs = Math.round(performance.now() - startMs);
+      let missReason = options?.allowReuse ? 'no_snap' : 'no_reuse';
       if (options?.allowReuse && this.lastStateSnapshot) {
         const snap = this.lastStateSnapshot;
         const maxAge = options.maxAgeMs ?? 5000;
-        if (Date.now() - snap.capturedAt <= maxAge) {
+        const ageMs = Date.now() - snap.capturedAt;
+        if (ageMs <= maxAge) {
           try {
             if (this.context) {
               const ctxPages = this.context.pages();
               const page = this.pages.get(this.activePageId);
-              if (
-                page &&
-                page === snap.page &&
-                !page.isClosed() &&
-                ctxPages.length === snap.tabCount &&
-                this.activePageId === snap.activeTabId &&
-                page.url() === snap.url
-              ) {
-                const live = await page
-                  .evaluate(() => {
-                    const w = window as any;
-                    const docEl = document.scrollingElement || document.documentElement;
-                    const body = document.body;
-                    const pageScrollY = Math.round(window.scrollY || (docEl ? docEl.scrollTop : 0) || 0);
-                    let fEl: Element | null = document.activeElement;
-                    let d = 0;
-                    while (fEl && (fEl as HTMLElement).shadowRoot && (fEl as HTMLElement).shadowRoot!.activeElement && d < 8) {
-                      d++;
-                      fEl = (fEl as HTMLElement).shadowRoot!.activeElement;
-                    }
-                    let fSig = '';
-                    if (fEl && fEl !== body && fEl !== document.documentElement) {
-                      const fTag = fEl.tagName.toLowerCase();
-                      const fIsInput = fTag === 'input' || fTag === 'textarea' || fEl.getAttribute('contenteditable') === 'true';
-                      fSig = `${fTag}:${fIsInput ? ((fEl as HTMLInputElement).value || (fEl as HTMLElement).textContent || '').slice(0, 80) : ''}`;
-                    }
-                    const sigElCount = document.getElementsByTagName('*').length;
-                    return {
-                      majorEpoch: Number(w.__aiMajorDomEpoch || 0),
-                      sigElCount,
-                      pageScrollY,
-                      fSig,
-                    };
-                  })
-                  .catch(() => null);
-
-                const hasUsableCachedAxt =
-                  snap.state.elementCount > 0 && snap.state.accessibilityTree.trim().length > 0;
-                const isCacheValid = Boolean(
-                  hasUsableCachedAxt &&
-                    live &&
-                    live.majorEpoch > 0 &&
-                    live.majorEpoch === snap.majorEpoch &&
-                    Math.abs(live.pageScrollY - snap.scrollY) <= 4 &&
-                    Math.abs(live.sigElCount - snap.elCount) <= 2 &&
-                    live.fSig === snap.focusSig
+              const hasUsableCachedAxt =
+                snap.state.elementCount > 0 && snap.state.accessibilityTree.trim().length > 0;
+              if (!page || page !== snap.page || page.isClosed()) {
+                missReason = 'page';
+              } else if (ctxPages.length !== snap.tabCount || this.activePageId !== snap.activeTabId) {
+                missReason = 'tab';
+              } else if (page.url() !== snap.url) {
+                missReason = 'url';
+              } else if (!hasUsableCachedAxt) {
+                missReason = 'empty_axt';
+              } else if (!Number.isFinite(snap.majorEpoch) || snap.majorEpoch <= 0) {
+                missReason = 'no_epoch';
+              } else {
+                // Single merged Chromium call: checks live DOM state and runs VTR only on mismatch
+                const cacheCheck: VtrCacheCheckInput = {
+                  majorEpoch: snap.majorEpoch,
+                  scrollY: snap.scrollY,
+                  elCount: snap.elCount,
+                  // majorEpoch already tracks all meaningful DOM mutations; allow modest noise-tag drift on raw '*' count
+                  elDriftLimit: Math.max(15, Math.round(snap.elCount * 0.05)),
+                  focusSig: snap.focusSig,
+                };
+                return this._getStateUnsafe(
+                  {
+                    skipScreenshot: options?.skipScreenshot,
+                    cacheCheck,
+                    reuseSnap: snap,
+                    reuseAgeMs: ageMs,
+                    verifiedPage: page,
+                  },
+                  { missReason: 'merged', qMs, chkMs: 0, startMs }
                 );
-
-                if (isCacheValid) {
-                  if (!options.skipScreenshot && !snap.state.screenshotBase64) {
-                    const fastB64 = await capturePageJpegBase64(this.runtime, page);
-                    if (fastB64) snap.state.screenshotBase64 = fastB64;
-                  }
-                  return snap.state;
-                }
               }
             }
-          } catch {}
+          } catch {
+            missReason = 'check_err';
+          }
+        } else {
+          missReason = `age:${ageMs}`;
         }
       }
-      return this._getStateUnsafe({ skipScreenshot: options?.skipScreenshot });
-    });
+      return this._getStateUnsafe({ skipScreenshot: options?.skipScreenshot }, { missReason, qMs, chkMs: 0, startMs });
+    }));
   }
 
   public captureScreenshot(): Promise<string> {
@@ -822,7 +911,6 @@ class ChromiumManager {
       const b64 = await capturePageJpegBase64(this.runtime, page);
       if (b64 && this.lastStateSnapshot && this.lastStateSnapshot.page === page) {
         this.lastStateSnapshot.state.screenshotBase64 = b64;
-        this.lastStateSnapshot.capturedAt = Date.now();
       }
       return b64;
     });
@@ -857,6 +945,10 @@ class ChromiumManager {
       url: page.url(),
       activeTabId: this.activePageId,
     };
+  }
+
+  public hasScreencastSubscribers(): boolean {
+    return this.screencast.hasActiveSubscribers();
   }
 
   public subscribeScreencast(

@@ -107,7 +107,16 @@ export function cleanStaleProfileLocks(userDataDir: string): void {
 }
 
 export function normalizeTargetId(raw: string): string {
-  return raw.trim().replace(/^\[/, '').replace(/\]$/, '');
+  const trimmed = String(raw || '')
+    .trim()
+    .replace(/^\[+/, '')
+    .replace(/\]+$/, '')
+    .trim();
+  const elMatch = trimmed.match(/^(?:el[-_\s]?(\d+))(?:\s+.*)?$/i);
+  if (elMatch) {
+    return `el-${elMatch[1]}`;
+  }
+  return trimmed;
 }
 
 export function quadToBox(quad: number[]): { x: number; y: number; width: number; height: number } | null {

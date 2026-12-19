@@ -129,7 +129,7 @@ export class ExtensionManager {
     if (error) {
       pending.reject(new Error(error));
     } else {
-      if (result && result.url && result.screenshotBase64) {
+      if (result && typeof result.url === 'string' && (result.screenshotBase64 || typeof result.accessibilityTree === 'string')) {
         this.latestState = result as RealBrowserState;
         if (this.clientInfo) {
           this.clientInfo.activeTabTitle = result.title;
@@ -200,14 +200,20 @@ export class ExtensionManager {
     return res;
   }
 
-  public async rightClick(target: string): Promise<{ success: boolean; message: string; state: RealBrowserState }> {
-    const res = await this.dispatchCommand<{ success: boolean; message: string; state: RealBrowserState }>('right_click', { target }, 25000);
+  public async doubleClick(target?: string, x?: number, y?: number): Promise<{ success: boolean; message: string; state: RealBrowserState }> {
+    const res = await this.dispatchCommand<{ success: boolean; message: string; state: RealBrowserState }>('double_click', { target, x, y }, 25000);
     if (res.state) this.latestState = res.state;
     return res;
   }
 
-  public async hover(target: string): Promise<{ success: boolean; message: string; state: RealBrowserState }> {
-    const res = await this.dispatchCommand<{ success: boolean; message: string; state: RealBrowserState }>('hover', { target }, 20000);
+  public async rightClick(target: string, x?: number, y?: number): Promise<{ success: boolean; message: string; state: RealBrowserState }> {
+    const res = await this.dispatchCommand<{ success: boolean; message: string; state: RealBrowserState }>('right_click', { target, x, y }, 25000);
+    if (res.state) this.latestState = res.state;
+    return res;
+  }
+
+  public async hover(target: string, x?: number, y?: number): Promise<{ success: boolean; message: string; state: RealBrowserState }> {
+    const res = await this.dispatchCommand<{ success: boolean; message: string; state: RealBrowserState }>('hover', { target, x, y }, 20000);
     if (res.state) this.latestState = res.state;
     return res;
   }
@@ -218,14 +224,39 @@ export class ExtensionManager {
     return res;
   }
 
+  public async selectOption(target: string, value: string): Promise<{ success: boolean; message: string; state: RealBrowserState }> {
+    const res = await this.dispatchCommand<{ success: boolean; message: string; state: RealBrowserState }>('select_option', { target, value }, 25000);
+    if (res.state) this.latestState = res.state;
+    return res;
+  }
+
   public async pressKey(key: string): Promise<{ success: boolean; message: string; state: RealBrowserState }> {
     const res = await this.dispatchCommand<{ success: boolean; message: string; state: RealBrowserState }>('press_key', { key }, 20000);
     if (res.state) this.latestState = res.state;
     return res;
   }
 
-  public async scroll(direction: 'up' | 'down' = 'down', amount: number = 400): Promise<RealBrowserState> {
-    const res = await this.dispatchCommand<RealBrowserState>('scroll', { direction, amount }, 20000);
+  public async scroll(direction: 'up' | 'down' = 'down', amount: number = 400, x?: number, y?: number): Promise<RealBrowserState> {
+    const res = await this.dispatchCommand<any>('scroll', { direction, amount, x, y }, 20000);
+    const state = (res && res.state ? res.state : res) as RealBrowserState;
+    this.latestState = state;
+    return state;
+  }
+
+  public async scrollToText(text: string): Promise<{ success: boolean; message: string; state: RealBrowserState }> {
+    const res = await this.dispatchCommand<{ success: boolean; message: string; state: RealBrowserState }>('scroll_to_text', { text }, 25000);
+    if (res.state) this.latestState = res.state;
+    return res;
+  }
+
+  public async goBack(): Promise<RealBrowserState> {
+    const res = await this.dispatchCommand<RealBrowserState>('go_back', {}, 25000);
+    this.latestState = res;
+    return res;
+  }
+
+  public async goForward(): Promise<RealBrowserState> {
+    const res = await this.dispatchCommand<RealBrowserState>('go_forward', {}, 25000);
     this.latestState = res;
     return res;
   }

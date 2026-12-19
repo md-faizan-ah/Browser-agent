@@ -106,6 +106,45 @@ export function resolveReasoningParams(
   return { reasoning_effort: 'high' };
 }
 
+function computeStickySessionKey(modelName: string, systemText: string): string {
+  const input = `${modelName}\n${systemText}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= ch + i;
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `ba-${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+
+function normalizeUsageMetadata(usageRaw: any) {
+  if (!usageRaw) return null;
+  const cachedTokens = Number(
+    usageRaw.prompt_tokens_details?.cached_tokens ??
+      usageRaw.prompt_cache_hit_tokens ??
+      0
+  );
+  const cacheWriteTokens = Number(
+    usageRaw.prompt_tokens_details?.cache_write_tokens ??
+      usageRaw.prompt_cache_creation_tokens ??
+      0
+  );
+  return {
+    promptTokenCount: usageRaw.prompt_tokens,
+    candidatesTokenCount: usageRaw.completion_tokens,
+    totalTokenCount: usageRaw.total_tokens,
+    cachedContentTokenCount: Number.isFinite(cachedTokens) && cachedTokens > 0 ? cachedTokens : 0,
+    ...(Number.isFinite(cacheWriteTokens) && cacheWriteTokens > 0
+      ? { cacheWriteTokenCount: cacheWriteTokens }
+      : {}),
+    ...(usageRaw.prompt_tokens_details ? { promptTokensDetails: usageRaw.prompt_tokens_details } : {}),
+    completionTokensDetails: usageRaw.completion_tokens_details,
+  };
+}
+
 export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
   public readonly id: LlmProviderType = 'custom';
   private getSettings: () => CustomLlmSettings;
@@ -139,7 +178,7 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
       '- should_call_myself (boolean): Autonomous loop flag. Set TRUE on every mid-task browser action (click, type, navigate, scroll, open_tab, switch_tab, request_screenshot, request_replan, etc.) whenever more steps remain. Set FALSE ONLY when finished (action.type="finish", task_status="stop") OR pausing to wait for user reply, choice, confirmation, or login (action.type="wait", task_status="pause").',
       '- task (object): { "title": string, "summary": string, "approach": string, "status": "processing"|"pause"|"stop", "completed_sub_task_ids"?: string[], "active_sub_task_id"?: string }',
       '- task_status ("processing"|"pause"|"stop"): "processing" whenever should_call_myself=true; "pause" when waiting for human input/reply/login; "stop" when finished',
-      '- agent_memory (object, optional — YOUR durable cross-turn/cross-tab RAM because chat history DROPS turns older than 10): { "failed_routes": [{"route": string, "reason": string}] (max 12, PROTECTED — record dead/blocked sites before pivoting; engine blocks revisits), "candidates": [{"name": string, "price": string, "source": string, "details": string}] (max 12), "facts": [{"key": string, "value": string}] (max 20), "working_notes": string[] (max 12) } — total max 4,200 chars (~1,000 tokens). Omit to keep unchanged; return updated object to STORE new findings/failures immediately, MODIFY in place, or DELETE completed/rejected items so critical data fits.',
+      '- agent_memory (object, optional — YOUR durable cross-turn/cross-tab RAM because chat history DROPS oldest turns beyond ~8-14 turns): { "failed_routes": [{"route": string, "reason": string}] (max 12, PROTECTED — record dead/blocked sites before pivoting; engine blocks revisits), "candidates": [{"name": string, "price": string, "source": string, "details": string}] (max 12), "facts": [{"key": string, "value": string}] (max 20), "working_notes": string[] (max 12) } — total max 4,200 chars (~1,000 tokens). Omit to keep unchanged; return updated object to STORE new findings/failures immediately, MODIFY in place, or DELETE completed/rejected items so critical data fits.',
     ].join('\n');
   }
 
@@ -189,11 +228,25 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
       nativeReasoningActive,
       customThoughtActive
     )}`;
+    const stickySessionId = computeStickySessionKey(modelName, systemText);
     const baseUserAndAssistantMessages = request.messages.map((m) => ({ ...m }));
     const retryMessages: LlmTurnMessage[] = [];
 
-    const toOpenAiMessages = (turns: LlmTurnMessage[]) => {
-      const openaiMessages: any[] = [{ role: 'system', content: systemText }];
+    const toOpenAiMessages = (turns: LlmTurnMessage[], useSystemCacheBlock: boolean) => {
+      const openaiMessages: any[] = [
+        useSystemCacheBlock
+          ? {
+              role: 'system',
+              content: [
+                {
+                  type: 'text',
+                  text: systemText,
+                  cache_control: { type: 'ephemeral' },
+                },
+              ],
+            }
+          : { role: 'system', content: systemText },
+      ];
       for (const m of turns) {
         if (m.role === 'assistant') {
           openaiMessages.push({ role: 'assistant', content: m.text });
@@ -223,7 +276,8 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
       maxTokens: number,
       openaiMessages: any[],
       attempt: number,
-      includeOffOptOut: boolean = true
+      includeOffOptOut: boolean = true,
+      useOpenRouterCacheExtras: boolean = false
     ): Promise<{
       rawText: string;
       reasoningText: string;
@@ -234,12 +288,21 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
       responseModel: string;
     }> => {
       const reasoningParams = resolveReasoningParams(cfg, targetUrl, includeOffOptOut);
+      const reqHeaders: Record<string, string> = useOpenRouterCacheExtras
+        ? { ...headers, 'x-session-id': stickySessionId }
+        : headers;
       const basePayload: Record<string, any> = {
         model: modelName,
         messages: openaiMessages,
         temperature: Number.isFinite(cfg.temperature) ? cfg.temperature : 0.2,
         max_tokens: maxTokens,
-        ...(wantStreaming ? { stream: true } : {}),
+        ...(wantStreaming
+          ? {
+              stream: true,
+              ...(useOpenRouterCacheExtras ? { stream_options: { include_usage: true } } : {}),
+            }
+          : {}),
+        ...(useOpenRouterCacheExtras ? { session_id: stickySessionId } : {}),
         ...reasoningParams,
       };
       const payload = includeResponseFormat
@@ -356,7 +419,7 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
       try {
         res = await fetch(targetUrl, {
           method: 'POST',
-          headers,
+          headers: reqHeaders,
           body: bodyJson,
           signal: combinedSignal,
         });
@@ -510,14 +573,7 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
           finishReason,
           toolCallsCount,
           refusal,
-          usage: usageRaw
-            ? {
-                promptTokenCount: usageRaw.prompt_tokens,
-                candidatesTokenCount: usageRaw.completion_tokens,
-                totalTokenCount: usageRaw.total_tokens,
-                completionTokensDetails: usageRaw.completion_tokens_details,
-              }
-            : null,
+          usage: normalizeUsageMetadata(usageRaw),
           responseModel,
         };
       }
@@ -599,14 +655,7 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
       }
       const toolCallsCount = Array.isArray(msg?.tool_calls) ? msg.tool_calls.length : 0;
       const refusal = msg?.refusal ? String(msg.refusal) : null;
-      const usage = data?.usage
-        ? {
-            promptTokenCount: data.usage.prompt_tokens,
-            candidatesTokenCount: data.usage.completion_tokens,
-            totalTokenCount: data.usage.total_tokens,
-            completionTokensDetails: data.usage.completion_tokens_details,
-          }
-        : null;
+      const usage = normalizeUsageMetadata(data?.usage);
 
       return {
         rawText,
@@ -622,13 +671,14 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
     let attemptMaxTokens = Number.isFinite(cfg.maxTokens) ? cfg.maxTokens : 2400;
     let useResponseFormat = true;
     let useOffOptOutParam = true;
+    let useCacheExtras = true;
     let resolvedEndpointUrl: string | undefined;
     const retryEvents: LlmRetryEvent[] = [];
     let lastError: LlmDiagnosticError | null = null;
 
     for (let retryIndex = 0; retryIndex <= maxRetries; retryIndex++) {
       const attempt = retryIndex + 1;
-      const openaiMessages = toOpenAiMessages([...baseUserAndAssistantMessages, ...retryMessages]);
+      const turnsForAttempt = [...baseUserAndAssistantMessages, ...retryMessages];
       const urlsToTry = resolvedEndpointUrl ? [resolvedEndpointUrl] : candidateUrls;
 
       let remoteRes: Awaited<ReturnType<typeof callRemote>> | null = null;
@@ -637,18 +687,33 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
 
       for (let u = 0; u < urlsToTry.length; u++) {
         const targetUrl = urlsToTry[u];
+        const isOpenRouterTarget = /openrouter\.ai/i.test(targetUrl);
         try {
-          const runWithCompatFallbacks = async (fmtFlag: boolean, optOutFlag: boolean) => {
+          const runWithCompatFallbacks = async (
+            fmtFlag: boolean,
+            optOutFlag: boolean,
+            cacheFlag: boolean
+          ) => {
             try {
               actualUsedResponseFormat = fmtFlag;
-              return await callRemote(targetUrl, fmtFlag, attemptMaxTokens, openaiMessages, attempt, optOutFlag);
+              const useOrCache = isOpenRouterTarget && cacheFlag;
+              const openaiMessages = toOpenAiMessages(turnsForAttempt, useOrCache);
+              return await callRemote(
+                targetUrl,
+                fmtFlag,
+                attemptMaxTokens,
+                openaiMessages,
+                attempt,
+                optOutFlag,
+                useOrCache
+              );
             } catch (err: any) {
               const status = err?.diagnostics?.httpStatus;
               const snippet = String(err?.diagnostics?.rawSnippet || err?.message || '').toLowerCase();
               // Retry immediately without response_format if the remote inference server rejects json_object
               if (fmtFlag && status === 400 && snippet.includes('response_format')) {
                 useResponseFormat = false;
-                return runWithCompatFallbacks(false, optOutFlag);
+                return runWithCompatFallbacks(false, optOutFlag, cacheFlag);
               }
               // When native reasoning is OFF, strip the opt-out field once if a strict endpoint rejects it as an unknown param
               if (
@@ -658,13 +723,27 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
                 /(?:reasoning_effort|reasoning|enable_thinking|chat_template_kwargs)/.test(snippet)
               ) {
                 useOffOptOutParam = false;
-                return runWithCompatFallbacks(fmtFlag, false);
+                return runWithCompatFallbacks(fmtFlag, false, cacheFlag);
+              }
+              // Drop optional OpenRouter caching extensions once if an upstream rejects them with 400
+              if (
+                isOpenRouterTarget &&
+                cacheFlag &&
+                status === 400 &&
+                /(?:cache_control|session_id|stream_options|content.*string|system.*content)/.test(snippet)
+              ) {
+                useCacheExtras = false;
+                return runWithCompatFallbacks(fmtFlag, optOutFlag, false);
               }
               throw err;
             }
           };
 
-          remoteRes = await runWithCompatFallbacks(useResponseFormat, useOffOptOutParam);
+          remoteRes = await runWithCompatFallbacks(
+            useResponseFormat,
+            useOffOptOutParam,
+            useCacheExtras
+          );
           resolvedEndpointUrl = targetUrl;
           httpErr = null;
           break;

@@ -7,9 +7,49 @@ export function runBrowserVtrRender({
   vh,
   isMain,
   includeProse,
+  iconCacheEpoch = 0,
+  includeAllIconSvgs = false,
 }: VtrFrameEvalParams): VtrFrameEvalResult {
   const w = window as any;
   const fn = w.__aiVtr;
+
+  if (w.__aiSentIconEpoch !== iconCacheEpoch || !w.__aiSentIconHashes) {
+    w.__aiSentIconEpoch = iconCacheEpoch;
+    w.__aiSentIconHashes = new Set<string>();
+  }
+
+  const tWalkStart = performance.now();
+  const walkCtx = {
+    csCache: new WeakMap<Element, CSSStyleDeclaration>(),
+    rectCache: new WeakMap<Element, DOMRect>(),
+    opaqueCache: new WeakMap<Element, boolean>(),
+    pointStackCache: new Map<string, Element[]>(),
+    textVisCache: new WeakMap<Element, boolean>(),
+    visibleKidsCache: new WeakMap<Element, HTMLElement[]>(),
+    cardSurfaceCache: new WeakMap<Element, boolean>(),
+    sentIconHashes: w.__aiSentIconHashes as Set<string>,
+    includeAllIconSvgs: Boolean(includeAllIconSvgs),
+    hitTests: 0,
+    styleReads: 0,
+    rectReads: 0,
+  };
+  fn._ctx = walkCtx;
+  fn.getCs = (el: Element): CSSStyleDeclaration => {
+    const cached = walkCtx.csCache.get(el);
+    if (cached) return cached;
+    walkCtx.styleReads++;
+    const cs = window.getComputedStyle(el);
+    walkCtx.csCache.set(el, cs);
+    return cs;
+  };
+  fn.getRect = (el: Element): DOMRect => {
+    const cached = walkCtx.rectCache.get(el);
+    if (cached) return cached;
+    walkCtx.rectReads++;
+    const r = el.getBoundingClientRect();
+    walkCtx.rectCache.set(el, r);
+    return r;
+  };
 
   const refMap = new Map<string, Element>();
   w.__aiRefs = refMap;
@@ -195,6 +235,7 @@ export function runBrowserVtrRender({
   let visibleIframeCount = 0;
   let visitedElements = 0;
   const collectedHrefs: string[] = [];
+  const seenCollectedHrefs = new Set<string>();
 
   // Single-pass DFS across active roots (pierces open Shadow DOMs & builds unified hierarchical AXT)
   const TEXT_SKIP: Record<string, number> = {
@@ -211,7 +252,7 @@ export function runBrowserVtrRender({
     INPUT: 1,
   };
   const INTERACTIVE_DESC_SEL =
-    'a, button, input, select, textarea, [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="menuitem"], [role="treeitem"], [contenteditable="true"], [contenteditable="plaintext-only"], [tabindex="0"]';
+    'a, button, input, select, textarea, [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="combobox"], [role="checkbox"], [role="radio"], [role="switch"], [role="tab"], [role="option"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="treeitem"], [role="slider"], [role="spinbutton"], [role="gridcell"], [contenteditable="true"], [contenteditable="plaintext-only"], [tabindex="0"]';
 
   const PRUNE_CONTAINER_TAGS: Record<string, number> = {
     DIV: 1,
@@ -228,7 +269,10 @@ export function runBrowserVtrRender({
 
   const dfsStack = [...walkRoots];
   const openOverlayRootSet = new Set<Element>(extraPortalRoots);
-  while (dfsStack.length > 0 && visitedElements < 45000) {
+  while (dfsStack.length > 0 && visitedElements < 18000) {
+    if (visitedElements > 0 && (visitedElements & 127) === 0 && entries.length >= 25 && performance.now() - tWalkStart > 900) {
+      break;
+    }
     const cur = dfsStack.pop()!;
     const node = cur.node;
 
@@ -282,7 +326,7 @@ export function runBrowserVtrRender({
               !/^[\s|/\-•·›»<>:;,.()\[\]{}—–]+$/.test(cleanTxt) &&
               !(cur.suppressed && (cur.suppressed === norm || cur.suppressed.includes(norm)))
             ) {
-              const pr = parentEl.getBoundingClientRect();
+              const pr = fn.getRect(parentEl);
               if (pr.width >= 4 && pr.height >= 4) {
                 if (pr.bottom <= cur.cT + 2) {
                   aboveTextChars += cleanTxt.length + 1;
@@ -309,7 +353,7 @@ export function runBrowserVtrRender({
                       (parentEl.closest
                         ? parentEl.closest('p, div, li, section, article, blockquote, td, th, figcaption, dd')
                         : null) || parentEl;
-                    const bhCs = window.getComputedStyle(blockHost);
+                    const bhCs = fn.getCs(blockHost);
                     let inlineGid = 0;
                     if (!bhCs || (!bhCs.display.includes('flex') && !bhCs.display.includes('grid'))) {
                       inlineGid = inlineBlockSeqMap.get(blockHost) || 0;
@@ -367,7 +411,7 @@ export function runBrowserVtrRender({
     const inputType = isInputTag ? String((el as HTMLInputElement).type || 'text').toLowerCase() : '';
     if (isInputTag && inputType === 'hidden') continue;
 
-    const cs = window.getComputedStyle(el);
+    const cs = fn.getCs(el);
     if (!cs || cs.display === 'none') continue;
     const selfOpacityZero = Number(cs.opacity) <= 0;
     const selfVisHidden = cs.visibility === 'hidden' || cs.visibility === 'collapse';
@@ -396,7 +440,7 @@ export function runBrowserVtrRender({
         continue;
       }
       if (cs.display !== 'contents') {
-        const hr = (rectCache = el.getBoundingClientRect());
+        const hr = (rectCache = fn.getRect(el));
         const isCompactBarOrRail = hr.height <= 260 || (hr.width <= 140 && hr.height <= docVh * 0.85);
         if (
           hr.width < 6 ||
@@ -422,7 +466,7 @@ export function runBrowserVtrRender({
       cs.position !== 'sticky' &&
       !roleAttr
     ) {
-      const pr = (rectCache = el.getBoundingClientRect());
+      const pr = (rectCache = fn.getRect(el));
       if (pr.height >= 24 && pr.width > 0) {
         const oyPrune = (cs.overflowY || '').toLowerCase();
         const clipsVert =
@@ -462,7 +506,7 @@ export function runBrowserVtrRender({
     }
 
     if (isMain && tag === 'IFRAME' && !selfVisHidden && !isHoverHiddenNode && cs.pointerEvents !== 'none') {
-      const er = rectCache || (rectCache = el.getBoundingClientRect());
+      const er = rectCache || (rectCache = fn.getRect(el));
       if (
         er.width >= 50 &&
         er.height >= 30 &&
@@ -514,7 +558,7 @@ export function runBrowserVtrRender({
       const clipsY = oy === 'auto' || oy === 'scroll' || oy === 'overlay' || oy === 'hidden' || oy === 'clip';
       const clipsX = ox === 'auto' || ox === 'scroll' || ox === 'overlay' || ox === 'hidden' || ox === 'clip';
       if (clipsY || clipsX) {
-        const er = rectCache || (rectCache = el.getBoundingClientRect());
+        const er = rectCache || (rectCache = fn.getRect(el));
         if (er.width <= 0 || er.height <= 0) continue;
         if (clipsY) {
           nT = Math.max(nT, er.top);
@@ -634,7 +678,8 @@ export function runBrowserVtrRender({
     const isNativeLink = tag === 'A' && (el.hasAttribute('href') || roleAttr === 'link');
     if (isNativeLink && !isHoverHiddenNode && collectedHrefs.length < 240) {
       const rawAnchorHref = (el as HTMLAnchorElement).href || '';
-      if (rawAnchorHref && rawAnchorHref.startsWith('http')) {
+      if (rawAnchorHref && rawAnchorHref.startsWith('http') && !seenCollectedHrefs.has(rawAnchorHref)) {
+        seenCollectedHrefs.add(rawAnchorHref);
         collectedHrefs.push(rawAnchorHref);
       }
     }
@@ -1803,9 +1848,53 @@ export function runBrowserVtrRender({
     iSort = jSort;
   }
 
+  // Compact repeated groupStack objects into a per-frame groupTable + integer indices to cut CDP serialization size
+  const groupTable: VtrGroupTag[] = [];
+  const groupIdxById = new Map<number, number>();
+  const emittedUrls = new Set<string>();
+  for (let ei = 0; ei < entries.length; ei++) {
+    const ent = entries[ei] as any;
+    if (ent.kind === 'el' && ent.url) {
+      emittedUrls.add(ent.url);
+    }
+    const gs = ent.groupStack;
+    if (Array.isArray(gs) && gs.length > 0) {
+      const gids: number[] = [];
+      for (let gi = 0; gi < gs.length; gi++) {
+        const g = gs[gi];
+        let gIdx = groupIdxById.get(g.id);
+        if (gIdx === undefined) {
+          gIdx = groupTable.length;
+          groupIdxById.set(g.id, gIdx);
+          groupTable.push(g);
+        }
+        gids.push(gIdx);
+      }
+      ent.groupIds = gids;
+      delete ent.groupStack;
+    }
+  }
+  const extraHrefs: string[] = [];
+  for (let hi = 0; hi < collectedHrefs.length; hi++) {
+    const href = collectedHrefs[hi];
+    if (!emittedUrls.has(href)) {
+      extraHrefs.push(href);
+    }
+  }
+
+  const walkStats = {
+    jsMs: Math.round(performance.now() - tWalkStart),
+    visited: visitedElements,
+    hitTests: walkCtx.hitTests,
+    styleReads: walkCtx.styleReads,
+    rectReads: walkCtx.rectReads,
+  };
+  fn._ctx = null;
+
   return {
     title: fn.sanitize(document.title || '', 70),
     entries,
+    ...(groupTable.length > 0 ? { groupTable } : {}),
     emittedInteractive,
     offscreenAboveCount,
     offscreenBelowCount,
@@ -1832,7 +1921,7 @@ export function runBrowserVtrRender({
       zoomPercentHints,
       filterControlHints,
     },
-    collectedHrefs,
+    collectedHrefs: extraHrefs,
     visibleIframeCount,
     focusedElement,
     quickDomSig,
@@ -1854,5 +1943,6 @@ export function runBrowserVtrRender({
     scrollablePanes: cleanPanes,
     suspectedClosedShadow,
     uniqueIconSvgs,
+    stats: walkStats,
   };
 }

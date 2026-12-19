@@ -1,12 +1,15 @@
 import type { ChromiumRuntime, RealBrowserState } from '../types.ts';
 import { normalizeKeyboardShortcut, normalizeTargetId } from '../runtimeUtils.ts';
 import {
+  hasRecentDocNavigation,
   readActiveControlSnapshot,
   readQuickDomSig,
   resolveCdpTarget,
   verifyTargetAtPoint,
   waitFastSettle,
+  waitForDomReady,
 } from '../cdpHelpers.ts';
+import { timeExecSettle } from '../execTiming.ts';
 
 // Direct keystroke typing into currently focused element in Chromium
 export function keyboardType(runtime: ChromiumRuntime, text: string): Promise<RealBrowserState> {
@@ -15,7 +18,7 @@ export function keyboardType(runtime: ChromiumRuntime, text: string): Promise<Re
     const page = await runtime.getActivePage();
     try {
       await page.keyboard.type(text, { delay: 15 });
-      await page.waitForTimeout(200).catch(() => {});
+      await timeExecSettle(() => page.waitForTimeout(200).catch(() => {}));
     } catch (e) {
       console.warn('Keyboard type error:', e);
     }
@@ -30,7 +33,7 @@ export function keyboardPress(runtime: ChromiumRuntime, key: string): Promise<Re
     const page = await runtime.getActivePage();
     try {
       await page.keyboard.press(key);
-      await page.waitForTimeout(250).catch(() => {});
+      await timeExecSettle(() => page.waitForTimeout(250).catch(() => {}));
     } catch (e) {
       console.warn('Keyboard press error:', e);
     }
@@ -46,7 +49,7 @@ export function clearFocusedInput(runtime: ChromiumRuntime): Promise<RealBrowser
     try {
       await page.keyboard.press('Control+A').catch(() => {});
       await page.keyboard.press('Backspace').catch(() => {});
-      await page.waitForTimeout(150).catch(() => {});
+      await timeExecSettle(() => page.waitForTimeout(150).catch(() => {}));
     } catch (e) {
       console.warn('Clear focused input error:', e);
     }
@@ -82,6 +85,9 @@ export function pressKey(
       await page.keyboard.press(normalizedKey);
       const settleBudget = /(Enter|Escape|Tab|Space|Backspace|Delete)$/i.test(normalizedKey) ? 170 : 80;
       await waitFastSettle(runtime, page, preUrl, initialPagesCount, preDomSig, settleBudget);
+      if (isCommitOrNavKey && (page.url() !== preUrl || hasRecentDocNavigation(runtime.pageInFlightRequests, page, 2000))) {
+        await waitForDomReady(page, 1200).catch(() => {});
+      }
 
       let reverted = false;
       let beforeValue: string | undefined;
@@ -171,22 +177,28 @@ export function type(
 
       let didType = false;
       let verifyFailureReason: string | null = null;
-      const preControlSnap = await readActiveControlSnapshot(page);
-      const beforeValue = axEntry?.value ?? preControlSnap.value ?? '';
-      const targetLooksLikeSearchbox = axEntry?.role === 'searchbox' || preControlSnap.isSearchbox;
-      const targetLooksLikeCombobox =
+      let typedPostOk = false;
+      let typedVerifiedValue: string | undefined;
+      const hasFastRefKeyTarget = Boolean(hasExplicitTarget && axEntry?.frame && axEntry?.refKey);
+      const preControlSnap = hasFastRefKeyTarget ? null : await readActiveControlSnapshot(page);
+      let beforeValue = axEntry?.value ?? preControlSnap?.value ?? '';
+      let targetLooksLikeSearchbox = axEntry?.role === 'searchbox' || Boolean(preControlSnap?.isSearchbox);
+      let targetLooksLikeCombobox =
         !targetLooksLikeSearchbox &&
         (axEntry?.role === 'combobox' ||
-          preControlSnap.isCombobox ||
+          Boolean(preControlSnap?.isCombobox) ||
           /\b(?:from|to|origin|destination|city|airport|station|autocomplete)\b/i.test(axEntry?.name || ''));
 
       const preUrlForType = page.url();
       const initialPagesForType = runtime.context?.pages().length || 1;
       const preDomSigForType = submit ? await readQuickDomSig(page) : '';
+      let prePopupOptionCount = 0;
+      let prePopupOptionsSig = '';
 
       const inspectActiveEditableState = async (): Promise<{
         safeToSelectAll: boolean;
         isRichBlockEditor: boolean;
+        isEmptyStandardInput?: boolean;
       }> => {
         return page
           .evaluate(() => {
@@ -224,11 +236,14 @@ export function type(
               const hasBlockKids = Boolean(ae.querySelector('p, div, h1, h2, h3, li, blockquote, [data-block-id]'));
               isRichBlockEditor = hasBlockRoot || (hasBlockKids && existingLen > 0) || ar.height >= 72 || existingLen > 80;
             }
-            if (t === 'TEXTAREA' || isCe) return { safeToSelectAll: true, isRichBlockEditor };
+            if (t === 'TEXTAREA') {
+              return { safeToSelectAll: true, isRichBlockEditor: false, isEmptyStandardInput: String((ae as HTMLTextAreaElement).value || '').length === 0 };
+            }
+            if (isCe) return { safeToSelectAll: true, isRichBlockEditor };
             if (t === 'INPUT') {
               const tp = String((ae as HTMLInputElement).type || 'text').toLowerCase();
               const ok = tp !== 'hidden' && tp !== 'submit' && tp !== 'button' && tp !== 'reset' && tp !== 'image';
-              return { safeToSelectAll: ok, isRichBlockEditor: false };
+              return { safeToSelectAll: ok, isRichBlockEditor: false, isEmptyStandardInput: ok && String((ae as HTMLInputElement).value || '').length === 0 };
             }
             const role = (ae.getAttribute('role') || '').toLowerCase();
             return { safeToSelectAll: role === 'textbox' || role === 'searchbox' || role === 'combobox', isRichBlockEditor: false };
@@ -242,8 +257,28 @@ export function type(
         safeText.trim().length <= 40 &&
         /^(?:\/|@|\[\[|#)/.test(safeText.trim());
 
-      const dispatchTextKeys = async (textToType: string, allowClearShortcut: boolean = true) => {
-        const activeEdState = await inspectActiveEditableState();
+      const dispatchTextKeys = async (
+        textToType: string,
+        allowClearShortcut: boolean = true,
+        knownEditableState?: {
+          safeToSelectAll: boolean;
+          isRichBlockEditor: boolean;
+          isEmptyStandardInput?: boolean;
+        }
+      ) => {
+        if (
+          !submit &&
+          (targetLooksLikeCombobox || looksLikeCommandTrigger) &&
+          textToType.trim().length > 0 &&
+          !textToType.includes('\t') &&
+          !textToType.includes('\n') &&
+          !prePopupOptionsSig
+        ) {
+          const prePopSnap = await readActiveControlSnapshot(page);
+          prePopupOptionCount = prePopSnap.optionCount;
+          prePopupOptionsSig = prePopSnap.optionsSig || '';
+        }
+        const activeEdState = knownEditableState ?? (await inspectActiveEditableState());
         // Never wipe an existing multi-block / rich contenteditable editor unless caller EXPLICITLY passed clear: true
         const effectiveShouldClear =
           shouldClear &&
@@ -251,11 +286,13 @@ export function type(
           (!activeEdState.isRichBlockEditor || options?.clear === true);
 
         if (effectiveShouldClear) {
-          if (activeEdState.safeToSelectAll) {
+          if (activeEdState.isEmptyStandardInput && textToType.length > 0) {
+            // Already an empty standard input/textarea; skip redundant Control+A + Backspace + settle
+          } else if (activeEdState.safeToSelectAll) {
             await page.keyboard.press(selectAllShortcut).catch(() => {});
             await page.keyboard.press('Backspace').catch(() => {});
             if (textToType.length > 0) {
-              await new Promise((res) => setTimeout(res, 10));
+              await timeExecSettle(() => new Promise((res) => setTimeout(res, 10)));
             }
             if (textToType.length === 0 && !activeEdState.isRichBlockEditor) {
               await page
@@ -285,7 +322,7 @@ export function type(
                 .catch(() => {});
             }
           }
-        } else if (textToType.length > 0 && !textToType.includes('\t')) {
+        } else if (textToType.length > 0 && !textToType.includes('\t') && !activeEdState.isEmptyStandardInput) {
           await page.keyboard.press('End').catch(() => {});
         }
 
@@ -309,12 +346,12 @@ export function type(
               await typeSingleSegment(cols[c]);
               if (c < cols.length - 1) {
                 await page.keyboard.press('Tab');
-                await new Promise((res) => setTimeout(res, 15));
+                await timeExecSettle(() => new Promise((res) => setTimeout(res, 15)));
               }
             }
             if (r < rows.length - 1) {
               await page.keyboard.press('Enter');
-              await new Promise((res) => setTimeout(res, 15));
+              await timeExecSettle(() => new Promise((res) => setTimeout(res, 15)));
             }
           }
         } else {
@@ -353,6 +390,13 @@ export function type(
             cy?: number;
             isSelect?: boolean;
             editableFound?: boolean;
+            isDirectEditableHit?: boolean;
+            beforeVal?: string;
+            isSearchbox?: boolean;
+            isCombobox?: boolean;
+            safeToSelectAll?: boolean;
+            isRichBlockEditor?: boolean;
+            isEmptyStandardInput?: boolean;
           } = await axEntry.frame
             .evaluate(
               ({ rKey, frameOffX, frameOffY }: { rKey: string; frameOffX: number; frameOffY: number }) => {
@@ -416,8 +460,59 @@ export function type(
                 }
                 if (!inner) inner = el;
 
-                const isSelect = inner.tagName === 'SELECT';
+                const innerTag = inner.tagName;
+                const isSelect = innerTag === 'SELECT';
                 const editableFound = fn.isEditableNode(inner);
+                const rawVal =
+                  innerTag === 'INPUT' || innerTag === 'TEXTAREA'
+                    ? String((inner as HTMLInputElement).value || '')
+                    : (inner as HTMLElement).isContentEditable
+                      ? String(inner.textContent || '')
+                      : '';
+                const beforeVal = rawVal.trim().slice(0, 120);
+                const roleAttr = (inner.getAttribute('role') || '').toLowerCase();
+                const inpTypeAttr = innerTag === 'INPUT' ? String((inner as HTMLInputElement).type || 'text').toLowerCase() : '';
+                const labelHint = `${inner.getAttribute('aria-label') || ''} ${inner.getAttribute('placeholder') || ''} ${inner.getAttribute('name') || ''} ${inner.id || ''}`.toLowerCase();
+                const isStructuredPicker = /\b(?:from|to|origin|destination|departure|arrival|city|cities|airport|station|country|state|category|department|assignee|language|currency|timezone|hotel|pickup|drop)\b/i.test(labelHint);
+                const isSearchbox =
+                  roleAttr === 'searchbox' ||
+                  inpTypeAttr === 'search' ||
+                  (!isStructuredPicker &&
+                    (/\b(?:search|query|keyword|find|lookup|q)\b/i.test(labelHint) || /twotabsearch|searchbox/i.test(labelHint)));
+                const isCombobox =
+                  !isSearchbox &&
+                  (roleAttr === 'combobox' ||
+                    isStructuredPicker ||
+                    Boolean(inner.getAttribute('aria-autocomplete')) ||
+                    inner.getAttribute('aria-haspopup') === 'listbox' ||
+                    Boolean(inner.getAttribute('list')) ||
+                    Boolean(inner.getAttribute('aria-controls')));
+                let safeToSelectAll = false;
+                let isRichBlockEditor = false;
+                if (innerTag === 'TEXTAREA' || (inner as HTMLElement).isContentEditable) {
+                  safeToSelectAll = true;
+                  if ((inner as HTMLElement).isContentEditable) {
+                    const ir = inner.getBoundingClientRect();
+                    const existingLen = beforeVal.length;
+                    const hasBlockRoot =
+                      inner.matches('.ProseMirror, [data-slate-editor], [data-lexical-editor], .ql-editor, .bn-editor, .notion-page-content') ||
+                      Boolean(inner.closest('.ProseMirror, [data-slate-editor], [data-lexical-editor], [data-block-id], .notion-page-content, .bn-editor'));
+                    const hasBlockKids = Boolean(inner.querySelector('p, div, h1, h2, h3, li, blockquote, [data-block-id]'));
+                    isRichBlockEditor = hasBlockRoot || (hasBlockKids && existingLen > 0) || ir.height >= 72 || existingLen > 80;
+                  }
+                } else if (innerTag === 'INPUT') {
+                  safeToSelectAll =
+                    inpTypeAttr !== 'hidden' &&
+                    inpTypeAttr !== 'submit' &&
+                    inpTypeAttr !== 'button' &&
+                    inpTypeAttr !== 'reset' &&
+                    inpTypeAttr !== 'image';
+                } else {
+                  safeToSelectAll = roleAttr === 'textbox' || roleAttr === 'searchbox' || roleAttr === 'combobox';
+                }
+                const isEmptyStandardInput = (innerTag === 'INPUT' || innerTag === 'TEXTAREA') && rawVal.length === 0;
+                const edMeta = { beforeVal, isSearchbox, isCombobox, safeToSelectAll, isRichBlockEditor, isEmptyStandardInput };
+
                 const innerDoc = inner.ownerDocument || doc;
                 const innerWin = innerDoc.defaultView || win;
                 const docVw = innerWin.innerWidth || 1280;
@@ -428,13 +523,13 @@ export function type(
                   inner.scrollIntoView({ block: 'center', inline: 'nearest' });
                   r = inner.getBoundingClientRect();
                 }
-                if (r.width <= 0 || r.height <= 0) return { canMouseClick: false, isSelect, editableFound };
+                if (r.width <= 0 || r.height <= 0) return { canMouseClick: false, isSelect, editableFound, ...edMeta };
 
                 const visL = Math.max(0, r.left);
                 const visR = Math.min(docVw, r.right);
                 const visT = Math.max(0, r.top);
                 const visB = Math.min(docVh, r.bottom);
-                if (visR - visL < 2 || visB - visT < 2) return { canMouseClick: false, isSelect, editableFound };
+                if (visR - visL < 2 || visB - visT < 2) return { canMouseClick: false, isSelect, editableFound, ...edMeta };
 
                 const lcX = Math.max(1, Math.min(docVw - 1, Math.round((visL + visR) / 2)));
                 const lcY = Math.max(1, Math.min(docVh - 1, Math.round((visT + visB) / 2)));
@@ -479,14 +574,22 @@ export function type(
                       cy: Math.max(1, Math.min(799, Math.round(sy + frameOffY))),
                       isSelect,
                       editableFound,
+                      isDirectEditableHit: editableFound && hit === inner,
+                      ...edMeta,
                     };
                   }
                 }
-                return { canMouseClick: false, isSelect, editableFound };
+                return { canMouseClick: false, isSelect, editableFound, ...edMeta };
               },
               { rKey: refKey, frameOffX: offX, frameOffY: offY }
             )
             .catch(() => ({ stale: true, canMouseClick: false }));
+
+          if (!clickPt.stale) {
+            if (!beforeValue && clickPt.beforeVal) beforeValue = clickPt.beforeVal;
+            if (clickPt.isSearchbox) targetLooksLikeSearchbox = true;
+            if (!targetLooksLikeSearchbox && clickPt.isCombobox) targetLooksLikeCombobox = true;
+          }
 
           if (clickPt.stale && axEntry.fallbackPoint) {
             const check = await verifyTargetAtPoint(page, axEntry.fallbackPoint.x, axEntry.fallbackPoint.y, axEntry.name);
@@ -494,11 +597,7 @@ export function type(
               const state = await runtime.getStateUnsafe(stateOpts);
               return { success: false, message: `Refused typing into stale ${selector}: ${check.reason}`, state };
             }
-            await page.mouse.move(axEntry.fallbackPoint.x, axEntry.fallbackPoint.y, { steps: 2 }).catch(() => {});
-            await page.mouse.down().catch(() => {});
-            await new Promise((r) => setTimeout(r, 25));
-            await page.mouse.up().catch(() => {});
-            await page.waitForTimeout(20).catch(() => {});
+            await page.mouse.click(axEntry.fallbackPoint.x, axEntry.fallbackPoint.y).catch(() => {});
             const hasEdAfterFbClick = (await inspectActiveEditableState()).safeToSelectAll;
             if (!hasEdAfterFbClick) {
               await page
@@ -535,11 +634,7 @@ export function type(
               }
 
               if (clickPt.canMouseClick && typeof clickPt.cx === 'number' && typeof clickPt.cy === 'number') {
-                await page.mouse.move(clickPt.cx, clickPt.cy, { steps: 2 }).catch(() => {});
-                await page.mouse.down().catch(() => {});
-                await new Promise((r) => setTimeout(r, 25));
-                await page.mouse.up().catch(() => {});
-                await page.waitForTimeout(15).catch(() => {});
+                await page.mouse.click(clickPt.cx, clickPt.cy).catch(() => {});
               }
             }
 
@@ -651,18 +746,31 @@ export function type(
                 .catch(() => ({ isSelect: false, selectMatched: false, availableOptions: '', hasEditableFocus: false, currentVal: '' }));
             };
 
-            const focusRes = await ensureFrameFocusOrSelect();
+            const directMouseHit = !clickPt.isSelect && clickPt.canMouseClick && Boolean(clickPt.isDirectEditableHit);
+            const focusRes = directMouseHit
+              ? { isSelect: false, selectMatched: false, availableOptions: '', hasEditableFocus: true, currentVal: clickPt.beforeVal || '' }
+              : await ensureFrameFocusOrSelect();
             if (focusRes.isSelect) {
               if (!focusRes.selectMatched) {
                 verifyFailureReason = `Option "${safeText}" not found in ${selector}${focusRes.availableOptions ? ` (available: ${focusRes.availableOptions})` : ''}`;
               }
             } else {
-              await dispatchTextKeys(safeText);
+              await dispatchTextKeys(
+                safeText,
+                true,
+                directMouseHit
+                  ? {
+                      safeToSelectAll: Boolean(clickPt.safeToSelectAll),
+                      isRichBlockEditor: Boolean(clickPt.isRichBlockEditor),
+                      isEmptyStandardInput: Boolean(clickPt.isEmptyStandardInput),
+                    }
+                  : undefined
+              );
 
-              const verifyFrameTyped = async () => {
+              const verifyFrameTyped = async (prevVal: string) => {
                 return axEntry.frame
                   .evaluate(
-                    ({ rKey, expected }: { rKey: string; expected: string }) => {
+                    ({ rKey, expected, prev }: { rKey: string; expected: string; prev: string }) => {
                       const el = (window as any).__aiRefs?.get(rKey) as HTMLElement | undefined;
                       if (!el) return { ok: true, value: expected, focused: true };
                       const doc = el.ownerDocument || document;
@@ -698,29 +806,35 @@ export function type(
                         candidate.tagName === 'INPUT' || candidate.tagName === 'TEXTAREA'
                           ? String(candidate.value || '')
                           : String(candidate.textContent || '');
-                      if (!expected.trim()) return { ok: true, value: val, focused: fn.isEd(ae) };
+                      const expTrim = expected.trim();
+                      if (!expTrim) return { ok: true, value: val, focused: fn.isEd(ae) };
                       const normTyped = val.trim();
-                      const ok = normTyped.length > 0 && (normTyped.includes(expected.trim()) || fn.isEd(ae));
+                      const normPrev = String(prev || '').trim();
+                      const matchedText = normTyped.toLowerCase().includes(expTrim.toLowerCase());
+                      const valueChanged = normTyped.length > 0 && normTyped !== normPrev;
+                      const ok = matchedText || valueChanged || (!normTyped && Boolean(fn.isEd(ae)) && false);
                       return { ok, value: val, focused: fn.isEd(ae) };
                     },
-                    { rKey: refKey, expected: safeText }
+                    { rKey: refKey, expected: safeText, prev: prevVal }
                   )
                   .catch(() => ({ ok: true, value: safeText, focused: true }));
               };
 
-              let postCheck = await verifyFrameTyped();
+              let postCheck = await verifyFrameTyped(focusRes.currentVal || '');
               if (!postCheck.ok && safeText.trim().length > 0) {
                 if (typeof clickPt.cx === 'number' && typeof clickPt.cy === 'number') {
                   await page.mouse.click(clickPt.cx, clickPt.cy).catch(() => {});
-                  await page.waitForTimeout(80).catch(() => {});
+                  await timeExecSettle(() => page.waitForTimeout(80).catch(() => {}));
                 }
-                await ensureFrameFocusOrSelect();
+                const retryFocus = await ensureFrameFocusOrSelect();
                 await dispatchTextKeys(safeText);
-                postCheck = await verifyFrameTyped();
+                postCheck = await verifyFrameTyped(retryFocus.currentVal || focusRes.currentVal || '');
                 if (!postCheck.ok) {
                   verifyFailureReason = `Clicked ${selector} but field did not accept text "${safeText}" (current value: "${String(postCheck.value || '').slice(0, 40)}")`;
                 }
               }
+              typedPostOk = postCheck.ok;
+              typedVerifiedValue = String(postCheck.value || '');
             }
             didType = !verifyFailureReason;
           }
@@ -901,16 +1015,14 @@ export function type(
           }
 
           if (clickPt.canMouseClick && typeof clickPt.cx === 'number' && typeof clickPt.cy === 'number') {
-            await page.mouse.move(clickPt.cx, clickPt.cy, { steps: 2 }).catch(() => {});
-            await page.mouse.down().catch(() => {});
-            await new Promise((r) => setTimeout(r, 25));
-            await page.mouse.up().catch(() => {});
-            await page.waitForTimeout(20).catch(() => {});
+            await page.mouse.click(clickPt.cx, clickPt.cy).catch(() => {});
           }
 
           // Handle <select> OR ensure an editable inner node actually owns focus (without stealing focus off an already-focused input!)
           const ensureFocusOrSelect = async (): Promise<{
             isSelect: boolean;
+            selectMatched?: boolean;
+            availableOptions?: string;
             hasEditableFocus: boolean;
             sameOriginVerifiable: boolean;
             currentVal: string;
@@ -988,16 +1100,25 @@ export function type(
 
                   if (inner.tagName === 'SELECT') {
                     const sel = inner;
-                    const targetLower = String(val || '').toLowerCase();
-                    const opt = Array.from(sel.options).find(
-                      (o) => o.value.toLowerCase() === targetLower || o.text.toLowerCase().includes(targetLower)
-                    );
+                    const targetLower = String(val || '').trim().toLowerCase();
+                    const opts = Array.from(sel.options).filter((o) => !o.disabled);
+                    const opt =
+                      opts.find((o) => o.value.trim().toLowerCase() === targetLower || o.text.trim().toLowerCase() === targetLower) ||
+                      opts.find((o) => o.text.toLowerCase().includes(targetLower) || o.value.toLowerCase().includes(targetLower));
                     if (opt) {
-                      sel.value = opt.value;
+                      const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+                      if (desc && typeof desc.set === 'function') {
+                        desc.set.call(sel, opt.value);
+                      } else {
+                        sel.value = opt.value;
+                      }
+                      opt.selected = true;
                       sel.dispatchEvent(new Event('input', { bubbles: true }));
                       sel.dispatchEvent(new Event('change', { bubbles: true }));
+                      return { isSelect: true, selectMatched: true, hasEditableFocus: true, sameOriginVerifiable: true, currentVal: sel.value || '' };
                     }
-                    return { isSelect: true, hasEditableFocus: true, sameOriginVerifiable: true, currentVal: sel.value || '' };
+                    const avail = opts.slice(0, 12).map((o) => '"' + (o.text.trim() || o.value) + '"').join(', ');
+                    return { isSelect: true, selectMatched: false, availableOptions: avail, hasEditableFocus: true, sameOriginVerifiable: true, currentVal: sel.value || '' };
                   }
 
                   let ae = getDeepActive(doc);
@@ -1041,11 +1162,15 @@ export function type(
             focusRes = await ensureFocusOrSelect();
           }
 
-          if (!focusRes.isSelect) {
+          if (focusRes.isSelect) {
+            if (focusRes.selectMatched === false) {
+              verifyFailureReason = `Option "${safeText}" not found in ${selector}${focusRes.availableOptions ? ` (available: ${focusRes.availableOptions})` : ''}`;
+            }
+          } else {
             await dispatchTextKeys(safeText);
 
             // Post-type verification inside the target/focused editable element
-            const verifyTyped = async () => {
+            const verifyTyped = async (prevVal: string) => {
               if (!objectId) return { ok: true, value: safeText };
               try {
                 const vRes = await cdp.send('Runtime.callFunctionOn', {
@@ -1089,29 +1214,35 @@ export function type(
                 if (!info || !info.verifiable) {
                   return { ok: !safeText.trim() || Boolean(info?.focused), value: '' };
                 }
-                if (!safeText.trim()) return { ok: true, value: info.value };
+                const expTrim = safeText.trim();
+                if (!expTrim) return { ok: true, value: info.value };
                 const normTyped = String(info.value || '').trim();
-                const ok = normTyped.length > 0 && (normTyped.includes(safeText.trim()) || info.focused);
+                const normPrev = String(prevVal || '').trim();
+                const matchedText = normTyped.toLowerCase().includes(expTrim.toLowerCase());
+                const valueChanged = normTyped.length > 0 && normTyped !== normPrev;
+                const ok = matchedText || valueChanged;
                 return { ok, value: info.value, focused: info.focused };
               } catch {
                 return { ok: true, value: safeText };
               }
             };
 
-            let postCheck = await verifyTyped();
+            let postCheck = await verifyTyped(focusRes.currentVal || '');
             if (!postCheck.ok && safeText.trim().length > 0) {
               // Single automatic recovery: click fallback point if known, re-focus, and re-type
               if (typeof clickPt.cx === 'number' && typeof clickPt.cy === 'number') {
                 await page.mouse.click(clickPt.cx, clickPt.cy).catch(() => {});
-                await page.waitForTimeout(80).catch(() => {});
+                await timeExecSettle(() => page.waitForTimeout(80).catch(() => {}));
               }
-              await ensureFocusOrSelect();
+              const retryFocus = await ensureFocusOrSelect();
               await dispatchTextKeys(safeText);
-              postCheck = await verifyTyped();
+              postCheck = await verifyTyped(retryFocus.currentVal || focusRes.currentVal || '');
               if (!postCheck.ok) {
                 verifyFailureReason = `Clicked ${selector} but field did not accept text "${safeText}" (current value: "${String(postCheck.value || '').slice(0, 40)}")`;
               }
             }
+            typedPostOk = postCheck.ok;
+            typedVerifiedValue = String(postCheck.value || '');
           }
           didType = !verifyFailureReason;
         } else if (axEntry.fallbackPoint) {
@@ -1121,11 +1252,7 @@ export function type(
             return { success: false, message: `Refused typing into stale ${selector}: ${check.reason}`, state };
           }
 
-          await page.mouse.move(axEntry.fallbackPoint.x, axEntry.fallbackPoint.y, { steps: 2 }).catch(() => {});
-          await page.mouse.down().catch(() => {});
-          await new Promise((r) => setTimeout(r, 25));
-          await page.mouse.up().catch(() => {});
-          await page.waitForTimeout(20).catch(() => {});
+          await page.mouse.click(axEntry.fallbackPoint.x, axEntry.fallbackPoint.y).catch(() => {});
 
           // Ensure editable element at/associated with fallbackPoint actually gained focus (handles <label> / Shadow DOM)
           const fbState = await page
@@ -1233,27 +1360,53 @@ export function type(
             }
           }
 
-          if (shouldClear) {
-            try {
-              await targetInput.fill('');
-            } catch {
-              await page.keyboard.press(selectAllShortcut);
-              await page.keyboard.press('Backspace');
-            }
-          } else {
-            await page.keyboard.press('End').catch(() => {});
-          }
+          const preInputMeta = await targetInput
+            .evaluate((n: any) => ({
+              tag: String(n.tagName || '').toLowerCase(),
+              disabled: Boolean(n.disabled),
+              readOnly: Boolean(n.readOnly),
+              val: 'value' in n ? String(n.value || '') : String(n.innerText || n.textContent || ''),
+            }))
+            .catch(() => ({ tag: tagName, disabled: false, readOnly: false, val: '' }));
 
-          if (safeText.includes('\n') || safeText.length > 60) {
-            const parts = safeText.split('\n');
-            for (let p = 0; p < parts.length; p++) {
-              if (parts[p]) await page.keyboard.insertText(parts[p]);
-              if (p < parts.length - 1) await page.keyboard.press('Enter');
-            }
+          if (preInputMeta.disabled || preInputMeta.readOnly) {
+            verifyFailureReason = `Target ${selector} is ${preInputMeta.disabled ? 'disabled' : 'readonly'} and cannot accept typed text`;
           } else {
-            await targetInput.type(safeText, { delay: 4 });
+            if (shouldClear) {
+              try {
+                await targetInput.fill('', { timeout: 1500 });
+              } catch {
+                await page.keyboard.press(selectAllShortcut).catch(() => {});
+                await page.keyboard.press('Backspace').catch(() => {});
+              }
+            } else {
+              await page.keyboard.press('End').catch(() => {});
+            }
+
+            if (safeText.includes('\n') || safeText.length > 60) {
+              const parts = safeText.split('\n');
+              for (let p = 0; p < parts.length; p++) {
+                if (parts[p]) await page.keyboard.insertText(parts[p]);
+                if (p < parts.length - 1) await page.keyboard.press('Enter');
+              }
+            } else {
+              await targetInput.type(safeText, { delay: 4, timeout: 2500 }).catch(async () => {
+                await page.keyboard.insertText(safeText).catch(() => {});
+              });
+            }
+
+            if (safeText.trim().length > 0 && (preInputMeta.tag === 'input' || preInputMeta.tag === 'textarea')) {
+              const postVal = await targetInput.evaluate((n: any) => String(n.value || '')).catch(() => '');
+              const normPost = postVal.trim();
+              const normPre = preInputMeta.val.trim();
+              const matched = normPost.toLowerCase().includes(safeText.trim().toLowerCase());
+              const changed = normPost.length > 0 && normPost !== normPre;
+              if (!matched && !changed) {
+                verifyFailureReason = `Target ${selector} did not accept text "${safeText}" (current value: "${normPost.slice(0, 40)}")`;
+              }
+            }
+            didType = !verifyFailureReason;
           }
-          didType = true;
         }
       }
 
@@ -1263,32 +1416,66 @@ export function type(
       }
 
       if (didType) {
+        let popupLoopFreshSnap: Awaited<ReturnType<typeof readActiveControlSnapshot>> | null = null;
         // Only press Enter when the caller explicitly requested submit=true (never force Enter on autocomplete dropdowns)
         if (submit) {
-          await page.waitForTimeout(35).catch(() => {});
+          await timeExecSettle(() => page.waitForTimeout(35).catch(() => {}));
           await page.keyboard.press('Enter').catch(() => {});
           await waitFastSettle(runtime, page, preUrlForType, initialPagesForType, preDomSigForType, 220);
+          if (page.url() !== preUrlForType || hasRecentDocNavigation(runtime.pageInFlightRequests, page, 2000)) {
+            await waitForDomReady(page, 1200).catch(() => {});
+          }
         } else if (
           (targetLooksLikeCombobox || looksLikeCommandTrigger) &&
           safeText.trim().length > 0 &&
           !safeText.includes('\t') &&
           !safeText.includes('\n')
         ) {
-          // Early-exit observer for async autocomplete listboxes & SaaS slash/mention portals (max 550ms for structured pickers)
-          const maxPopupWaitMs = targetLooksLikeCombobox ? 550 : 420;
-          const popupDeadline = Date.now() + maxPopupWaitMs;
-          while (Date.now() < popupDeadline) {
-            const snapNow = await readActiveControlSnapshot(page);
-            if (snapNow.hasOpenListbox && snapNow.optionCount > 0) break;
-            if (!looksLikeCommandTrigger && !targetLooksLikeCombobox && Date.now() - popupDeadline + maxPopupWaitMs >= 160 && !snapNow.isCombobox) break;
-            await new Promise((r) => setTimeout(r, 45));
-          }
+          // Early-exit observer for async autocomplete listboxes & SaaS slash/mention portals
+          // When a dropdown was already open before typing (e.g. default popular cities), wait until options actually refresh
+          await timeExecSettle(async () => {
+            const hadPreOptions = prePopupOptionCount > 0 && Boolean(prePopupOptionsSig);
+            const maxPopupWaitMs = targetLooksLikeCombobox ? (hadPreOptions ? 750 : 550) : 420;
+            const popupDeadline = Date.now() + maxPopupWaitMs;
+            let sawOptionsDrop = false;
+            let lastSeenSnap: Awaited<ReturnType<typeof readActiveControlSnapshot>> | null = null;
+            while (Date.now() < popupDeadline) {
+              const snapNow = await readActiveControlSnapshot(page);
+              lastSeenSnap = snapNow;
+              popupLoopFreshSnap = snapNow;
+              if (snapNow.hasOpenListbox && snapNow.optionCount > 0) {
+                if (!hadPreOptions) break;
+                if (sawOptionsDrop || (snapNow.optionsSig && snapNow.optionsSig !== prePopupOptionsSig)) break;
+              } else if (hadPreOptions && snapNow.optionCount === 0) {
+                sawOptionsDrop = true;
+              }
+              if (!looksLikeCommandTrigger && !targetLooksLikeCombobox && Date.now() - popupDeadline + maxPopupWaitMs >= 160 && !snapNow.isCombobox) break;
+              popupLoopFreshSnap = null;
+              await new Promise((r) => setTimeout(r, 45));
+            }
+            if (!popupLoopFreshSnap && lastSeenSnap) {
+              popupLoopFreshSnap = lastSeenSnap;
+            }
+          });
         } else {
-          await page.waitForTimeout(45).catch(() => {});
+          await timeExecSettle(() => page.waitForTimeout(45).catch(() => {}));
         }
 
         const postControlSnap =
-          page.url() === preUrlForType ? await readActiveControlSnapshot(page) : null;
+          page.url() !== preUrlForType
+            ? null
+            : popupLoopFreshSnap
+              ? popupLoopFreshSnap
+              : targetLooksLikeSearchbox && !submit && typedPostOk && typedVerifiedValue !== undefined
+                ? {
+                    value: typedVerifiedValue.trim().slice(0, 120),
+                    isCombobox: false,
+                    isSearchbox: true,
+                    hasOpenListbox: false,
+                    hasActiveOption: false,
+                    optionCount: 0,
+                  }
+                : await readActiveControlSnapshot(page);
         const afterValue = postControlSnap ? postControlSnap.value : undefined;
         const revertedAfterSubmit = Boolean(
           submit &&

@@ -4,38 +4,51 @@ import { classifyUiProfile } from './uiClassifier.ts';
 import { waitForDomReady } from './cdpHelpers.ts';
 import {
   classifyAxtIcons,
+  getAxtIconCacheEpoch,
+  getCachedAxtIconMatches,
   type AxtIconClassification,
   type AxtIconInput,
 } from './axtIcons/index.ts';
-import { evalVtrFrame, probeVtrChildFrames } from './vtr/vtrFrameProber.ts';
+import { evalVtrFrame, evalVtrMainOrCacheHit, probeVtrChildFrames } from './vtr/vtrFrameProber.ts';
 import {
   appendVtrFrameEntries,
   createVtrComposerState,
   VTR_BUDGETS,
 } from './vtr/vtrComposer.ts';
-import type { VtrFrameEvalResult, VtrRenderResult } from './vtr/types.ts';
+import type {
+  VtrCacheCheckInput,
+  VtrCacheHitResult,
+  VtrFrameEvalResult,
+  VtrRenderResult,
+} from './vtr/types.ts';
 
-export type { VtrRenderResult } from './vtr/types.ts';
+export type { VtrRenderResult, VtrCacheCheckInput, VtrCacheHitResult } from './vtr/types.ts';
 
-export async function renderViewportText(
+async function renderViewportTextImpl(
   runtime: ChromiumRuntime,
   page: Page,
-  options?: { waitForIconClip?: boolean }
-): Promise<VtrRenderResult> {
-  runtime.axTargetMap.clear();
-  runtime.linkMap.clear();
-
+  options?: { waitForIconClip?: boolean; cacheCheck?: VtrCacheCheckInput }
+): Promise<VtrRenderResult | VtrCacheHitResult> {
   const vp = page.viewportSize() || { width: 1280, height: 800 };
+  const iconOpts = {
+    iconCacheEpoch: getAxtIconCacheEpoch(),
+    includeAllIconSvgs: Boolean(options?.waitForIconClip),
+  };
 
+  const tMainStart = performance.now();
   let mainRes: VtrFrameEvalResult | null = null;
   try {
-    mainRes = await evalVtrFrame(page.mainFrame(), 0, 0, vp.width, vp.height, true, true);
+    const evalOut = await evalVtrMainOrCacheHit(page.mainFrame(), vp.width, vp.height, options?.cacheCheck, iconOpts);
+    if (evalOut && 'cacheHit' in evalOut && evalOut.cacheHit) {
+      return evalOut;
+    }
+    mainRes = evalOut as VtrFrameEvalResult;
   } catch (err: any) {
     const errMsg = String(err?.message || err || '');
     if (/Execution context was destroyed|Cannot find context|frame was detached/i.test(errMsg) && !page.isClosed()) {
       await waitForDomReady(page, 300).catch(() => {});
       try {
-        mainRes = await evalVtrFrame(page.mainFrame(), 0, 0, vp.width, vp.height, true, true);
+        mainRes = await evalVtrFrame(page.mainFrame(), 0, 0, vp.width, vp.height, true, true, iconOpts);
       } catch (retryErr: any) {
         console.warn('[Chromium VTR] evalVtrFrame retry failed:', retryErr?.message || retryErr);
       }
@@ -43,6 +56,12 @@ export async function renderViewportText(
       console.warn('[Chromium VTR] evalVtrFrame error:', errMsg);
     }
   }
+
+  // Only clear live target maps once we know this is a fresh render, not a cache hit
+  runtime.axTargetMap.clear();
+  runtime.linkMap.clear();
+
+  const mainMs = Math.round(performance.now() - tMainStart);
 
   if (!mainRes) {
     return {
@@ -103,27 +122,65 @@ export async function renderViewportText(
   let scrollProgress: NonNullable<RealBrowserState['scrollProgress']> = mainRes.scrollProgress;
 
   // Probe child frames before composing VTR output so all unique SVGs can be classified in a single batch
+  const tFramesStart = performance.now();
   const childResults = Number(mainRes.visibleIframeCount || 0) > 0
-    ? await probeVtrChildFrames(page, vp)
+    ? await probeVtrChildFrames(page, vp, iconOpts)
     : [];
+  const framesMs = Math.round(performance.now() - tFramesStart);
+
+  // Expand compacted groupTable + groupIds back onto entries for vtrComposer
+  const hydrateFrameGroups = (frameRes: VtrFrameEvalResult | null | undefined) => {
+    const table = frameRes?.groupTable;
+    if (!frameRes || !Array.isArray(table) || table.length === 0 || !Array.isArray(frameRes.entries)) return;
+    for (const ent of frameRes.entries) {
+      if (Array.isArray(ent.groupIds) && ent.groupIds.length > 0 && !ent.groupStack) {
+        ent.groupStack = ent.groupIds.map((idx) => table[idx]).filter(Boolean);
+      }
+    }
+  };
+  hydrateFrameGroups(mainRes);
+  for (const item of childResults) {
+    if (item) hydrateFrameGroups(item.frameRes);
+  }
 
   // Hybrid 3-stage SVG icon classification (cache -> Material/Lucide/Tabler bitmaps -> CLIP ONNX)
+  const tIconsStart = performance.now();
   const allIconSvgs: AxtIconInput[] = [];
+  const allEntryIconHashes = new Set<string>();
+  const collectFrameIconHashes = (frameRes: VtrFrameEvalResult | null | undefined) => {
+    if (!frameRes || !Array.isArray(frameRes.entries)) return;
+    for (const ent of frameRes.entries) {
+      if (ent.kind === 'el' && ent.iconProbe?.hash) {
+        allEntryIconHashes.add(ent.iconProbe.hash);
+      }
+    }
+  };
+  collectFrameIconHashes(mainRes);
   if (Array.isArray(mainRes.uniqueIconSvgs)) {
     for (const ic of mainRes.uniqueIconSvgs) allIconSvgs.push(ic);
   }
   for (const item of childResults) {
-    if (item && Array.isArray(item.frameRes?.uniqueIconSvgs)) {
-      for (const ic of item.frameRes.uniqueIconSvgs) allIconSvgs.push(ic);
+    if (item) {
+      collectFrameIconHashes(item.frameRes);
+      if (Array.isArray(item.frameRes?.uniqueIconSvgs)) {
+        for (const ic of item.frameRes.uniqueIconSvgs) allIconSvgs.push(ic);
+      }
     }
   }
   const iconMatches: Map<string, AxtIconClassification> =
-    allIconSvgs.length > 0
-      ? await classifyAxtIcons(allIconSvgs, {
-          waitForClip: Boolean(options?.waitForIconClip),
-          maxClipWaitMs: options?.waitForIconClip ? 15000 : 0,
-        })
-      : new Map();
+    allEntryIconHashes.size > 0 ? getCachedAxtIconMatches(allEntryIconHashes) : new Map();
+  if (allIconSvgs.length > 0) {
+    const freshMatches = await classifyAxtIcons(allIconSvgs, {
+      waitForClip: Boolean(options?.waitForIconClip),
+      maxClipWaitMs: options?.waitForIconClip ? 15000 : 0,
+      maxBitmapBudgetMs: options?.waitForIconClip ? undefined : 120,
+    });
+    for (const [k, v] of freshMatches.entries()) {
+      iconMatches.set(k, v);
+    }
+  }
+  const iconsMs = Math.round(performance.now() - tIconsStart);
+  const tComposeStart = performance.now();
 
   const expandedTriggers = (mainRes.entries || []).filter(
     (e): e is Extract<(typeof mainRes.entries)[number], { kind: 'el' }> => e.kind === 'el' && Boolean(e.expandedMeta)
@@ -381,5 +438,47 @@ export async function renderViewportText(
     scrollProgress,
     scrollablePanes,
     suspectedClosedShadow,
+    timing: {
+      mainMs,
+      ...(typeof mainRes.stats?.jsMs === 'number'
+        ? {
+            jsMs: mainRes.stats.jsMs,
+            ipcMs: Math.max(0, mainMs - mainRes.stats.jsMs),
+          }
+        : {}),
+      ...(typeof mainRes.stats?.preMs === 'number' ? { preMs: mainRes.stats.preMs } : {}),
+      ...(typeof mainRes.stats?.postMs === 'number' ? { postMs: mainRes.stats.postMs } : {}),
+      ...(mainRes.stats?.cacheMissReason ? { cacheMissReason: mainRes.stats.cacheMissReason } : {}),
+      ...(mainRes.stats?.coldInit ? { coldInit: true } : {}),
+      framesMs,
+      iconsMs,
+      composeMs: Math.round(performance.now() - tComposeStart),
+      iconCount: allIconSvgs.length,
+      childFrameCount: childResults.length,
+      ...(mainRes.stats
+        ? {
+            visited: mainRes.stats.visited,
+            hitTests: mainRes.stats.hitTests,
+            styleReads: mainRes.stats.styleReads,
+            rectReads: mainRes.stats.rectReads,
+          }
+        : {}),
+    },
   };
+}
+
+export async function renderViewportText(
+  runtime: ChromiumRuntime,
+  page: Page,
+  options?: { waitForIconClip?: boolean }
+): Promise<VtrRenderResult> {
+  return (await renderViewportTextImpl(runtime, page, options)) as VtrRenderResult;
+}
+
+export async function renderViewportTextOrCacheHit(
+  runtime: ChromiumRuntime,
+  page: Page,
+  options?: { waitForIconClip?: boolean; cacheCheck?: VtrCacheCheckInput }
+): Promise<VtrRenderResult | VtrCacheHitResult> {
+  return renderViewportTextImpl(runtime, page, options);
 }

@@ -24,12 +24,16 @@ export interface AxtIconInput {
 
 const MAX_CACHE_ENTRIES = 2000;
 const MAX_BG_CLIP_QUEUE = 24;
+const BG_CLIP_DEBOUNCE_MS = 450;
 const iconHashCache = new Map<string, AxtIconClassification>();
+const bitmapMissHashes = new Set<string>();
 let cacheEpoch = 0;
 const bgClipQueuedOrRunning = new Set<string>();
 const bgClipPendingItems = new Map<string, AxtIconInput>();
 let bgClipWorkerRunning = false;
 let bgClipWorkerPromise: Promise<void> | null = null;
+let bgClipDebounceTimer: NodeJS.Timeout | null = null;
+let activeForegroundOps = 0;
 
 function cacheSet(hash: string, val: AxtIconClassification) {
   if (iconHashCache.size >= MAX_CACHE_ENTRIES) {
@@ -37,6 +41,53 @@ function cacheSet(hash: string, val: AxtIconClassification) {
     if (oldest !== undefined) iconHashCache.delete(oldest);
   }
   iconHashCache.set(hash, val);
+  bitmapMissHashes.delete(hash);
+}
+
+function recordBitmapMiss(hash: string) {
+  if (bitmapMissHashes.size >= MAX_CACHE_ENTRIES) {
+    const oldest = bitmapMissHashes.values().next().value;
+    if (oldest !== undefined) bitmapMissHashes.delete(oldest);
+  }
+  bitmapMissHashes.add(hash);
+}
+
+function scheduleBgClipWorkerFlush(delayMs: number = BG_CLIP_DEBOUNCE_MS): void {
+  if (bgClipPendingItems.size === 0 || bgClipWorkerRunning || bgClipWorkerPromise) return;
+  if (bgClipDebounceTimer) {
+    clearTimeout(bgClipDebounceTimer);
+    bgClipDebounceTimer = null;
+  }
+  bgClipDebounceTimer = setTimeout(() => {
+    bgClipDebounceTimer = null;
+    if (bgClipPendingItems.size === 0 || bgClipWorkerRunning || bgClipWorkerPromise) return;
+    if (activeForegroundOps > 0) {
+      scheduleBgClipWorkerFlush(250);
+      return;
+    }
+    bgClipWorkerPromise = new Promise<void>((resolve) => {
+      setImmediate(() => {
+        void runBackgroundClipWorker().finally(resolve);
+      });
+    });
+  }, Math.max(0, delayMs));
+  bgClipDebounceTimer.unref?.();
+}
+
+export async function runWithBackgroundClipPaused<T>(fn: () => Promise<T>): Promise<T> {
+  activeForegroundOps++;
+  if (bgClipDebounceTimer) {
+    clearTimeout(bgClipDebounceTimer);
+    bgClipDebounceTimer = null;
+  }
+  try {
+    return await fn();
+  } finally {
+    activeForegroundOps = Math.max(0, activeForegroundOps - 1);
+    if (activeForegroundOps === 0 && bgClipPendingItems.size > 0) {
+      scheduleBgClipWorkerFlush(BG_CLIP_DEBOUNCE_MS);
+    }
+  }
 }
 
 async function runBackgroundClipWorker(): Promise<void> {
@@ -44,6 +95,10 @@ async function runBackgroundClipWorker(): Promise<void> {
   bgClipWorkerRunning = true;
   try {
     while (bgClipPendingItems.size > 0) {
+      if (activeForegroundOps > 0) {
+        scheduleBgClipWorkerFlush(250);
+        break;
+      }
       const epochAtStart = cacheEpoch;
       const batch: AxtIconInput[] = [];
       for (const [hash, item] of bgClipPendingItems.entries()) {
@@ -53,16 +108,20 @@ async function runBackgroundClipWorker(): Promise<void> {
           continue;
         }
         batch.push(item);
-        if (batch.length >= 8) break;
+        if (batch.length >= 2) break;
       }
       if (batch.length === 0) continue;
 
       try {
+        const yielded = () => activeForegroundOps > 0 || epochAtStart !== cacheEpoch;
         const clipResults = await classifyIconsWithClip(batch, {
           waitForReady: true,
           maxWaitMs: 15000,
+          chunkSize: 1,
+          shouldYield: yielded,
         });
         if (epochAtStart === cacheEpoch) {
+          const wasPaused = activeForegroundOps > 0;
           for (const item of batch) {
             const clipHit = clipResults.get(item.hash);
             if (clipHit) {
@@ -74,6 +133,9 @@ async function runBackgroundClipWorker(): Promise<void> {
                 directional: false,
                 sourceKey: clipHit.sourceKey,
               });
+            } else if (wasPaused && !iconHashCache.has(item.hash)) {
+              // Re-queue items skipped when a foreground getState paused background CLIP
+              bgClipPendingItems.set(item.hash, item);
             } else if (isClipClassifierReady()) {
               cacheSet(item.hash, {
                 label: null,
@@ -88,10 +150,16 @@ async function runBackgroundClipWorker(): Promise<void> {
         // Ignore background CLIP failure; Stage 1 remains active
       } finally {
         for (const item of batch) {
-          bgClipQueuedOrRunning.delete(item.hash);
+          if (!bgClipPendingItems.has(item.hash)) {
+            bgClipQueuedOrRunning.delete(item.hash);
+          }
         }
       }
 
+      if (activeForegroundOps > 0) {
+        scheduleBgClipWorkerFlush(250);
+        break;
+      }
       if (bgClipPendingItems.size > 0) {
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
@@ -99,12 +167,14 @@ async function runBackgroundClipWorker(): Promise<void> {
   } finally {
     bgClipWorkerRunning = false;
     bgClipWorkerPromise = null;
+    if (activeForegroundOps === 0 && bgClipPendingItems.size > 0 && !bgClipDebounceTimer) {
+      scheduleBgClipWorkerFlush(250);
+    }
   }
 }
 
 function scheduleBackgroundClip(items: AxtIconInput[]): void {
   if (items.length === 0) return;
-  void warmUpClipClassifier();
   for (const item of items) {
     if (bgClipQueuedOrRunning.size >= MAX_BG_CLIP_QUEUE) break;
     if (iconHashCache.has(item.hash) || bgClipQueuedOrRunning.has(item.hash)) continue;
@@ -112,17 +182,27 @@ function scheduleBackgroundClip(items: AxtIconInput[]): void {
     bgClipPendingItems.set(item.hash, item);
   }
   if (bgClipPendingItems.size > 0 && !bgClipWorkerRunning && !bgClipWorkerPromise) {
-    bgClipWorkerPromise = new Promise<void>((resolve) => {
-      setImmediate(() => {
-        void runBackgroundClipWorker().finally(resolve);
-      });
-    });
+    // Wait for a brief quiet window (e.g. LLM HTTP wait) so background CLIP never stalls live clicks/getState
+    scheduleBgClipWorkerFlush(BG_CLIP_DEBOUNCE_MS);
   }
 }
 
 export async function waitForBackgroundClipIdleForTests(): Promise<void> {
-  while (bgClipWorkerPromise) {
-    await bgClipWorkerPromise;
+  while (bgClipDebounceTimer || bgClipWorkerPromise) {
+    if (bgClipDebounceTimer) {
+      clearTimeout(bgClipDebounceTimer);
+      bgClipDebounceTimer = null;
+      if (bgClipPendingItems.size > 0 && !bgClipWorkerRunning && !bgClipWorkerPromise) {
+        bgClipWorkerPromise = new Promise<void>((resolve) => {
+          setImmediate(() => {
+            void runBackgroundClipWorker().finally(resolve);
+          });
+        });
+      }
+    }
+    if (bgClipWorkerPromise) {
+      await bgClipWorkerPromise;
+    }
   }
 }
 
@@ -140,8 +220,13 @@ export function warmUpAxtIconClassifier(): Promise<boolean> {
 export function clearAxtIconCacheForTests(): void {
   cacheEpoch++;
   iconHashCache.clear();
+  bitmapMissHashes.clear();
   bgClipPendingItems.clear();
   bgClipQueuedOrRunning.clear();
+  if (bgClipDebounceTimer) {
+    clearTimeout(bgClipDebounceTimer);
+    bgClipDebounceTimer = null;
+  }
 }
 
 export function getAxtIconClassifierStats(): {
@@ -162,15 +247,36 @@ export function getAxtIconClassifierStats(): {
  *   Stage 1: Material + Lucide + Tabler normalized bitmap matching (~1-3ms, preserves orientation)
  *   Stage 2: CLIP ONNX image-to-image fallback (synchronous only when waitForClip=true; background-queued on live turns)
  */
+export function getAxtIconCacheEpoch(): number {
+  return cacheEpoch;
+}
+
+export function getCachedAxtIconMatches(hashes: Iterable<string>): Map<string, AxtIconClassification> {
+  const hits = new Map<string, AxtIconClassification>();
+  for (const hash of hashes) {
+    if (!hash || hits.has(hash)) continue;
+    const cached = iconHashCache.get(hash);
+    if (cached) {
+      hits.set(hash, { ...cached, stage: 'cache' });
+    }
+  }
+  return hits;
+}
+
 export async function classifyAxtIcons(
   inputs: AxtIconInput[],
-  options?: { waitForClip?: boolean; maxClipWaitMs?: number }
+  options?: { waitForClip?: boolean; maxClipWaitMs?: number; maxBitmapBudgetMs?: number }
 ): Promise<Map<string, AxtIconClassification>> {
   const results = new Map<string, AxtIconClassification>();
   if (!Array.isArray(inputs) || inputs.length === 0) return results;
 
   const clipMisses: AxtIconInput[] = [];
   const seenHashes = new Set<string>();
+  const bitmapBudgetMs =
+    typeof options?.maxBitmapBudgetMs === 'number' && options.maxBitmapBudgetMs >= 0
+      ? options.maxBitmapBudgetMs
+      : Infinity;
+  const bitmapDeadline = Number.isFinite(bitmapBudgetMs) ? performance.now() + bitmapBudgetMs : Infinity;
 
   for (const item of inputs) {
     if (!item?.hash || !item?.svg || seenHashes.has(item.hash)) continue;
@@ -180,6 +286,18 @@ export async function classifyAxtIcons(
     const cached = iconHashCache.get(item.hash);
     if (cached) {
       results.set(item.hash, { ...cached, stage: 'cache' });
+      continue;
+    }
+
+    // Avoid re-rasterizing SVGs that already missed Stage 1 while waiting for background CLIP
+    if (!options?.waitForClip && bitmapMissHashes.has(item.hash)) {
+      clipMisses.push(item);
+      continue;
+    }
+
+    // Cap synchronous Stage 1 Resvg rasterization on live turns so icon-heavy pages don't stall getState/VTR
+    if (!options?.waitForClip && performance.now() >= bitmapDeadline) {
+      clipMisses.push(item);
       continue;
     }
 
@@ -200,6 +318,7 @@ export async function classifyAxtIcons(
       continue;
     }
 
+    recordBitmapMiss(item.hash);
     clipMisses.push(item);
   }
 

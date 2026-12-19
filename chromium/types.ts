@@ -123,6 +123,7 @@ export interface ActiveControlSnapshot {
   hasOpenListbox: boolean;
   hasActiveOption: boolean;
   optionCount: number;
+  optionsSig?: string;
 }
 
 export interface ChromiumRuntime {

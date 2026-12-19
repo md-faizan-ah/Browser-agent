@@ -4,6 +4,7 @@ import { chromiumManager } from '../../chromiumManager.ts';
 import { extensionManager } from '../../extensionManager.ts';
 import { markActivity } from '../../contracts/management/activity.ts';
 import { getActiveBrowserManager } from '../agent/browserTarget.ts';
+import { coerceFiniteNumber, normalizeActionPayload, normalizeActionType } from '../agent/decisionGuardrails.ts';
 
 export function createBrowserRouter(): Router {
   const router = Router();
@@ -12,7 +13,14 @@ export function createBrowserRouter(): Router {
   router.get('/api/firefox/state', async (_req: Request, res: Response) => {
     try {
       const manager = getActiveBrowserManager();
-      const state = await manager.getState();
+      const state =
+        manager === chromiumManager
+          ? await chromiumManager.getState({
+              allowReuse: true,
+              maxAgeMs: 2500,
+              skipScreenshot: chromiumManager.hasScreencastSubscribers(),
+            })
+          : await manager.getState();
       const isExtension = manager === extensionManager;
       return res.json({
         success: true,
@@ -150,190 +158,369 @@ export function createBrowserRouter(): Router {
     markActivity();
     try {
       const manager = getActiveBrowserManager();
-      const { action, ...params } = req.body;
-
-      const actionOpts = params.skipScreenshot ? { skipScreenshot: true } : undefined;
+      const rawBody = req.body && typeof req.body === 'object' ? req.body : {};
+      const params: Record<string, any> = { ...rawBody, type: rawBody.action ?? rawBody.type };
+      normalizeActionPayload(params);
+      const action = normalizeActionType(params.type);
+      const coordX = coerceFiniteNumber(params.x);
+      const coordY = coerceFiniteNumber(params.y);
+      const hasCoords = coordX !== undefined && coordY !== undefined;
+      const isChromium = 'clickVisual' in manager;
+      const actionOpts = params.skipScreenshot && isChromium ? { skipScreenshot: true } : undefined;
 
       if (action === 'navigate') {
-        const state = 'clickVisual' in manager ? await manager.navigate(params.url, actionOpts) : await manager.navigate(params.url);
+        const navUrl = String(params.url || params.target || params.text || '').trim();
+        if (!navUrl) {
+          return res.status(400).json({ success: false, error: 'navigate requires url.' });
+        }
+        const state = isChromium ? await manager.navigate(navUrl, actionOpts) : await manager.navigate(navUrl);
         return res.json({ success: true, state });
       }
 
       if (action === 'open_tab') {
-        const state = 'clickVisual' in manager ? await manager.openTab(params.url, actionOpts) : await manager.openTab(params.url);
+        const tabUrl = String(params.url || params.target || params.text || '').trim();
+        const state = isChromium ? await manager.openTab(tabUrl || undefined, actionOpts) : await manager.openTab(tabUrl || undefined);
         return res.json({ success: true, state });
       }
 
       if (action === 'switch_tab') {
-        const state = 'clickVisual' in manager ? await manager.switchTab(params.tab_id, actionOpts) : await manager.switchTab(params.tab_id);
+        const state = isChromium ? await manager.switchTab(params.tab_id, actionOpts) : await manager.switchTab(params.tab_id);
         return res.json({ success: true, state });
       }
 
       if (action === 'close_tab') {
-        const state = 'clickVisual' in manager ? await manager.closeTab(params.tab_id, actionOpts) : await manager.closeTab(params.tab_id);
+        const state = isChromium ? await manager.closeTab(params.tab_id, actionOpts) : await manager.closeTab(params.tab_id);
         return res.json({ success: true, state });
       }
 
       if (action === 'click') {
-        const result = await manager.click(params.target);
-        return res.json(result);
+        const clickTarget = String(params.target || '').trim();
+        const clickText = String(params.text || '').trim();
+        if (clickTarget) {
+          const result = isChromium
+            ? await (manager as typeof chromiumManager).click(clickTarget, {
+                ...actionOpts,
+                ...(clickText ? { text: clickText } : {}),
+                ...(params.role ? { role: String(params.role) } : {}),
+                ...(params.region ? { region: params.region } : {}),
+              })
+            : await manager.click(clickTarget);
+          return res.json(result);
+        }
+        if (clickText) {
+          const result = isChromium
+            ? await (manager as typeof chromiumManager).clickVisual(clickText, coordX, coordY, actionOpts)
+            : await manager.click(clickText);
+          return res.json(result);
+        }
+        if (hasCoords) {
+          if (isChromium && 'clickAt' in manager) {
+            const result = await (manager as any).clickAt(coordX, coordY, actionOpts);
+            return res.json(result);
+          }
+          if ('mouseClickCoordinates' in manager) {
+            const state = await (manager as any).mouseClickCoordinates(coordX, coordY);
+            return res.json({ success: true, state });
+          }
+        }
+        return res.status(400).json({ success: false, error: 'click requires target, text, or (x, y) coordinates.' });
       }
 
       if (action === 'click_visual') {
-        const label = String(params.text || params.target || '').trim();
-        if ('clickVisual' in manager) {
-          const result = await (manager as any).clickVisual(label, params.x, params.y);
+        const rawTarget = String(params.target || '').trim();
+        const rawText = String(params.text || '').trim();
+        const strippedId = rawTarget.replace(/^\[+|\]+$/g, '').trim();
+        if (/^el-\d+$/i.test(strippedId) && (!rawText || /^\[?el-\d+\]?$/i.test(rawText))) {
+          const result = isChromium
+            ? await (manager as typeof chromiumManager).click(strippedId, actionOpts)
+            : await manager.click(strippedId);
+          return res.json(result);
+        }
+        const label = rawText || rawTarget;
+        if (isChromium) {
+          const result = await (manager as any).clickVisual(label, coordX, coordY, {
+            ...actionOpts,
+            ...(params.role ? { role: String(params.role) } : {}),
+            ...(params.region ? { region: params.region } : {}),
+          });
           return res.json(result);
         }
         if (label) {
           const result = await manager.click(label);
           return res.json(result);
         }
-        return res.status(400).json({ success: false, error: 'click_visual requires text or target.' });
+        if (hasCoords && 'mouseClickCoordinates' in manager) {
+          const state = await (manager as any).mouseClickCoordinates(coordX, coordY);
+          return res.json({ success: true, state });
+        }
+        return res.status(400).json({ success: false, error: 'click_visual requires text, target, or (x, y) coordinates.' });
       }
 
       if (action === 'click_at') {
-        if ('clickAt' in manager && typeof params.x === 'number' && typeof params.y === 'number') {
-          const result = await (manager as any).clickAt(params.x, params.y);
+        if (!hasCoords) {
+          return res.status(400).json({ success: false, error: 'click_at requires numeric x, y coordinates.' });
+        }
+        if (isChromium && 'clickAt' in manager) {
+          const result = await (manager as any).clickAt(coordX, coordY, actionOpts);
           return res.json(result);
         }
-        return res.status(400).json({ success: false, error: 'click_at requires x, y coordinates on Chromium engine.' });
+        if ('mouseClickCoordinates' in manager) {
+          const state = await (manager as any).mouseClickCoordinates(coordX, coordY);
+          return res.json({ success: true, state });
+        }
+        return res.status(400).json({ success: false, error: 'click_at is not supported by the active browser manager.' });
       }
 
       if (action === 'right_click') {
-        const result = await manager.rightClick(params.target);
+        const rightTarget = String(params.target || '').trim();
+        const rightText = String(params.text || '').trim();
+        if (!rightTarget && !rightText && !hasCoords) {
+          return res.status(400).json({ success: false, error: 'right_click requires target, text, or (x, y) coordinates.' });
+        }
+        const result = isChromium
+          ? await (manager as typeof chromiumManager).rightClick(rightTarget, {
+              ...actionOpts,
+              ...(hasCoords ? { x: coordX, y: coordY } : {}),
+              ...(rightText ? { text: rightText } : {}),
+            })
+          : await (manager as any).rightClick(rightTarget || rightText, coordX, coordY);
         return res.json(result);
       }
 
       if (action === 'hover') {
-        const result = await manager.hover(params.target);
+        const hoverTarget = String(params.target || '').trim();
+        const hoverText = String(params.text || '').trim();
+        if (!hoverTarget && !hoverText && !hasCoords) {
+          return res.status(400).json({ success: false, error: 'hover requires target, text, or (x, y) coordinates.' });
+        }
+        if (!hoverTarget && !hoverText && hasCoords) {
+          if (isChromium && 'hoverAt' in manager) {
+            const result = await (manager as any).hoverAt(coordX, coordY, actionOpts);
+            return res.json(result);
+          }
+          const result = await (manager as any).hover('', coordX, coordY);
+          return res.json(result);
+        }
+        const result = isChromium
+          ? await (manager as typeof chromiumManager).hover(hoverTarget || hoverText, {
+              ...actionOpts,
+              ...(hoverText ? { text: hoverText } : {}),
+            })
+          : await manager.hover(hoverTarget || hoverText);
+        return res.json(result);
+      }
+
+      if (action === 'hover_at') {
+        if (!hasCoords) {
+          return res.status(400).json({ success: false, error: 'hover_at requires numeric x, y coordinates.' });
+        }
+        if (isChromium && 'hoverAt' in manager) {
+          const result = await (manager as any).hoverAt(coordX, coordY, actionOpts);
+          return res.json(result);
+        }
+        const result = await (manager as any).hover('', coordX, coordY);
         return res.json(result);
       }
 
       if (action === 'press_key') {
-        const result = await manager.pressKey(params.key);
+        const keyStr = String(params.key ?? params.value ?? params.text ?? '').trim();
+        if (!keyStr) {
+          return res.status(400).json({ success: false, error: 'press_key requires key.' });
+        }
+        const result = isChromium ? await manager.pressKey(keyStr, actionOpts) : await manager.pressKey(keyStr);
         return res.json(result);
       }
 
       if (action === 'drag_and_drop') {
-        const result =
-          'clickVisual' in manager
-            ? await (manager as typeof chromiumManager).dragAndDrop({
-                source: params.source,
-                target: params.target,
-                from_x: params.from_x,
-                from_y: params.from_y,
-                x: params.x,
-                y: params.y,
-                path: params.path,
-              })
-            : await manager.dragAndDrop(params.source, params.target);
+        const fromX = coerceFiniteNumber(params.from_x);
+        const fromY = coerceFiniteNumber(params.from_y);
+        const result = isChromium
+          ? await (manager as typeof chromiumManager).dragAndDrop({
+              source: params.source,
+              target: params.target,
+              from_x: fromX,
+              from_y: fromY,
+              x: coordX,
+              y: coordY,
+              path: params.path,
+            }, actionOpts)
+          : await manager.dragAndDrop(params.source, params.target);
         return res.json(result);
       }
 
+      const mgr: any = manager;
+
       if (action === 'mouse_click') {
-        if ('mouseClickCoordinates' in manager) {
-          const state = await (manager as any).mouseClickCoordinates(params.x, params.y);
+        if ('mouseClickCoordinates' in mgr && hasCoords) {
+          const state = await mgr.mouseClickCoordinates(coordX, coordY);
           return res.json({ success: true, state });
         }
-        const state = await (manager as typeof chromiumManager).getState();
+        const state = await mgr.getState();
         return res.json({ success: true, state });
       }
 
       if (action === 'keyboard_type') {
-        if ('keyboardType' in manager) {
-          const state = await (manager as any).keyboardType(params.text || '');
+        if ('keyboardType' in mgr) {
+          const state = await mgr.keyboardType(String(params.text ?? params.value ?? ''));
           return res.json({ success: true, state });
         }
-        const state = await (manager as typeof chromiumManager).getState();
+        const state = await mgr.getState();
         return res.json({ success: true, state });
       }
 
       if (action === 'keyboard_press') {
-        if ('keyboardPress' in manager) {
-          const state = await (manager as any).keyboardPress(params.key || 'Enter');
+        const keyStr = String(params.key ?? params.value ?? 'Enter');
+        if ('keyboardPress' in mgr) {
+          const state = await mgr.keyboardPress(keyStr);
           return res.json({ success: true, state });
         }
-        const result = await (manager as typeof chromiumManager).pressKey(params.key || 'Enter');
+        const result = await mgr.pressKey(keyStr);
         return res.json(result);
       }
 
       if (action === 'clear_input') {
-        if ('clearFocusedInput' in manager) {
-          const state = await (manager as any).clearFocusedInput();
+        if ('clearFocusedInput' in mgr) {
+          const state = await mgr.clearFocusedInput();
           return res.json({ success: true, state });
         }
-        const state = await (manager as typeof chromiumManager).getState();
+        const state = await mgr.getState();
         return res.json({ success: true, state });
       }
 
       if (action === 'double_click') {
-        if ('doubleClick' in manager) {
-          const result = await (manager as typeof chromiumManager).doubleClick(params.target, params.x, params.y);
+        const dblTarget = String(params.target || '').trim();
+        const dblText = String(params.text || '').trim();
+        if ('doubleClick' in mgr) {
+          const result = isChromium
+            ? await (manager as typeof chromiumManager).doubleClick(dblTarget, coordX, coordY, {
+                ...actionOpts,
+                ...(dblText ? { text: dblText } : {}),
+              })
+            : await mgr.doubleClick(dblTarget || dblText, coordX, coordY);
           return res.json(result);
         }
-        const result = await manager.click(params.target);
+        const result = await mgr.click(dblTarget || dblText);
         return res.json(result);
       }
 
       if (action === 'type') {
-        const result = 'clickVisual' in manager
-          ? await (manager as typeof chromiumManager).type(params.target || '', params.value, params.submit, { clear: params.clear })
-          : await manager.type(params.target, params.value, params.submit);
+        const typedVal = String(params.value ?? params.text ?? '');
+        const result = isChromium
+          ? await (manager as typeof chromiumManager).type(params.target || '', typedVal, params.submit, {
+              ...actionOpts,
+              clear: params.clear,
+            })
+          : await mgr.type(params.target || '', typedVal, params.submit);
         return res.json(result);
       }
 
       if (action === 'select_option') {
-        if ('selectOption' in manager) {
-          const result = await (manager as any).selectOption(params.target, String(params.value ?? params.text ?? ''));
+        const optVal = String(params.value ?? params.text ?? '').trim();
+        if (!params.target || !optVal) {
+          return res.status(400).json({ success: false, error: 'select_option requires target and option value.' });
+        }
+        if ('selectOption' in mgr) {
+          const result = await mgr.selectOption(params.target, optVal, actionOpts);
           return res.json(result);
         }
-        return res.status(400).json({ success: false, error: 'select_option is supported on Chromium engine.' });
+        return res.status(400).json({ success: false, error: 'select_option is not supported by the active browser manager.' });
       }
 
       if (action === 'scroll_to_text') {
-        if ('scrollToText' in manager) {
-          const result = await (manager as any).scrollToText(String(params.text || params.value || params.target || ''));
+        const query = String(params.text || params.value || params.target || '').trim();
+        if (!query) {
+          return res.status(400).json({ success: false, error: 'scroll_to_text requires non-empty text.' });
+        }
+        if ('scrollToText' in mgr) {
+          const result = await mgr.scrollToText(query, actionOpts);
           return res.json(result);
         }
-        const state = await (manager as any).scroll('down', 500);
+        const state = await mgr.scroll('down', 500);
         return res.json({ success: true, state });
       }
 
+      if (action === 'zoom_inspect') {
+        if (!hasCoords) {
+          return res.status(400).json({ success: false, error: 'zoom_inspect requires numeric x, y coordinates.' });
+        }
+        if (isChromium && 'zoomInspect' in mgr) {
+          const result = await mgr.zoomInspect(coordX, coordY, coerceFiniteNumber(params.radius), actionOpts);
+          return res.json(result);
+        }
+        return res.status(400).json({ success: false, error: 'zoom_inspect is supported on Chromium engine.' });
+      }
+
+      if (action === 'paste_data') {
+        const rawPaste = String(params.value ?? params.data ?? params.text ?? '');
+        if (!rawPaste) {
+          return res.status(400).json({ success: false, error: 'paste_data requires value/data text.' });
+        }
+        if (isChromium && 'pasteData' in mgr) {
+          const result = await mgr.pasteData({ data: rawPaste, format: params.format || 'text', target: params.target }, actionOpts);
+          return res.json(result);
+        }
+        return res.status(400).json({ success: false, error: 'paste_data is supported on Chromium engine.' });
+      }
+
+      if (action === 'copy_read') {
+        if (isChromium && 'copyRead' in mgr) {
+          const result = await mgr.copyRead({ selectAll: Boolean(params.select_all), target: params.target }, actionOpts);
+          return res.json(result);
+        }
+        return res.status(400).json({ success: false, error: 'copy_read is supported on Chromium engine.' });
+      }
+
+      if (action === 'run_macro') {
+        if (!Array.isArray(params.steps) || params.steps.length === 0) {
+          return res.status(400).json({ success: false, error: 'run_macro requires non-empty steps array.' });
+        }
+        if (isChromium && 'runMacro' in mgr) {
+          const result = await mgr.runMacro(params.steps, actionOpts);
+          return res.json(result);
+        }
+        return res.status(400).json({ success: false, error: 'run_macro is supported on Chromium engine.' });
+      }
+
       if (action === 'wait') {
-        if ('smartWait' in manager) {
-          const result = await (manager as any).smartWait();
+        if ('smartWait' in mgr) {
+          const result = await mgr.smartWait(actionOpts);
           return res.json(result);
         }
         await new Promise((r) => setTimeout(r, 450));
-        const state = await manager.getState();
+        const state = await mgr.getState();
         return res.json({ success: true, state });
       }
 
       if (action === 'scroll') {
-        const state = await (manager as any).scroll(params.direction, params.amount, params.x, params.y);
+        const scrollDir = String(params.direction || 'down').trim().toLowerCase() === 'up' ? 'up' : 'down';
+        const scrollAmt = coerceFiniteNumber(params.amount) ?? 400;
+        const state = await mgr.scroll(scrollDir, scrollAmt, coordX, coordY, actionOpts);
         return res.json({ success: true, state });
       }
 
       if (action === 'go_back') {
-        if ('goBack' in manager) {
-          const state = await (manager as typeof chromiumManager).goBack(actionOpts);
+        if ('goBack' in mgr) {
+          const state = isChromium
+            ? await (manager as typeof chromiumManager).goBack(actionOpts)
+            : await mgr.goBack();
           return res.json({ success: true, state });
         }
-        const result = await manager.pressKey('Alt+ArrowLeft');
+        const result = await mgr.pressKey('Alt+ArrowLeft');
         return res.json(result);
       }
 
       if (action === 'go_forward') {
-        if ('goForward' in manager) {
-          const state = await (manager as typeof chromiumManager).goForward(actionOpts);
+        if ('goForward' in mgr) {
+          const state = isChromium
+            ? await (manager as typeof chromiumManager).goForward(actionOpts)
+            : await mgr.goForward();
           return res.json({ success: true, state });
         }
-        const result = await manager.pressKey('Alt+ArrowRight');
+        const result = await mgr.pressKey('Alt+ArrowRight');
         return res.json(result);
       }
 
-      return res.status(400).json({ error: `Unknown action: ${action}` });
+      return res.status(400).json({ success: false, error: `Unknown action: ${action || String(rawBody.action || '')}` });
     } catch (err: any) {
       console.error('Failed to execute browser action:', err);
       return res.status(500).json({ success: false, error: err.message });

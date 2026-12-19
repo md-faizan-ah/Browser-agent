@@ -1,5 +1,118 @@
 import type { ActionOutcomeTag, ActionReceipt } from './src/types/browser.ts';
 
+const ACTION_TYPE_ALIASES: Record<string, string> = {
+  click_element: 'click',
+  left_click: 'click',
+  click_target: 'click',
+  press_button: 'click',
+  tap: 'click',
+  dblclick: 'double_click',
+  doubleclick: 'double_click',
+  double_click_at: 'double_click',
+  visual_click: 'click_visual',
+  click_coordinates: 'click_at',
+  click_xy: 'click_at',
+  mouse_click: 'click_at',
+  context_click: 'right_click',
+  right_click_element: 'right_click',
+  hover_element: 'hover',
+  mouse_hover: 'hover',
+  hover_coordinates: 'hover_at',
+  input_text: 'type',
+  fill: 'type',
+  fill_input: 'type',
+  enter_text: 'type',
+  select: 'select_option',
+  choose_option: 'select_option',
+  press: 'press_key',
+  key_press: 'press_key',
+  hotkey: 'press_key',
+  shortcut: 'press_key',
+  drag: 'drag_and_drop',
+  drag_drop: 'drag_and_drop',
+  paste: 'paste_data',
+  copy: 'copy_read',
+  zoom: 'zoom_inspect',
+  macro: 'run_macro',
+  scroll_page: 'scroll',
+  scroll_view: 'scroll',
+  find_text: 'scroll_to_text',
+  scroll_text: 'scroll_to_text',
+  back: 'go_back',
+  navigate_back: 'go_back',
+  history_back: 'go_back',
+  new_tab: 'open_tab',
+  goto: 'navigate',
+  go_to: 'navigate',
+  open_url: 'navigate',
+  open: 'navigate',
+  focus_tab: 'switch_tab',
+  screenshot: 'request_screenshot',
+  replan: 'request_replan',
+  wait_for: 'wait',
+  sleep: 'wait',
+  done: 'finish',
+  complete: 'finish',
+};
+
+export function normalizeActionType(rawType: unknown): string {
+  const token = String(rawType || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  if (!token) return '';
+  return ACTION_TYPE_ALIASES[token] || token;
+}
+
+export function coerceFiniteNumber(val: unknown): number | undefined {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : undefined;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return undefined;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  return undefined;
+}
+
+export function normalizeActionPayload(rawAction: any): any {
+  if (!rawAction || typeof rawAction !== 'object') return rawAction;
+  const type = normalizeActionType(rawAction.type);
+  if (type) rawAction.type = type;
+
+  for (const key of ['x', 'y', 'from_x', 'from_y', 'amount', 'radius'] as const) {
+    if (rawAction[key] !== undefined && rawAction[key] !== null) {
+      const coerced = coerceFiniteNumber(rawAction[key]);
+      if (coerced !== undefined) rawAction[key] = coerced;
+    }
+  }
+
+  if (type === 'scroll' && rawAction.direction !== undefined) {
+    const dir = String(rawAction.direction || '').trim().toLowerCase();
+    rawAction.direction = dir === 'up' ? 'up' : 'down';
+  }
+  if (type === 'type' && rawAction.value === undefined && rawAction.text !== undefined) {
+    rawAction.value = String(rawAction.text);
+  }
+  if (type === 'paste_data' && rawAction.value === undefined && (rawAction.data !== undefined || rawAction.text !== undefined)) {
+    rawAction.value = String(rawAction.data ?? rawAction.text ?? '');
+  }
+  if ((type === 'navigate' || type === 'open_tab') && !rawAction.url && (rawAction.target || rawAction.text)) {
+    rawAction.url = String(rawAction.target || rawAction.text).trim();
+  }
+  if (type === 'press_key' && !rawAction.key && (rawAction.value || rawAction.text)) {
+    rawAction.key = String(rawAction.value || rawAction.text).trim();
+  }
+  if (type === 'click_visual' && !rawAction.text && rawAction.value) {
+    rawAction.text = String(rawAction.value).trim();
+  }
+  if (type === 'click' && typeof rawAction.target === 'string' && !rawAction.target.trim() && rawAction.text) {
+    rawAction.target = undefined;
+  }
+  return rawAction;
+}
+
 export function isGenericSearchHost(host: string): boolean {
   if (!host) return false;
   return /^(?:(?:www|search|maps)\.)?(?:google\.[a-z.]+|bing\.com|duckduckgo\.com|yahoo\.com|search\.yahoo\.com|baidu\.com|ecosia\.org|startpage\.com|kagi\.com|search\.brave\.com|brave\.com|yandex\.[a-z]+)$/i.test(
@@ -184,6 +297,7 @@ export interface ParsedAxtNode {
   name: string;
   value: string;
   extras: string;
+  focused?: boolean;
   rawLine: string;
 }
 
@@ -201,22 +315,26 @@ export function parseAxtSnapshot(tree: string): {
   const focusedNodes: ParsedAxtNode[] = [];
 
   for (const line of String(tree || '').split('\n')) {
-    const m = line.match(/^\s*-\s*\[(el-\d+)\]\s+([a-z0-9_-]+)\s+"([^"]*)"(.*)$/i);
+    let m = line.match(/^\s*-\s*\[(el-\d+)\]\s+([a-z0-9_-]+)\s+"([^"]*)"(.*)$/i);
+    if (!m) {
+      m = line.match(/^\s*\[(el-\d+)\]\s+([a-z0-9_-]+):\s*"([^"]*)"(.*)$/i);
+    }
     if (!m) continue;
     const id = m[1].toLowerCase();
     const role = m[2].toLowerCase();
     const name = m[3];
     const tail = m[4] || '';
-    const valMatch = tail.match(/\(value:\s*"([^"]*)"\)/i);
+    const valMatch = tail.match(/(?:\(value:|\[value=)\s*"([^"]*)"/i);
     const extMatch = tail.match(/\[(.+)\]\s*(?:@\s*\(|$)/);
     const value = valMatch ? valMatch[1] : '';
     const extras = extMatch ? extMatch[1] : '';
-    const node: ParsedAxtNode = { id, role, name, value, extras, rawLine: line.trim() };
+    const isFocused = /focused:\s*true/i.test(extras) || /\[FOCUSED\]/i.test(tail);
+    const node: ParsedAxtNode = { id, role, name, value, extras, focused: isFocused, rawLine: line.trim() };
     nodes.push(node);
     byId.set(id, node);
     if (role === 'option' || role === 'menuitem') options.push(node);
     if (role === 'combobox' && /expanded:\s*true/i.test(extras)) expandedComboboxes.push(node);
-    if (/focused:\s*true/i.test(extras)) focusedNodes.push(node);
+    if (isFocused) focusedNodes.push(node);
   }
 
   return { nodes, byId, options, expandedComboboxes, focusedNodes };
@@ -259,7 +377,7 @@ export function buildActionReceipt(
   preState: any,
   execOutcome: { executionResult: any; updatedBrowserState: any; failed: boolean; errorMessage?: string }
 ): ActionReceipt {
-  const type = String(act?.type || '').toLowerCase();
+  const type = normalizeActionType(act?.type);
   const postState = execOutcome.updatedBrowserState || preState;
   const preUrl = String(preState?.url || '');
   const postUrl = String(postState?.url || '');
@@ -299,12 +417,12 @@ export function buildActionReceipt(
     };
   }
 
-  const targetIdNorm = typeof act?.target === 'string' ? act.target.trim().toLowerCase() : '';
+  const targetIdNorm = typeof act?.target === 'string' ? act.target.trim().replace(/^\[+|\]+$/g, '').toLowerCase() : '';
   const preTargetNode = targetIdNorm ? preSnap.byId.get(targetIdNorm) : preSnap.focusedNodes[0];
   const postTargetNode = findCorrespondingPostNode(preTargetNode, postSnap) || postSnap.focusedNodes[0];
 
   if (type === 'type') {
-    const typedText = String(act?.value ?? '').trim();
+    const typedText = String(act?.value ?? act?.text ?? '').trim();
     const targetLabel = preTargetNode
       ? `${preTargetNode.role} "${preTargetNode.name}"`
       : preState?.focusedElement?.name || preState?.focusedElement?.placeholder || 'focused field';
