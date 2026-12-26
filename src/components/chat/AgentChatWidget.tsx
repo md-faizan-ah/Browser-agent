@@ -321,6 +321,28 @@ export const AgentChatWidget: React.FC<Props> = ({
                       </span>
                     </>
                   )}
+                  {msg.gear && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span
+                        className={
+                          msg.gear.level === 3 || msg.gear.finishCheck
+                            ? 'text-sky-400/90 font-medium'
+                            : msg.gear.level === 2
+                              ? 'text-amber-300/85 font-medium'
+                              : 'text-zinc-400'
+                        }
+                        title={
+                          msg.gear.finishCheck
+                            ? `Gear ${msg.gear.level} (${msg.gear.reason}) + Finish Check`
+                            : `Gear ${msg.gear.level} (${msg.gear.gear}): ${msg.gear.reason}`
+                        }
+                      >
+                        G{msg.gear.level}
+                        {msg.gear.finishCheck ? '+check' : ''}
+                      </span>
+                    </>
+                  )}
                   {typeof msg.attemptsUsed === 'number' && msg.attemptsUsed > 1 && (
                     <>
                       <span aria-hidden="true">·</span>

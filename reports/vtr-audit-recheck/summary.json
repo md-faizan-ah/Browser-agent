@@ -1,0 +1,215 @@
+{
+  "generatedAt": "2026-12-24T10:49:29.509Z",
+  "totalTargets": 12,
+  "byStatus": {
+    "OK": 10,
+    "BOT_BLOCKED": 1,
+    "BLANK": 1
+  },
+  "okCount": 10,
+  "weightedExplicitCoveragePct": 87.1,
+  "avgExplicitCoveragePct": 91.1,
+  "medianExplicitCoveragePct": 100,
+  "avgNonHeuristicCoveragePct": 97.6,
+  "pagesGe95": 7,
+  "pagesGe90": 8,
+  "pagesLt80": 2,
+  "medianJsMs": 67.5,
+  "medianVtrMs": 173.5,
+  "truncatedPages": 0,
+  "pagesWithFakeLabelButtons": 0,
+  "totalGenericIcons": 1,
+  "totalHeuristicSkips": 24,
+  "totalPaintedExplicit": 449,
+  "totalMatchedExplicit": 391,
+  "dropReasonTotals": {
+    "aria_hidden_attr": 34,
+    "heuristic_skip": 24
+  },
+  "byCategory": {
+    "E-commerce": {
+      "ok": 2,
+      "blocked": 1,
+      "avgCov": 96.4,
+      "avgMs": 149,
+      "totalHeuristicSkips": 3
+    },
+    "Reference": {
+      "ok": 1,
+      "blocked": 0,
+      "avgCov": 97.8,
+      "avgMs": 112,
+      "totalHeuristicSkips": 2
+    },
+    "Dev/SaaS": {
+      "ok": 4,
+      "blocked": 0,
+      "avgCov": 85.9,
+      "avgMs": 55,
+      "totalHeuristicSkips": 0
+    },
+    "Travel": {
+      "ok": 1,
+      "blocked": 0,
+      "avgCov": 100,
+      "avgMs": 45,
+      "totalHeuristicSkips": 0
+    },
+    "Community": {
+      "ok": 1,
+      "blocked": 0,
+      "avgCov": 76.7,
+      "avgMs": 38,
+      "totalHeuristicSkips": 19
+    },
+    "Media/News": {
+      "ok": 1,
+      "blocked": 1,
+      "avgCov": 100,
+      "avgMs": 62,
+      "totalHeuristicSkips": 0
+    }
+  },
+  "worstPages": [
+    {
+      "id": "linear-home",
+      "name": "Linear Home",
+      "category": "Dev/SaaS",
+      "url": "https://linear.app/",
+      "coveragePct": 43.6,
+      "matched": 17,
+      "total": 39,
+      "heuristicSkips": 0,
+      "ariaHiddenDrops": 22,
+      "capDrops": 0,
+      "genericIcons": 0,
+      "truncated": false
+    },
+    {
+      "id": "lobsters-home",
+      "name": "Lobsters",
+      "category": "Community",
+      "url": "https://lobste.rs/",
+      "coveragePct": 76.7,
+      "matched": 102,
+      "total": 133,
+      "heuristicSkips": 19,
+      "ariaHiddenDrops": 12,
+      "capDrops": 0,
+      "genericIcons": 0,
+      "truncated": false
+    },
+    {
+      "id": "nike-shoes",
+      "name": "Nike Running Shoes",
+      "category": "E-commerce",
+      "url": "https://www.nike.com/w/mens-running-shoes-37v7jznik1zy7ok",
+      "coveragePct": 92.7,
+      "matched": 38,
+      "total": 41,
+      "heuristicSkips": 3,
+      "ariaHiddenDrops": 0,
+      "capDrops": 0,
+      "genericIcons": 0,
+      "truncated": false
+    },
+    {
+      "id": "wikipedia-ai",
+      "name": "Wikipedia (Artificial Intelligence)",
+      "category": "Reference",
+      "url": "https://en.wikipedia.org/wiki/Artificial_intelligence",
+      "coveragePct": 97.8,
+      "matched": 88,
+      "total": 90,
+      "heuristicSkips": 2,
+      "ariaHiddenDrops": 0,
+      "capDrops": 0,
+      "genericIcons": 1,
+      "truncated": false
+    },
+    {
+      "id": "github-repo",
+      "name": "GitHub Repo (microsoft/playwright)",
+      "category": "Dev/SaaS",
+      "url": "https://github.com/microsoft/playwright",
+      "coveragePct": 100,
+      "matched": 84,
+      "total": 84,
+      "heuristicSkips": 0,
+      "ariaHiddenDrops": 0,
+      "capDrops": 0,
+      "genericIcons": 0,
+      "truncated": false
+    },
+    {
+      "id": "kayak-home",
+      "name": "Kayak Home",
+      "category": "Travel",
+      "url": "https://www.kayak.sg/?ispredir=true",
+      "coveragePct": 100,
+      "matched": 20,
+      "total": 20,
+      "heuristicSkips": 0,
+      "ariaHiddenDrops": 0,
+      "capDrops": 0,
+      "genericIcons": 0,
+      "truncated": false
+    },
+    {
+      "id": "notion-home",
+      "name": "Notion Home",
+      "category": "Dev/SaaS",
+      "url": "https://www.notion.com/",
+      "coveragePct": 100,
+      "matched": 11,
+      "total": 11,
+      "heuristicSkips": 0,
+      "ariaHiddenDrops": 0,
+      "capDrops": 0,
+      "genericIcons": 0,
+      "truncated": false
+    },
+    {
+      "id": "huggingface-spaces",
+      "name": "Hugging Face Spaces",
+      "category": "Dev/SaaS",
+      "url": "https://huggingface.co/spaces",
+      "coveragePct": 100,
+      "matched": 31,
+      "total": 31,
+      "heuristicSkips": 0,
+      "ariaHiddenDrops": 0,
+      "capDrops": 0,
+      "genericIcons": 0,
+      "truncated": false
+    },
+    {
+      "id": "guardian-world",
+      "name": "The Guardian World",
+      "category": "Media/News",
+      "url": "https://www.theguardian.com/world",
+      "coveragePct": 100,
+      "matched": 0,
+      "total": 0,
+      "heuristicSkips": 0,
+      "ariaHiddenDrops": 0,
+      "capDrops": 0,
+      "genericIcons": 0,
+      "truncated": false
+    },
+    {
+      "id": "amazon-deals",
+      "name": "Amazon Today Deals",
+      "category": "E-commerce",
+      "url": "https://www.amazon.com/events/wintersale",
+      "coveragePct": 100,
+      "matched": 0,
+      "total": 0,
+      "heuristicSkips": 0,
+      "ariaHiddenDrops": 0,
+      "capDrops": 0,
+      "genericIcons": 0,
+      "truncated": false
+    }
+  ]
+}

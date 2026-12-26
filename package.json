@@ -9,7 +9,6 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "postinstall": "patchright install chromium",
     "lint": "tsc --noEmit"
   },
   "dependencies": {

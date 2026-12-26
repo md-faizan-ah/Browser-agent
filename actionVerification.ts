@@ -1,5 +1,120 @@
 import type { ActionOutcomeTag, ActionReceipt } from './src/types/browser.ts';
 
+const ACTION_TYPE_ALIASES: Record<string, string> = {
+  click_element: 'click',
+  left_click: 'click',
+  click_target: 'click',
+  press_button: 'click',
+  tap: 'click',
+  dblclick: 'double_click',
+  doubleclick: 'double_click',
+  double_click_at: 'double_click',
+  visual_click: 'click_visual',
+  click_coordinates: 'click_at',
+  click_xy: 'click_at',
+  mouse_click: 'click_at',
+  context_click: 'right_click',
+  right_click_element: 'right_click',
+  hover_element: 'hover',
+  mouse_hover: 'hover',
+  hover_coordinates: 'hover_at',
+  input_text: 'type',
+  fill: 'type',
+  fill_input: 'type',
+  enter_text: 'type',
+  select: 'select_option',
+  choose_option: 'select_option',
+  press: 'press_key',
+  key_press: 'press_key',
+  hotkey: 'press_key',
+  shortcut: 'press_key',
+  drag: 'drag_and_drop',
+  drag_drop: 'drag_and_drop',
+  paste: 'paste_data',
+  copy: 'copy_read',
+  zoom: 'zoom_inspect',
+  macro: 'run_macro',
+  scroll_page: 'scroll',
+  scroll_view: 'scroll',
+  search_text: 'find_text',
+  search_page: 'find_text',
+  ctrl_f: 'find_text',
+  scroll_text: 'scroll_to_text',
+  back: 'go_back',
+  navigate_back: 'go_back',
+  history_back: 'go_back',
+  new_tab: 'open_tab',
+  goto: 'navigate',
+  go_to: 'navigate',
+  open_url: 'navigate',
+  open: 'navigate',
+  focus_tab: 'switch_tab',
+  screenshot: 'request_screenshot',
+  replan: 'request_replan',
+  wait_for: 'wait',
+  sleep: 'wait',
+  done: 'finish',
+  complete: 'finish',
+};
+
+export function normalizeActionType(rawType: unknown): string {
+  const token = String(rawType || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  if (!token) return '';
+  return ACTION_TYPE_ALIASES[token] || token;
+}
+
+export function coerceFiniteNumber(val: unknown): number | undefined {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : undefined;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return undefined;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  return undefined;
+}
+
+export function normalizeActionPayload(rawAction: any): any {
+  if (!rawAction || typeof rawAction !== 'object') return rawAction;
+  const type = normalizeActionType(rawAction.type);
+  if (type) rawAction.type = type;
+
+  for (const key of ['x', 'y', 'from_x', 'from_y', 'amount', 'radius'] as const) {
+    if (rawAction[key] !== undefined && rawAction[key] !== null) {
+      const coerced = coerceFiniteNumber(rawAction[key]);
+      if (coerced !== undefined) rawAction[key] = coerced;
+    }
+  }
+
+  if (type === 'scroll' && rawAction.direction !== undefined) {
+    const dir = String(rawAction.direction || '').trim().toLowerCase();
+    rawAction.direction = dir === 'up' ? 'up' : 'down';
+  }
+  if (type === 'type' && rawAction.value === undefined && rawAction.text !== undefined) {
+    rawAction.value = String(rawAction.text);
+  }
+  if (type === 'paste_data' && rawAction.value === undefined && (rawAction.data !== undefined || rawAction.text !== undefined)) {
+    rawAction.value = String(rawAction.data ?? rawAction.text ?? '');
+  }
+  if ((type === 'navigate' || type === 'open_tab') && !rawAction.url && (rawAction.target || rawAction.text)) {
+    rawAction.url = String(rawAction.target || rawAction.text).trim();
+  }
+  if (type === 'press_key' && !rawAction.key && (rawAction.value || rawAction.text)) {
+    rawAction.key = String(rawAction.value || rawAction.text).trim();
+  }
+  if (type === 'click_visual' && !rawAction.text && rawAction.value) {
+    rawAction.text = String(rawAction.value).trim();
+  }
+  if (type === 'click' && typeof rawAction.target === 'string' && !rawAction.target.trim() && rawAction.text) {
+    rawAction.target = undefined;
+  }
+  return rawAction;
+}
+
 export function isGenericSearchHost(host: string): boolean {
   if (!host) return false;
   return /^(?:(?:www|search|maps)\.)?(?:google\.[a-z.]+|bing\.com|duckduckgo\.com|yahoo\.com|search\.yahoo\.com|baidu\.com|ecosia\.org|startpage\.com|kagi\.com|search\.brave\.com|brave\.com|yandex\.[a-z]+)$/i.test(
@@ -31,13 +146,133 @@ const TRACKING_QUERY_PARAMS = new Set([
   'utm_campaign',
   'utm_term',
   'utm_content',
+  'utm_id',
   'fbclid',
   'gclid',
+  'gbraid',
+  'wbraid',
+  'gad_source',
+  'msclkid',
+  'yclid',
+  'ttclid',
   'mc_cid',
   'mc_eid',
   'srsltid',
   '_ga',
+  '_gl',
+  '_hsenc',
+  '_hsmi',
+  'mkt_tok',
+  'oly_enc_id',
+  'oly_anon_id',
+  'igshid',
+  'igsh',
+  'si',
+  'trk',
+  'trackingid',
+  'ref_src',
+  'ref_url',
+  'ref_',
+  // Amazon search/impression clutter
+  'dib',
+  'dib_tag',
+  'qid',
+  'sr',
+  'crid',
+  'sprefix',
+  'content-id',
+  'rnid',
+  'pd_rd_r',
+  'pd_rd_w',
+  'pd_rd_wg',
+  'pf_rd_p',
+  'pf_rd_r',
+  'pf_rd_s',
+  'pf_rd_t',
+  'pf_rd_i',
+  // Google Search viewport/telemetry clutter
+  'sca_esv',
+  'ei',
+  'ved',
+  'uact',
+  'sxsrf',
+  'oq',
+  'gs_lcrp',
+  'gs_lp',
+  'sourceid',
+  'ie',
+  'bih',
+  'biw',
+  'dpr',
+  'rlz',
+  'aqs',
+  'sei',
+  'fbs',
+  // Booking/travel tracking clutter
+  'aid',
+  'label',
+  'sid',
+  'sb_price_type',
+  'from_sf',
+  'hpos',
+  'hapos',
+  'sr_order',
+  'srpvid',
+  'srepoch',
+  'ucfs',
+  'arphpl',
+  'atlas_src',
 ]);
+
+export function isTrackingQueryParam(key: string): boolean {
+  const low = String(key || '').toLowerCase();
+  if (!low) return false;
+  if (TRACKING_QUERY_PARAMS.has(low)) return true;
+  if (
+    low.startsWith('utm_') ||
+    low.startsWith('pd_rd_') ||
+    low.startsWith('pf_rd_') ||
+    low.startsWith('hsa_') ||
+    low.startsWith('__mk_')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function stripAmazonRefSegment(pathname: string): string {
+  return String(pathname || '/').replace(/\/ref=[^/]+$/i, '') || '/';
+}
+
+/**
+ * Strips known ad/search/session tracking clutter (Amazon dib/qid/sr/ref, Google sca_esv/ved/ei, utm_*, etc.)
+ * and caps overly long URLs for readable, low-token prompt display.
+ */
+export function formatPromptUrl(rawUrl: string, maxLen: number = 180): string {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  if (!/^https?:\/\//i.test(s)) {
+    return s.length > maxLen ? `${s.slice(0, Math.max(1, maxLen - 1))}…` : s;
+  }
+  try {
+    const u = new URL(s);
+    const cleanedPath = stripAmazonRefSegment(u.pathname);
+    let search = '';
+    if (u.search) {
+      const sp = new URLSearchParams(u.search);
+      for (const k of Array.from(sp.keys())) {
+        if (isTrackingQueryParam(k)) sp.delete(k);
+      }
+      const next = sp.toString();
+      search = next ? `?${next}` : '';
+    }
+    const clean = `${u.origin}${cleanedPath}${search}${u.hash || ''}`;
+    if (clean.length <= maxLen) return clean;
+    return `${clean.slice(0, Math.max(1, maxLen - 1))}…`;
+  } catch {
+    return s.length > maxLen ? `${s.slice(0, Math.max(1, maxLen - 1))}…` : s;
+  }
+}
 
 export function normalizeUrlForProvenance(rawUrl: string, stripTracking: boolean = false): string | null {
   const s = String(rawUrl || '').trim();
@@ -47,12 +282,15 @@ export function normalizeUrlForProvenance(rawUrl: string, stripTracking: boolean
     const host = u.hostname.toLowerCase().replace(/^www\./, '');
     const port = u.port ? `:${u.port}` : '';
     let pathname = u.pathname || '/';
+    if (stripTracking) {
+      pathname = stripAmazonRefSegment(pathname);
+    }
     if (pathname.length > 1 && pathname.endsWith('/')) pathname = pathname.slice(0, -1);
     let search = u.search || '';
     if (stripTracking && search) {
       const sp = new URLSearchParams(search);
       for (const k of Array.from(sp.keys())) {
-        if (TRACKING_QUERY_PARAMS.has(k.toLowerCase())) sp.delete(k);
+        if (isTrackingQueryParam(k)) sp.delete(k);
       }
       const next = sp.toString();
       search = next ? `?${next}` : '';
@@ -145,8 +383,8 @@ export function validateNavigationUrlProvenance(
         if (typeof v === 'string') addTrusted(v);
       }
     }
-    if (context.preState.pageText) {
-      for (const u of extractUrlsFromText(context.preState.pageText)) addTrusted(u);
+    if (context.preState.accessibilityTree) {
+      for (const u of extractUrlsFromText(context.preState.accessibilityTree)) addTrusted(u);
     }
   }
   if (context.agentMemory) {
@@ -184,6 +422,7 @@ export interface ParsedAxtNode {
   name: string;
   value: string;
   extras: string;
+  focused?: boolean;
   rawLine: string;
 }
 
@@ -201,22 +440,26 @@ export function parseAxtSnapshot(tree: string): {
   const focusedNodes: ParsedAxtNode[] = [];
 
   for (const line of String(tree || '').split('\n')) {
-    const m = line.match(/^\s*-\s*\[(el-\d+)\]\s+([a-z0-9_-]+)\s+"([^"]*)"(.*)$/i);
+    let m = line.match(/^\s*-\s*\[(el-\d+)\]\s+([a-z0-9_-]+)\s+"([^"]*)"(.*)$/i);
+    if (!m) {
+      m = line.match(/^\s*\[(el-\d+)\]\s+([a-z0-9_-]+):\s*"([^"]*)"(.*)$/i);
+    }
     if (!m) continue;
     const id = m[1].toLowerCase();
     const role = m[2].toLowerCase();
     const name = m[3];
     const tail = m[4] || '';
-    const valMatch = tail.match(/\(value:\s*"([^"]*)"\)/i);
+    const valMatch = tail.match(/(?:\(value:|\[value=)\s*"([^"]*)"/i);
     const extMatch = tail.match(/\[(.+)\]\s*(?:@\s*\(|$)/);
     const value = valMatch ? valMatch[1] : '';
     const extras = extMatch ? extMatch[1] : '';
-    const node: ParsedAxtNode = { id, role, name, value, extras, rawLine: line.trim() };
+    const isFocused = /focused:\s*true/i.test(extras) || /\[FOCUSED\]/i.test(tail);
+    const node: ParsedAxtNode = { id, role, name, value, extras, focused: isFocused, rawLine: line.trim() };
     nodes.push(node);
     byId.set(id, node);
     if (role === 'option' || role === 'menuitem') options.push(node);
     if (role === 'combobox' && /expanded:\s*true/i.test(extras)) expandedComboboxes.push(node);
-    if (/focused:\s*true/i.test(extras)) focusedNodes.push(node);
+    if (isFocused) focusedNodes.push(node);
   }
 
   return { nodes, byId, options, expandedComboboxes, focusedNodes };
@@ -243,7 +486,7 @@ export function isHttpOrNotFoundErrorState(postState: any): string | null {
     return `HTTP ${status} returned by page`;
   }
   const title = String(postState?.title || '').trim();
-  const textHead = String(postState?.pageText || '').slice(0, 500);
+  const textHead = String(postState?.accessibilityTree || '').slice(0, 800);
   const elCount = Number(postState?.elementCount || 0);
   if (
     (/\b(404|page not found|cannot be found|403 forbidden|access denied|site can't be reached)\b/i.test(title) ||
@@ -259,7 +502,7 @@ export function buildActionReceipt(
   preState: any,
   execOutcome: { executionResult: any; updatedBrowserState: any; failed: boolean; errorMessage?: string }
 ): ActionReceipt {
-  const type = String(act?.type || '').toLowerCase();
+  const type = normalizeActionType(act?.type);
   const postState = execOutcome.updatedBrowserState || preState;
   const preUrl = String(preState?.url || '');
   const postUrl = String(postState?.url || '');
@@ -278,26 +521,33 @@ export function buildActionReceipt(
     };
   }
 
+  if (type === 'request_replan') {
+    return {
+      tag: 'EXECUTED',
+      summary: `Requested replan: ${String(act?.why_failed || act?.summary || 'Revise current plan').slice(0, 160)}`,
+    };
+  }
+
   if (type === 'navigate' || type === 'open_tab' || type === 'go_back' || urlChanged || tabChanged) {
     const httpErr = isHttpOrNotFoundErrorState(postState);
     if (httpErr) {
       return {
         tag: 'FAILED',
-        summary: `Navigation landed on ${httpErr} (${postUrl.slice(0, 120)}). Record in failed_routes or go_back / use site homepage search.`,
+        summary: `Navigation landed on ${httpErr} (${formatPromptUrl(postUrl, 120)}). Record in failed_routes or go_back / use site homepage search.`,
       };
     }
     return {
       tag: 'NAVIGATED',
-      summary: `${tabChanged ? 'Switched/opened tab' : 'Loaded'} "${String(postState?.title || '').slice(0, 60)}" (${postUrl.slice(0, 110)})`,
+      summary: `${tabChanged ? 'Switched/opened tab' : 'Loaded'} "${String(postState?.title || '').slice(0, 60)}" (${formatPromptUrl(postUrl, 120)})`,
     };
   }
 
-  const targetIdNorm = typeof act?.target === 'string' ? act.target.trim().toLowerCase() : '';
+  const targetIdNorm = typeof act?.target === 'string' ? act.target.trim().replace(/^\[+|\]+$/g, '').toLowerCase() : '';
   const preTargetNode = targetIdNorm ? preSnap.byId.get(targetIdNorm) : preSnap.focusedNodes[0];
   const postTargetNode = findCorrespondingPostNode(preTargetNode, postSnap) || postSnap.focusedNodes[0];
 
   if (type === 'type') {
-    const typedText = String(act?.value ?? '').trim();
+    const typedText = String(act?.value ?? act?.text ?? '').trim();
     const targetLabel = preTargetNode
       ? `${preTargetNode.role} "${preTargetNode.name}"`
       : preState?.focusedElement?.name || preState?.focusedElement?.placeholder || 'focused field';
@@ -408,7 +658,7 @@ export function buildActionReceipt(
       };
     }
 
-    if (postTree === preTree && preFocusedVal === postFocusedVal && String(postState?.pageText || '') === String(preState?.pageText || '')) {
+    if (postTree === preTree && preFocusedVal === postFocusedVal) {
       return {
         tag: 'NO_EFFECT',
         summary: `Pressed "${keyName}" but DOM, focus value, and page content remained unchanged.`,
@@ -426,7 +676,106 @@ export function buildActionReceipt(
     };
   }
 
+  if (type === 'paste_data') {
+    if (res.changed) {
+      const diffNote =
+        typeof res.canvasDiffRatio === 'number' && res.canvasDiffRatio > 0
+          ? ` (canvas diff=${(res.canvasDiffRatio * 100).toFixed(2)}%)`
+          : '';
+      return {
+        tag: 'CONFIRMED_UPDATE',
+        summary: `${String(res.message || `Pasted ${res.format || 'text'} (${res.rowsCount || 1}x${res.colsCount || 1})`)}${diffNote}`,
+      };
+    }
+    return {
+      tag: 'NO_EFFECT',
+      summary: `${String(res.message || 'Paste executed')}, but neither DOM nor canvas pixels changed — verify active cell/editor focus before retrying.`,
+    };
+  }
+
+  if (type === 'copy_read') {
+    const hasCopied = Boolean(res.success && Number(res.charCount || 0) > 0);
+    return {
+      tag: hasCopied ? 'CONFIRMED_UPDATE' : 'NO_EFFECT',
+      afterValue: typeof res.copiedText === 'string' ? res.copiedText.slice(0, 200) : undefined,
+      summary: String(
+        res.message ||
+          (hasCopied
+            ? `Copied ${res.charCount} chars`
+            : 'Copy returned empty (no active selection or empty cell/region).')
+      ).slice(0, 260),
+    };
+  }
+
+  if (type === 'hover') {
+    const revealed = Array.isArray(res.revealedControls) && res.revealedControls.length > 0;
+    const changed = Boolean(res.changed || revealed || postTree !== preTree);
+    return {
+      tag: changed ? 'CONFIRMED_UPDATE' : 'NO_EFFECT',
+      summary: String(
+        res.message ||
+          (changed
+            ? `Hovered ${targetIdNorm || 'element'} -> new controls appeared`
+            : `Hovered ${targetIdNorm || 'element'} — no new hover controls appeared in VTR`)
+      ).slice(0, 240),
+    };
+  }
+
+  if (type === 'hover_at') {
+    const tag: ActionOutcomeTag = res.tooltipAppeared || postTree !== preTree
+      ? 'CONFIRMED_UPDATE'
+      : res.cursor && res.cursor !== 'default' && res.cursor !== 'auto'
+        ? 'EXECUTED'
+        : 'NO_EFFECT';
+    return {
+      tag,
+      summary: String(res.message || `Hovered at (${act?.x ?? '?'}, ${act?.y ?? '?'})`).slice(0, 220),
+    };
+  }
+
+  if (type === 'zoom_inspect') {
+    return {
+      tag: res.success === false ? 'FAILED' : 'EXECUTED',
+      summary: String(res.message || '2x zoomed crop captured for visual inspection on next turn.').slice(0, 220),
+    };
+  }
+
+  if (type === 'run_macro') {
+    return {
+      tag: res.changed ? 'CONFIRMED_UPDATE' : 'NO_EFFECT',
+      summary: String(
+        res.changed
+          ? res.message || `Macro executed ${res.stepsExecuted || 0} step(s) with visual/DOM updates`
+          : `${res.message || `Macro executed ${res.stepsExecuted || 0} step(s)`} — no DOM or canvas pixel change detected`
+      ).slice(0, 220),
+    };
+  }
+
   if (type === 'click' || type === 'click_visual' || type === 'click_at' || type === 'select_option' || type === 'double_click') {
+    if (res.isCanvas && (type === 'click_at' || type === 'double_click')) {
+      const coordDesc =
+        typeof act?.x === 'number' && typeof act?.y === 'number'
+          ? `(${Math.round(act.x)}, ${Math.round(act.y)})`
+          : targetIdNorm || 'canvas';
+      const verb = type === 'double_click' ? 'Double-clicked' : 'Clicked';
+      if (res.changed === false) {
+        return {
+          tag: 'NO_EFFECT',
+          targetLabel: `canvas ${coordDesc}`,
+          summary: `${verb} canvas at ${coordDesc} with 0% pixel diff and unchanged DOM — may be empty space or slightly off-target (use zoom_inspect or hover_at for tiny canvas targets).`,
+        };
+      }
+      const diffPct =
+        typeof res.canvasDiffRatio === 'number' && res.canvasDiffRatio > 0
+          ? ` (pixel diff=${(res.canvasDiffRatio * 100).toFixed(2)}%)`
+          : '';
+      return {
+        tag: 'CONFIRMED_UPDATE',
+        targetLabel: `canvas ${coordDesc}`,
+        summary: `${verb} canvas at ${coordDesc} -> canvas/DOM updated${diffPct}`,
+      };
+    }
+
     if (preTargetNode && (preTargetNode.role === 'option' || preTargetNode.role === 'menuitem')) {
       const optTokens = preTargetNode.name
         .toLowerCase()
@@ -473,10 +822,10 @@ export function buildActionReceipt(
       };
     }
 
-    if (postTree === preTree && String(postState?.pageText || '') === String(preState?.pageText || '') && !res.changed) {
+    if (postTree === preTree && !res.changed) {
       return {
         tag: 'NO_EFFECT',
-        summary: `${type}${preTargetNode ? ` on ${preTargetNode.role} "${preTargetNode.name}"` : ''} left DOM and page text unchanged.`,
+        summary: `${type}${preTargetNode ? ` on ${preTargetNode.role} "${preTargetNode.name}"` : ''} left DOM and page content unchanged.`,
       };
     }
 
@@ -495,16 +844,35 @@ export function buildActionReceipt(
   }
 
   if (type === 'drag_and_drop') {
-    const tag: ActionOutcomeTag = res.changed || res.isCanvasStroke ? 'CONFIRMED_UPDATE' : 'NO_EFFECT';
+    const tag: ActionOutcomeTag = res.changed ? 'CONFIRMED_UPDATE' : 'NO_EFFECT';
     return {
       tag,
       summary: String(res.message || (tag === 'CONFIRMED_UPDATE' ? 'Drag completed with visual/DOM change' : 'Drag produced no detected change')).slice(0, 200),
     };
   }
 
+  if (type === 'find_text') {
+    const matchCount = Number(res.matchCount || (Array.isArray(res.matches) ? res.matches.length : 0));
+    return {
+      tag: matchCount > 0 ? 'CONFIRMED_UPDATE' : 'NO_EFFECT',
+      summary: String(
+        res.message ||
+          (matchCount > 0
+            ? `find_text found ${matchCount} match(es).`
+            : `find_text found 0 matches.`)
+      ).slice(0, 2200),
+    };
+  }
+
   if (type === 'scroll' || type === 'scroll_to_text') {
     const moved = type === 'scroll_to_text' ? res.moved !== false : Boolean(postState?.lastScrollResult?.moved);
-    const treeChanged = postTree !== preTree || String(postState?.pageText || '') !== String(preState?.pageText || '');
+    const treeChanged = postTree !== preTree;
+    if (type === 'scroll_to_text' && !moved && res.message) {
+      return {
+        tag: 'NO_EFFECT',
+        summary: String(res.message).slice(0, 450),
+      };
+    }
     return {
       tag: moved && treeChanged ? 'EXECUTED' : 'NO_EFFECT',
       summary:

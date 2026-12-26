@@ -5,11 +5,17 @@ export type ActionType =
   | 'click_at'
   | 'right_click'
   | 'hover'
+  | 'hover_at'
   | 'type'
   | 'select_option'
   | 'press_key'
   | 'drag_and_drop'
+  | 'paste_data'
+  | 'copy_read'
+  | 'zoom_inspect'
+  | 'run_macro'
   | 'scroll'
+  | 'find_text'
   | 'scroll_to_text'
   | 'go_back'
   | 'open_tab'
@@ -17,18 +23,73 @@ export type ActionType =
   | 'switch_tab'
   | 'close_tab'
   | 'request_screenshot'
+  | 'request_replan'
   | 'wait'
   | 'finish';
 
-export interface BrowserAction {
-  type: ActionType;
-  target?: string;
-  text?: string;
+export type UiRenderingMode =
+  | 'STANDARD_DOM'
+  | 'GRID_SPREADSHEET'
+  | 'RICH_TEXT_EDITOR'
+  | 'SAAS_WORKSPACE'
+  | 'SPATIAL_CANVAS_WORKSPACE'
+  | 'DATA_VIZ_CANVAS';
+
+export type UiCapability =
+  | 'VTR_ENGINE'
+  | 'BLOCK_EDITOR'
+  | 'PORTAL_OVERLAY'
+  | 'GRID_CLIPBOARD'
+  | 'DOC_CLIPBOARD'
+  | 'SVG_CLIPBOARD'
+  | 'CANVAS_VISUAL'
+  | 'MACRO';
+
+export interface UiProfile {
+  mode: UiRenderingMode;
+  confidence: 'high' | 'medium';
+  signals: string[];
+  capabilities: UiCapability[];
+  activeOverlayCount?: number;
+  anchors: {
+    nameBoxEl?: string;
+    formulaBarEl?: string;
+    editorEl?: string;
+    sidebarEl?: string;
+    activeOverlayEl?: string;
+    mainCanvasEl?: string;
+    mainCanvasRect?: { x: number; y: number; width: number; height: number };
+  };
+}
+
+export interface MacroStep {
+  op: 'click_at' | 'double_click_at' | 'drag' | 'type' | 'press_key' | 'paste_data' | 'wait_ms';
   x?: number;
   y?: number;
   from_x?: number;
   from_y?: number;
   path?: Array<{ x: number; y: number }>;
+  value?: string;
+  key?: string;
+  format?: 'tsv' | 'html' | 'svg' | 'text';
+  ms?: number;
+}
+
+export interface BrowserAction {
+  type: ActionType;
+  target?: string;
+  text?: string;
+  role?: string;
+  region?: 'overlay' | 'modal' | 'sidebar' | 'main' | 'any';
+  x?: number;
+  y?: number;
+  from_x?: number;
+  from_y?: number;
+  path?: Array<{ x: number; y: number }>;
+  radius?: number;
+  format?: 'tsv' | 'html' | 'svg' | 'text';
+  select_all?: boolean;
+  steps?: MacroStep[];
   source?: string;
   key?: string;
   value?: string;
@@ -38,6 +99,7 @@ export interface BrowserAction {
   tab_id?: string;
   submit?: boolean;
   clear?: boolean;
+  why_failed?: string;
   summary: string;
 }
 
@@ -60,11 +122,20 @@ export interface AgentMemoryFailedRoute {
   reason: string;
 }
 
+export interface AgentMemoryEntry {
+  id: number;
+  text: string;
+}
+
 export interface AgentMemory {
+  entries?: AgentMemoryEntry[];
+  next_id?: number;
+  failed_routes?: AgentMemoryFailedRoute[];
+  // Optional legacy fields for persisted run snapshot backwards compatibility
+  scratchpad?: string;
   working_notes?: string[];
   facts?: AgentMemoryFact[];
   candidates?: AgentMemoryCandidate[];
-  failed_routes?: AgentMemoryFailedRoute[];
 }
 
 export interface PlannedStep {
@@ -100,11 +171,79 @@ export interface ActionReceipt {
   popupOptionsCount?: number;
 }
 
-export interface AgentTask {
+export type PersistentTaskStatus = 'completed' | 'failed' | 'active' | 'pending';
+
+export interface SubTaskRecord {
+  id: string;
+  title: string;
+  approach: string;
+  status: PersistentTaskStatus;
+  notes?: string;
+}
+
+export interface PersistentTaskRecord {
+  id: string;
   title: string;
   summary: string;
   approach: string;
+  original_prompt: string;
+  status: PersistentTaskStatus;
+  sub_tasks: SubTaskRecord[];
+  plan_revision: number;
+  last_replan_reason?: string;
+  created_at: string;
+  updated_at: string;
+  completed_at?: string;
+}
+
+export interface RecentTaskSummary {
+  id: string;
+  title: string;
+  summary: string;
+  approach: string;
+  status: PersistentTaskStatus;
+  sub_tasks_completed: number;
+  sub_tasks_total: number;
+  updated_at: string;
+}
+
+export interface TaskDbState {
+  tasks: PersistentTaskRecord[];
+  active_task_id: string | null;
+  next_task_seq: number;
+}
+
+export interface TaskDbAgentView {
+  active_task: PersistentTaskRecord | null;
+  recent_tasks: RecentTaskSummary[];
+  total_tasks: number;
+}
+
+export interface PlannerTrace {
+  provider: string;
+  model: string;
+  isReplan: boolean;
+  whyFailed?: string;
+  latencyMs: number;
+  fallbackUsed?: boolean;
+  revision: number;
+  subTaskCount: number;
+  timestamp: string;
+}
+
+export interface AgentTask {
+  id?: string;
+  title: string;
+  summary: string;
+  approach: string;
+  original_prompt?: string;
   status: TaskStatus;
+  persistent_status?: PersistentTaskStatus;
+  sub_tasks?: SubTaskRecord[];
+  completed_sub_task_ids?: string[];
+  active_sub_task_id?: string;
+  plan_revision?: number;
+  last_replan_reason?: string;
   handoff_mode?: 'brain_only' | 'hybrid';
   pending_inputs?: PendingInput[];
   plan_steps?: PlannedStep[];
@@ -121,10 +260,23 @@ export interface AgentTask {
   last_action_receipt?: ActionReceipt;
   force_brain_next?: boolean;
   include_screenshot_next?: boolean;
+  pending_zoom_image?: string;
+  pending_zoom_label?: string;
+  consecutive_grid_single_types?: number;
+  consecutive_copy_reads?: number;
   attempted_action_keys?: string[];
+  consecutive_same_action_key?: string;
+  consecutive_same_action_count?: number;
+  repeat_breaker_tripped?: boolean;
   memory_overflow_count?: number;
   turns_on_same_path?: number;
   last_path_key?: string;
+  recent_observations?: Array<{
+    url: string;
+    title: string;
+    text: string;
+    sig: string;
+  }>;
 }
 
 export interface DecisionGateTelemetry {
@@ -145,6 +297,13 @@ export interface AgentRetryEvent {
   reason: string;
 }
 
+export interface AgentGearInfo {
+  level: 1 | 2 | 3;
+  gear: 'fast' | 'thought' | 'reasoning';
+  reason: string;
+  finishCheck?: boolean;
+}
+
 export interface AgentTurnResponse {
   thought?: string;
   reasoning?: string;
@@ -155,8 +314,10 @@ export interface AgentTurnResponse {
   task: AgentTask;
   task_status: TaskStatus;
   agent_memory?: AgentMemory;
+  agent_memory_delta?: Record<string, any>;
   action_receipt?: ActionReceipt;
   decisionGate?: DecisionGateTelemetry;
+  gear?: AgentGearInfo;
   attemptsUsed?: number;
   retryEvents?: AgentRetryEvent[];
   latencyMs?: number;
@@ -179,7 +340,9 @@ export interface ChatMessage {
   action_receipt?: ActionReceipt;
   task?: AgentTask;
   agent_memory?: AgentMemory;
+  agent_memory_delta?: Record<string, any>;
   decisionGate?: DecisionGateTelemetry;
+  gear?: AgentGearInfo;
   attemptsUsed?: number;
   retryEvents?: AgentRetryEvent[];
   latencyMs?: number;
@@ -192,14 +355,6 @@ export interface BrowserTab {
   title: string;
   url: string;
   isLoading?: boolean;
-}
-
-export interface StrippedHtmlInfo {
-  rawLength: number;
-  cleanedLength: number;
-  reductionPercentage: number;
-  elementCount: number;
-  html: string;
 }
 
 export interface FocusedElementInfo {
@@ -229,15 +384,6 @@ export interface ScrollablePaneInfo {
   inIframe: boolean;
 }
 
-export interface PageTextMeta {
-  totalChars: number;
-  aboveChars: number;
-  inViewportChars: number;
-  belowViewportChars: number;
-  remainingBelowChars: number;
-  source: 'modal' | 'page' | 'iframe';
-}
-
 export interface RealBrowserStateResponse {
   activeTabId: string;
   tabs: BrowserTab[];
@@ -246,8 +392,6 @@ export interface RealBrowserStateResponse {
   screenshotBase64: string;
   cleanedHtml?: string;
   accessibilityTree?: string;
-  pageText?: string;
-  pageTextMeta?: PageTextMeta;
   scrollProgress?: {
     scrollY: number;
     maxScrollY: number;
@@ -276,6 +420,7 @@ export interface RealBrowserStateResponse {
   };
   hasCanvas?: boolean;
   hasWorkspaceCanvas?: boolean;
+  uiProfile?: UiProfile;
   elementLinks?: Record<string, string>;
   elementCount: number;
   rawHtmlLength?: number;
@@ -287,8 +432,9 @@ export interface RealBrowserStateResponse {
 }
 
 export type LlmProviderType = 'custom';
-export type ReasoningMode = 'off' | 'low' | 'on';
+export type ReasoningMode = 'off' | 'low' | 'medium' | 'high';
 export type ReasoningParamFormat = 'auto' | 'openai' | 'openrouter' | 'vllm';
+export type ThinkingControlMode = 'manual' | 'auto';
 
 export interface CustomLlmSettings {
   baseUrl: string;
@@ -297,9 +443,11 @@ export interface CustomLlmSettings {
   visionFallbackEnabled: boolean;
   visionBaseUrl: string;
   visionModel: string;
+  thinkingControlMode?: ThinkingControlMode;
   supportsReasoning: boolean;
   reasoningMode: ReasoningMode;
   reasoningParamFormat: ReasoningParamFormat;
+  customThoughtEnabled: boolean;
   temperature: number;
   maxTokens: number;
   timeoutMs: number;
@@ -309,6 +457,7 @@ export interface LlmPublicConfig {
   provider: LlmProviderType;
   custom: CustomLlmSettings;
   hasCustomApiKey: boolean;
+  hasVisionApiKey?: boolean;
 }
 
 export interface ModelInputInspector {
@@ -323,6 +472,8 @@ export interface ModelInputInspector {
   myself: boolean;
   activeTask: AgentTask | null;
   agentMemory?: AgentMemory | null;
+  taskDbView?: TaskDbAgentView | null;
+  plannerTrace?: PlannerTrace | null;
   decisionGate?: DecisionGateTelemetry | null;
   accessibilityTree: string;
   fullSystemInstruction: string;

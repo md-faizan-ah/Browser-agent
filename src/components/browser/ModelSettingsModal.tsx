@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { X, AlertCircle, CheckCircle2, RefreshCw, ChevronDown, ChevronRight } from 'lucide-react';
+import { X, AlertCircle, CheckCircle2, RefreshCw } from 'lucide-react';
 import { LlmPublicConfig } from '../../types/browser';
 
 interface Props {
@@ -18,9 +18,11 @@ const DEFAULT_CONFIG: LlmPublicConfig = {
     visionFallbackEnabled: false,
     visionBaseUrl: '',
     visionModel: '',
+    thinkingControlMode: 'manual',
     supportsReasoning: false,
     reasoningMode: 'off',
     reasoningParamFormat: 'auto',
+    customThoughtEnabled: true,
     temperature: 0.2,
     maxTokens: 2400,
     timeoutMs: 25000,
@@ -30,12 +32,28 @@ const DEFAULT_CONFIG: LlmPublicConfig = {
 
 function normalizeLlmConfig(raw?: LlmPublicConfig | null): LlmPublicConfig {
   if (!raw) return DEFAULT_CONFIG;
+  const thinkingControlMode: LlmPublicConfig['custom']['thinkingControlMode'] =
+    raw.custom?.thinkingControlMode === 'auto' ? 'auto' : 'manual';
   const supportsReasoning = Boolean(raw.custom?.supportsReasoning);
+  const rawMode = String(raw.custom?.reasoningMode || '').toLowerCase();
+  const mappedMode: LlmPublicConfig['custom']['reasoningMode'] =
+    rawMode === 'on' || rawMode === 'high'
+      ? 'high'
+      : rawMode === 'medium'
+        ? 'medium'
+        : rawMode === 'low'
+          ? 'low'
+          : 'low';
   const visionModel = String(raw.custom?.visionModel || '');
   const visionFallbackEnabled =
     typeof raw.custom?.visionFallbackEnabled === 'boolean'
       ? raw.custom.visionFallbackEnabled
       : Boolean(visionModel.trim());
+  const customThoughtEnabled = supportsReasoning
+    ? false
+    : typeof raw.custom?.customThoughtEnabled === 'boolean'
+      ? raw.custom.customThoughtEnabled
+      : true;
   return {
     ...DEFAULT_CONFIG,
     ...raw,
@@ -47,9 +65,11 @@ function normalizeLlmConfig(raw?: LlmPublicConfig | null): LlmPublicConfig {
       visionFallbackEnabled,
       visionBaseUrl: String(raw.custom?.visionBaseUrl || ''),
       visionModel,
+      thinkingControlMode,
       supportsReasoning,
-      reasoningMode: supportsReasoning ? raw.custom?.reasoningMode || 'low' : 'off',
+      reasoningMode: supportsReasoning ? mappedMode : 'off',
       reasoningParamFormat: raw.custom?.reasoningParamFormat || 'auto',
+      customThoughtEnabled,
     },
   };
 }
@@ -61,6 +81,9 @@ export const ModelSettingsModal: React.FC<Props> = ({
   onConfigUpdated,
 }) => {
   const [config, setConfig] = useState<LlmPublicConfig>(() => normalizeLlmConfig(initialConfig));
+  const [maxTokensInput, setMaxTokensInput] = useState<string>(() =>
+    String(normalizeLlmConfig(initialConfig).custom.maxTokens ?? 2400)
+  );
 
   const [isFetching, setIsFetching] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -72,7 +95,34 @@ export const ModelSettingsModal: React.FC<Props> = ({
     message: string;
     latencyMs?: number;
   } | null>(null);
-  const [showGuide, setShowGuide] = useState(false);
+
+  const syncModalConfig = useCallback((next: LlmPublicConfig) => {
+    setConfig(next);
+    setMaxTokensInput(String(next.custom.maxTokens ?? 2400));
+  }, []);
+
+  const buildSanitizedCustom = useCallback(
+    (nextConfig: LlmPublicConfig) => {
+      const trimmedMax = maxTokensInput.trim();
+      const parsedMax = trimmedMax ? Number(trimmedMax) : 2400;
+      const resolvedMaxTokens =
+        Number.isFinite(parsedMax) && parsedMax > 0
+          ? Math.max(256, Math.min(32768, Math.round(parsedMax)))
+          : 2400;
+      const thinkingControlMode =
+        nextConfig.custom.thinkingControlMode === 'auto' ? 'auto' : 'manual';
+      return {
+        ...nextConfig.custom,
+        thinkingControlMode,
+        maxTokens: resolvedMaxTokens,
+        customThoughtEnabled: nextConfig.custom.supportsReasoning
+          ? false
+          : Boolean(nextConfig.custom.customThoughtEnabled),
+        reasoningMode: nextConfig.custom.supportsReasoning ? nextConfig.custom.reasoningMode : 'off',
+      };
+    },
+    [maxTokensInput]
+  );
 
   const loadStatus = useCallback(async () => {
     setIsFetching(true);
@@ -83,7 +133,7 @@ export const ModelSettingsModal: React.FC<Props> = ({
       const data = await res.json();
       if (data.config) {
         const normalized = normalizeLlmConfig(data.config);
-        setConfig(normalized);
+        syncModalConfig(normalized);
         onConfigUpdated?.(normalized);
       }
     } catch (err: any) {
@@ -91,12 +141,12 @@ export const ModelSettingsModal: React.FC<Props> = ({
     } finally {
       setIsFetching(false);
     }
-  }, [onConfigUpdated]);
+  }, [onConfigUpdated, syncModalConfig]);
 
   useEffect(() => {
     if (isOpen) {
       if (initialConfig) {
-        setConfig(normalizeLlmConfig(initialConfig));
+        syncModalConfig(normalizeLlmConfig(initialConfig));
       }
       loadStatus();
     }
@@ -107,10 +157,7 @@ export const ModelSettingsModal: React.FC<Props> = ({
     setErrorMessage(null);
     setSaveSuccess(false);
     try {
-      const sanitizedCustom = {
-        ...nextConfig.custom,
-        reasoningMode: nextConfig.custom.supportsReasoning ? nextConfig.custom.reasoningMode : 'off',
-      };
+      const sanitizedCustom = buildSanitizedCustom(nextConfig);
       const res = await fetch('/api/llm/configure', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -122,7 +169,7 @@ export const ModelSettingsModal: React.FC<Props> = ({
       const data = await res.json();
       const normalized = data.config ? normalizeLlmConfig(data.config) : null;
       if (normalized) {
-        setConfig(normalized);
+        syncModalConfig(normalized);
       }
       if (data.success) {
         setSaveSuccess(true);
@@ -146,7 +193,7 @@ export const ModelSettingsModal: React.FC<Props> = ({
       const res = await fetch('/api/llm/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ custom: config.custom, target }),
+        body: JSON.stringify({ custom: buildSanitizedCustom(config), target }),
       });
       const data = await res.json();
       const label = target === 'vision' ? 'VLM' : 'Primary model';
@@ -256,7 +303,7 @@ export const ModelSettingsModal: React.FC<Props> = ({
                   <div>
                     <div className="font-medium text-zinc-100">Optional Vision Model (VLM)</div>
                     <div className="text-[11px] text-zinc-400 mt-0.5">
-                      When ON, only explicit screenshot requests, immediate failed-action recovery, or empty-DOM turns route to this VLM. Leave OFF for AXT-only mode.
+                      When ON, only explicit screenshot requests, immediate failed-action recovery, or empty-DOM turns route to this VLM. Leave OFF for VTR-only mode.
                     </div>
                   </div>
                   <label className="relative inline-flex items-center cursor-pointer shrink-0 ml-3">
@@ -328,102 +375,213 @@ export const ModelSettingsModal: React.FC<Props> = ({
             )}
 
             <div className="pt-2.5 border-t border-white/[0.06] space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-start justify-between gap-3">
                 <div>
-                  <div className="font-medium text-zinc-100">Model Supports Native Reasoning</div>
+                  <div className="font-medium text-zinc-100">Thinking &amp; Reasoning Control</div>
                   <div className="text-[11px] text-zinc-400 mt-0.5">
-                    Enable only if your model supports native reasoning/thinking tokens. Off models keep JSON thought reasoning only.
+                    {config.custom.thinkingControlMode === 'auto'
+                      ? 'Automatically shifts between Fast, Custom Thought, and Native Reasoning based on stalls, popups, and a final Finish Check.'
+                      : 'Manually control Internal Model Reasoning, Custom JSON Thought, and reasoning effort.'}
                   </div>
                 </div>
-                <label className="relative inline-flex items-center cursor-pointer shrink-0 ml-3">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(config.custom.supportsReasoning)}
-                    onChange={(e) => {
-                      const enabled = e.target.checked;
-                      setConfig({
-                        ...config,
-                        custom: {
-                          ...config.custom,
-                          supportsReasoning: enabled,
-                          reasoningMode: enabled
-                            ? config.custom.reasoningMode === 'off'
-                              ? 'low'
-                              : config.custom.reasoningMode
-                            : 'off',
-                        },
-                      });
-                    }}
-                    className="sr-only peer"
-                  />
-                  <div className="w-10 h-5 bg-zinc-800 rounded-full peer peer-checked:bg-zinc-100 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-zinc-400 peer-checked:after:bg-zinc-950 after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-5" />
-                </label>
+                <div className="grid grid-cols-2 gap-1 bg-[#111113] p-0.5 rounded-lg border border-white/[0.08] shrink-0">
+                  {(['auto', 'manual'] as const).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() =>
+                        setConfig({
+                          ...config,
+                          custom: { ...config.custom, thinkingControlMode: mode },
+                        })
+                      }
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                        config.custom.thinkingControlMode === mode
+                          ? 'bg-zinc-100 text-zinc-950'
+                          : 'text-zinc-400 hover:text-zinc-100'
+                      }`}
+                    >
+                      {mode === 'auto' ? 'Automatic' : 'Manual'}
+                    </button>
+                  ))}
+                </div>
               </div>
 
-              {config.custom.supportsReasoning && (
+              {config.custom.thinkingControlMode === 'auto' ? (
                 <div className="pt-2.5 border-t border-white/[0.06] space-y-2.5">
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-3 gap-2 text-[11px]">
+                    <div className="rounded-lg bg-[#111113] border border-white/[0.06] px-2.5 py-2">
+                      <div className="font-medium text-zinc-200">1. Fast</div>
+                      <div className="text-zinc-400 mt-0.5 leading-snug">Routine steps, reasoning &amp; thought off</div>
+                    </div>
+                    <div className="rounded-lg bg-[#111113] border border-white/[0.06] px-2.5 py-2">
+                      <div className="font-medium text-zinc-200">2. Thought</div>
+                      <div className="text-zinc-400 mt-0.5 leading-snug">1-line thought on modals, misses &amp; friction</div>
+                    </div>
+                    <div className="rounded-lg bg-[#111113] border border-white/[0.06] px-2.5 py-2">
+                      <div className="font-medium text-zinc-200">3. Reasoning</div>
+                      <div className="text-zinc-400 mt-0.5 leading-snug">Low effort + Finish Check on loops &amp; finish</div>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <label className="text-[11px] font-medium text-zinc-300 shrink-0">
+                      Parameter Format
+                    </label>
+                    <select
+                      value={config.custom.reasoningParamFormat}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          custom: {
+                            ...config.custom,
+                            reasoningParamFormat: e.target.value as LlmPublicConfig['custom']['reasoningParamFormat'],
+                          },
+                        })
+                      }
+                      className="w-60 bg-[#111113] border border-white/[0.1] focus:border-white/[0.3] rounded-lg px-2.5 py-1.5 text-[11px] text-zinc-100 outline-none"
+                    >
+                      <option value="auto">Auto (by URL)</option>
+                      <option value="openai">OpenAI / Groq (reasoning_effort)</option>
+                      <option value="openrouter">OpenRouter (reasoning)</option>
+                      <option value="vllm">vLLM / Modal (enable_thinking)</option>
+                    </select>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="pt-2.5 border-t border-white/[0.06] flex items-center justify-between">
                     <div>
-                      <label className="block text-[11px] font-medium text-zinc-300 mb-1.5">
-                        Reasoning Mode
-                      </label>
-                      <div className="grid grid-cols-3 gap-1 bg-[#111113] p-0.5 rounded-lg border border-white/[0.08]">
-                        {(['off', 'low', 'on'] as const).map((mode) => (
-                          <button
-                            key={mode}
-                            type="button"
-                            onClick={() =>
-                              setConfig({
-                                ...config,
-                                custom: { ...config.custom, reasoningMode: mode },
-                              })
-                            }
-                            className={`py-1 rounded-md text-[11px] font-medium capitalize transition-colors ${
-                              config.custom.reasoningMode === mode
-                                ? 'bg-zinc-100 text-zinc-950'
-                                : 'text-zinc-400 hover:text-zinc-100'
-                            }`}
-                          >
-                            {mode}
-                          </button>
-                        ))}
+                      <div className="font-medium text-zinc-100">Internal Model Reasoning (Thinking)</div>
+                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                        When OFF, sends disable parameters so hybrid models skip internal thinking tokens. When ON, choose Low / Medium / High effort and Custom Thought turns OFF automatically.
                       </div>
                     </div>
-
-                    <div>
-                      <label className="block text-[11px] font-medium text-zinc-300 mb-1.5">
-                        Parameter Format
-                      </label>
-                      <select
-                        value={config.custom.reasoningParamFormat}
-                        onChange={(e) =>
+                    <label className="relative inline-flex items-center cursor-pointer shrink-0 ml-3">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(config.custom.supportsReasoning)}
+                        onChange={(e) => {
+                          const enabled = e.target.checked;
                           setConfig({
                             ...config,
                             custom: {
                               ...config.custom,
-                              reasoningParamFormat: e.target.value as LlmPublicConfig['custom']['reasoningParamFormat'],
+                              supportsReasoning: enabled,
+                              customThoughtEnabled: enabled ? false : true,
+                              reasoningMode: enabled
+                                ? config.custom.reasoningMode === 'off'
+                                  ? 'low'
+                                  : config.custom.reasoningMode
+                                : 'off',
                             },
-                          })
-                        }
-                        className="w-full bg-[#111113] border border-white/[0.1] focus:border-white/[0.3] rounded-lg px-2.5 py-1.5 text-[11px] text-zinc-100 outline-none"
-                      >
-                        <option value="auto">Auto (by URL)</option>
-                        <option value="openai">OpenAI / Groq (reasoning_effort)</option>
-                        <option value="openrouter">OpenRouter (reasoning)</option>
-                        <option value="vllm">vLLM / Modal (enable_thinking)</option>
-                      </select>
-                    </div>
+                          });
+                        }}
+                        className="sr-only peer"
+                      />
+                      <div className="w-10 h-5 bg-zinc-800 rounded-full peer peer-checked:bg-zinc-100 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-zinc-400 peer-checked:after:bg-zinc-950 after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-5" />
+                    </label>
                   </div>
-                  <p className="text-[11px] text-zinc-500 leading-relaxed">
-                    Reasoning parameters are sent strictly as configured with no silent fallback retry if the selected model rejects them.
-                  </p>
-                </div>
+
+                  <div className="pt-2.5 border-t border-white/[0.06] flex items-center justify-between">
+                    <div>
+                      <div className="font-medium text-zinc-100">Custom JSON Thought</div>
+                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                        {config.custom.supportsReasoning
+                          ? 'Automatically OFF while Internal Model Reasoning is ON to prevent duplicate thinking.'
+                          : 'When ON, asks the agent for a brief (<=35 words) JSON thought before each action. When OFF, omits thought completely for faster, lower-token replies.'}
+                      </div>
+                    </div>
+                    <label
+                      className={`relative inline-flex items-center shrink-0 ml-3 ${
+                        config.custom.supportsReasoning ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={Boolean(config.custom.supportsReasoning)}
+                        checked={!config.custom.supportsReasoning && Boolean(config.custom.customThoughtEnabled)}
+                        onChange={(e) => {
+                          const enabled = e.target.checked;
+                          setConfig({
+                            ...config,
+                            custom: {
+                              ...config.custom,
+                              customThoughtEnabled: enabled,
+                            },
+                          });
+                        }}
+                        className="sr-only peer"
+                      />
+                      <div className="w-10 h-5 bg-zinc-800 rounded-full peer peer-checked:bg-zinc-100 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-zinc-400 peer-checked:after:bg-zinc-950 after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-5" />
+                    </label>
+                  </div>
+
+                  {config.custom.supportsReasoning && (
+                    <div className="pt-2.5 border-t border-white/[0.06] space-y-2.5">
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[11px] font-medium text-zinc-300 mb-1.5">
+                            Reasoning Effort Budget
+                          </label>
+                          <div className="grid grid-cols-3 gap-1 bg-[#111113] p-0.5 rounded-lg border border-white/[0.08]">
+                            {(['low', 'medium', 'high'] as const).map((mode) => (
+                              <button
+                                key={mode}
+                                type="button"
+                                onClick={() =>
+                                  setConfig({
+                                    ...config,
+                                    custom: { ...config.custom, reasoningMode: mode },
+                                  })
+                                }
+                                className={`py-1 rounded-md text-[11px] font-medium capitalize transition-colors ${
+                                  config.custom.reasoningMode === mode
+                                    ? 'bg-zinc-100 text-zinc-950'
+                                    : 'text-zinc-400 hover:text-zinc-100'
+                                }`}
+                              >
+                                {mode}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-medium text-zinc-300 mb-1.5">
+                            Parameter Format
+                          </label>
+                          <select
+                            value={config.custom.reasoningParamFormat}
+                            onChange={(e) =>
+                              setConfig({
+                                ...config,
+                                custom: {
+                                  ...config.custom,
+                                  reasoningParamFormat: e.target.value as LlmPublicConfig['custom']['reasoningParamFormat'],
+                                },
+                              })
+                            }
+                            className="w-full bg-[#111113] border border-white/[0.1] focus:border-white/[0.3] rounded-lg px-2.5 py-1.5 text-[11px] text-zinc-100 outline-none"
+                          >
+                            <option value="auto">Auto (by URL)</option>
+                            <option value="openai">OpenAI / Groq (reasoning_effort)</option>
+                            <option value="openrouter">OpenRouter (reasoning)</option>
+                            <option value="vllm">vLLM / Modal (enable_thinking)</option>
+                          </select>
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-zinc-500 leading-relaxed">
+                        Reasoning budget parameters are sent strictly as configured when enabled.
+                      </p>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           </div>
 
-          {/* Timeout & Temperature */}
-          <div className="grid grid-cols-2 gap-3">
+          {/* Temperature, Max Output Tokens & Timeout */}
+          <div className="grid grid-cols-3 gap-3">
             <div>
               <label className="block font-medium text-zinc-200 mb-1.5">Temperature</label>
               <input
@@ -439,6 +597,30 @@ export const ModelSettingsModal: React.FC<Props> = ({
                   })
                 }
                 className="w-full bg-[#0a0a0b] border border-white/[0.1] focus:border-white/[0.3] rounded-lg px-3 py-2 text-xs font-mono text-zinc-100 outline-none"
+              />
+            </div>
+            <div>
+              <label className="block font-medium text-zinc-200 mb-1.5">Max Tokens</label>
+              <input
+                type="number"
+                step="256"
+                min="256"
+                max="32768"
+                placeholder="2400"
+                value={maxTokensInput}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setMaxTokensInput(raw);
+                  const parsed = raw.trim() ? Number(raw) : 2400;
+                  setConfig({
+                    ...config,
+                    custom: {
+                      ...config.custom,
+                      maxTokens: Number.isFinite(parsed) && parsed > 0 ? parsed : 2400,
+                    },
+                  });
+                }}
+                className="w-full bg-[#0a0a0b] border border-white/[0.1] focus:border-white/[0.3] rounded-lg px-3 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 outline-none"
               />
             </div>
             <div>
@@ -477,34 +659,6 @@ export const ModelSettingsModal: React.FC<Props> = ({
               <RefreshCw className={`w-3 h-3 ${testingTarget === 'primary' ? 'animate-spin' : ''}`} />
               <span>{testingTarget === 'primary' ? 'Testing...' : 'Test Endpoint'}</span>
             </button>
-          </div>
-
-          {/* Quick guide */}
-          <div className="rounded-lg bg-[#0a0a0b] border border-white/[0.08] overflow-hidden">
-            <button
-              type="button"
-              onClick={() => setShowGuide(!showGuide)}
-              className="w-full px-3 py-2.5 flex items-center justify-between text-left text-zinc-300 hover:text-zinc-100 transition-colors"
-            >
-              <span className="font-medium">Endpoint setup notes (OpenRouter / Groq / Modal vLLM / Gemini OpenAI)</span>
-              {showGuide ? (
-                <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
-              ) : (
-                <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
-              )}
-            </button>
-            {showGuide && (
-              <div className="px-3 pb-3 pt-1 border-t border-white/[0.06] space-y-1.5 text-[11px] text-zinc-400">
-                <p>
-                  Enter any OpenAI-compatible <code className="text-zinc-200">/v1</code> Base URL (including{' '}
-                  <code className="text-zinc-200">https://generativelanguage.googleapis.com/v1beta/openai</code> for Gemini models).
-                </p>
-                <p>
-                  Configure <code className="text-zinc-200">CUSTOM_LLM_API_KEY</code> (and optional{' '}
-                  <code className="text-zinc-200">VISION_LLM_API_KEY</code> if your VLM uses a separate provider key) in server secrets.
-                </p>
-              </div>
-            )}
           </div>
 
           {testResult && (
