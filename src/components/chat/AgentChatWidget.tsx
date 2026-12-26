@@ -17,6 +17,7 @@ interface Props {
   activeTask: AgentTask | null;
   taskStatus: TaskStatus;
   isProcessing: boolean;
+  isPlanning?: boolean;
   processingRetryStatus?: {
     retryNumber: number;
     maxRetries: number;
@@ -73,6 +74,7 @@ export const AgentChatWidget: React.FC<Props> = ({
   activeTask,
   taskStatus,
   isProcessing,
+  isPlanning = false,
   processingRetryStatus,
   streamingTurn,
   onSendMessage,
@@ -185,36 +187,126 @@ export const AgentChatWidget: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Active Task Bar (Minimalist, collapsed strategy by default) */}
-      {activeTask && taskStatus === 'processing' && (
-        <div className="px-4 py-2.5 border-b border-white/[0.08] bg-[#161619]">
-          <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-medium text-zinc-100 truncate">{activeTask.title}</p>
-            <div className="flex items-center gap-2 shrink-0">
-              {Array.isArray(activeTask.plan_steps) && activeTask.plan_steps.length > 0 && (
-                <span className="text-[11px] font-mono tabular-nums text-zinc-400">
-                  {Math.min(activeTask.current_step_index || 0, activeTask.plan_steps.length)}/{activeTask.plan_steps.length}
-                </span>
-              )}
-              {activeTask.approach && (
-                <button
-                  onClick={() => setShowApproach(!showApproach)}
-                  className="text-zinc-400 hover:text-zinc-200 p-0.5 rounded transition-colors"
-                  title={showApproach ? 'Hide plan' : 'Show plan'}
-                >
-                  {showApproach ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                </button>
-              )}
-            </div>
-          </div>
+      {/* Active Task Bar (Minimalist, live Sub-Tasks To-Do) */}
+      {activeTask && (taskStatus === 'processing' || taskStatus === 'pause') && (() => {
+        const subTasks = Array.isArray(activeTask.sub_tasks) ? activeTask.sub_tasks : [];
+        const hasSubTasks = subTasks.length > 0;
+        const completedCount = subTasks.filter((st) => st.status === 'completed').length;
+        const currentSubTask =
+          subTasks.find((st) => st.status === 'active') ||
+          subTasks.find((st) => st.status === 'pending') ||
+          null;
+        const hasExpandablePlan = hasSubTasks || Boolean(activeTask.approach);
 
-          {showApproach && activeTask.approach && (
-            <p className="mt-2 pt-2 border-t border-white/[0.06] text-xs text-zinc-400 leading-relaxed whitespace-pre-wrap">
-              {activeTask.approach}
-            </p>
-          )}
-        </div>
-      )}
+        return (
+          <div className="px-4 py-2.5 border-b border-white/[0.08] bg-[#161619]">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-medium text-zinc-100 truncate">{activeTask.title}</p>
+                {isPlanning ? (
+                  <p className="text-[11px] text-zinc-400 truncate mt-0.5">
+                    Planning sub-tasks...
+                  </p>
+                ) : (
+                  !showApproach &&
+                  currentSubTask && (
+                    <p className="text-[11px] text-zinc-400 truncate mt-0.5">
+                      Now: {currentSubTask.title}
+                    </p>
+                  )
+                )}
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {hasSubTasks && (
+                  <span className="text-[11px] font-mono tabular-nums text-zinc-400">
+                    {completedCount}/{subTasks.length}
+                  </span>
+                )}
+                {hasExpandablePlan && (
+                  <button
+                    onClick={() => setShowApproach(!showApproach)}
+                    className="text-zinc-400 hover:text-zinc-200 p-0.5 rounded transition-colors"
+                    title={showApproach ? 'Hide plan' : 'Show plan'}
+                  >
+                    {showApproach ? (
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {showApproach && hasExpandablePlan && (
+              <div className="mt-2 pt-2 border-t border-white/[0.06] space-y-2">
+                {activeTask.last_replan_reason && (
+                  <p className="text-[11px] text-amber-300/90 leading-relaxed">
+                    Replanned (rev {activeTask.plan_revision || 1}): {activeTask.last_replan_reason}
+                  </p>
+                )}
+
+                {hasSubTasks ? (
+                  <ul className="space-y-1.5">
+                    {subTasks.map((st) => {
+                      const marker =
+                        st.status === 'completed'
+                          ? '[x]'
+                          : st.status === 'active'
+                            ? '[>]'
+                            : st.status === 'failed'
+                              ? '[!]'
+                              : '[ ]';
+                      const textClass =
+                        st.status === 'completed'
+                          ? 'text-zinc-500 line-through'
+                          : st.status === 'active'
+                            ? 'text-zinc-100 font-medium'
+                            : st.status === 'failed'
+                              ? 'text-rose-300'
+                              : 'text-zinc-400';
+
+                      return (
+                        <li key={st.id} className="text-xs leading-snug">
+                          <div className="flex items-start gap-2">
+                            <span
+                              className={`font-mono text-[11px] shrink-0 ${
+                                st.status === 'active'
+                                  ? 'text-emerald-400'
+                                  : st.status === 'completed'
+                                    ? 'text-zinc-500'
+                                    : st.status === 'failed'
+                                      ? 'text-rose-400'
+                                      : 'text-zinc-600'
+                              }`}
+                            >
+                              {marker}
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <span className={textClass}>{st.title}</span>
+                              {st.status === 'active' && st.approach && (
+                                <p className="text-[11px] text-zinc-400 mt-0.5 leading-relaxed">
+                                  {st.approach}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : (
+                  activeTask.approach && (
+                    <p className="text-xs text-zinc-400 leading-relaxed whitespace-pre-wrap">
+                      {activeTask.approach}
+                    </p>
+                  )
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Paused for Human Action Banner */}
       {taskStatus === 'pause' && (

@@ -3,17 +3,17 @@
  * Maintains communication with the AI Agent server, captures tab viewports, and drives browser automation.
  */
 
-// Production Cloud Run URL for this deployment
-const DEFAULT_SERVER_URL = 'https://ais-dev-exfiywpcnb6acobye7ziaf-439861698598.asia-southeast1.run.app';
+// Default local server URL (rewritten automatically when downloaded via /api/extension/download)
+const DEFAULT_SERVER_URL = 'http://localhost:3000';
 
 let serverUrl = DEFAULT_SERVER_URL;
 let isConnected = false;
 let isPolling = false;
 let pollAbortController = null;
 
-// Load stored server URL, auto-upgrading away from legacy localhost
+// Load stored server URL if configured
 browser.storage.local.get(['serverUrl', 'autoConnect']).then((res) => {
-  if (res.serverUrl && res.serverUrl !== 'http://localhost:3000' && res.serverUrl !== 'http://localhost:8080') {
+  if (res.serverUrl) {
     serverUrl = res.serverUrl.replace(/\/+$/, '');
   } else {
     serverUrl = DEFAULT_SERVER_URL;
@@ -171,6 +171,28 @@ async function getFullBrowserState() {
   };
 }
 
+function resolveSafeNavigationUrl(rawUrl) {
+  let targetUrl = String(rawUrl || 'https://www.google.com').trim();
+  if (!targetUrl) return 'https://www.google.com';
+  const lower = targetUrl.toLowerCase();
+  if (
+    lower.startsWith('javascript:') ||
+    lower.startsWith('data:') ||
+    lower.startsWith('vbscript:') ||
+    lower.startsWith('file:')
+  ) {
+    throw new Error(`Blocked unsafe URL scheme in navigation: "${targetUrl.slice(0, 48)}"`);
+  }
+  if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
+    if (targetUrl.includes('.') && !targetUrl.includes(' ')) {
+      targetUrl = `https://${targetUrl}`;
+    } else {
+      targetUrl = `https://www.google.com/search?q=${encodeURIComponent(targetUrl)}`;
+    }
+  }
+  return targetUrl;
+}
+
 // Execute commands received from the AI Agent server
 async function executeCommand(cmd) {
   const { action, params = {} } = cmd;
@@ -185,14 +207,7 @@ async function executeCommand(cmd) {
   }
 
   if (action === 'navigate') {
-    let targetUrl = params.url || 'https://www.google.com';
-    if (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://')) {
-      if (targetUrl.includes('.') && !targetUrl.includes(' ')) {
-        targetUrl = `https://${targetUrl}`;
-      } else {
-        targetUrl = `https://www.google.com/search?q=${encodeURIComponent(targetUrl)}`;
-      }
-    }
+    const targetUrl = resolveSafeNavigationUrl(params.url);
     const loadPromise = waitForTabLoad(activeTab.id, 4500);
     await browser.tabs.update(activeTab.id, { url: targetUrl });
     await loadPromise;
@@ -200,15 +215,26 @@ async function executeCommand(cmd) {
   }
 
   if (action === 'open_tab') {
-    let url = params.url || 'https://www.google.com';
-    if (!url.startsWith('http://') && !url.startsWith('https://')) {
-      url = `https://${url}`;
-    }
+    const url = resolveSafeNavigationUrl(params.url);
     const createdTab = await browser.tabs.create({ url, active: true });
     if (createdTab && createdTab.id) {
       await waitForTabLoad(createdTab.id, 4500);
     } else {
       await new Promise((r) => setTimeout(r, 1000));
+    }
+    return await getFullBrowserState();
+  }
+
+  if (action === 'go_back' || action === 'go_forward') {
+    const isBack = action === 'go_back';
+    const tabApi = isBack ? browser.tabs.goBack : browser.tabs.goForward;
+    if (typeof tabApi === 'function') {
+      await tabApi.call(browser.tabs, activeTab.id);
+      await waitForTabLoad(activeTab.id, 3000);
+    } else {
+      await ensureContentScript(activeTab.id);
+      await browser.tabs.sendMessage(activeTab.id, { action, params: {} });
+      await new Promise((r) => setTimeout(r, 450));
     }
     return await getFullBrowserState();
   }
@@ -247,9 +273,25 @@ async function executeCommand(cmd) {
   await ensureContentScript(activeTab.id);
   const actionRes = await browser.tabs.sendMessage(activeTab.id, { action, params });
 
-  // Brief pause for DOM update before taking new state
-  await new Promise((r) => setTimeout(r, 400));
+  // Wait for any triggered navigation or DOM update before capturing fresh state
+  if (action === 'click' || action === 'double_click' || action === 'press_key' || (action === 'type' && params.submit)) {
+    await new Promise((r) => setTimeout(r, 350));
+    const currentTab = await browser.tabs.get(activeTab.id).catch(() => null);
+    if (currentTab && currentTab.status === 'loading') {
+      await waitForTabLoad(activeTab.id, 3500);
+    }
+  } else {
+    await new Promise((r) => setTimeout(r, 300));
+  }
+
   const freshState = await getFullBrowserState();
+
+  if (action === 'scroll') {
+    if (actionRes && actionRes.lastScrollResult) {
+      freshState.lastScrollResult = actionRes.lastScrollResult;
+    }
+    return freshState;
+  }
 
   return {
     success: actionRes ? actionRes.success : true,

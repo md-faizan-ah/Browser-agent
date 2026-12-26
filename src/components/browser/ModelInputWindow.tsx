@@ -16,11 +16,24 @@ interface Props {
 type InspectorTab =
   | 'raw_input'
   | 'raw_output'
+  | 'todo'
   | 'history'
   | 'prompt'
   | 'accessibility'
   | 'system'
   | 'screenshot';
+
+function formatRawTextForDisplay(rawText: unknown): { body: string; note: string } {
+  const str = typeof rawText === 'string' ? rawText : rawText == null ? '' : String(rawText);
+  const trimmed = str.trim();
+  if (!trimmed) return { body: '(empty)', note: 'empty' };
+  try {
+    const parsed = JSON.parse(trimmed);
+    return { body: JSON.stringify(parsed, null, 2), note: 'unescaped JSON' };
+  } catch {
+    return { body: str, note: 'verbatim' };
+  }
+}
 
 export const ModelInputWindow: React.FC<Props> = ({ inspectorData }) => {
   const [isOpen, setIsOpen] = useState(false);
@@ -37,6 +50,9 @@ export const ModelInputWindow: React.FC<Props> = ({ inspectorData }) => {
     );
   }
 
+  const rawOut = inspectorData.rawOutputJson || {};
+  const formattedRawText = formatRawTextForDisplay(rawOut.rawText);
+
   const handleCopy = (text: string) => {
     navigator.clipboard.writeText(text);
     setCopied(true);
@@ -48,7 +64,23 @@ export const ModelInputWindow: React.FC<Props> = ({ inspectorData }) => {
       case 'raw_input':
         return JSON.stringify(inspectorData.rawInputJson || {}, null, 2);
       case 'raw_output':
-        return JSON.stringify(inspectorData.rawOutputJson || {}, null, 2);
+        return [
+          `=== RAW LLM OUTPUT (rawText) ===`,
+          formattedRawText.body,
+          '',
+          `=== PARSED & NORMALIZED DECISION (parsedDecision) ===`,
+          JSON.stringify(rawOut.parsedDecision ?? null, null, 2),
+          ...(rawOut.usageMetadata ? ['', `=== USAGE METADATA ===`, JSON.stringify(rawOut.usageMetadata, null, 2)] : []),
+        ].join('\n');
+      case 'todo':
+        return JSON.stringify(
+          {
+            plannerTrace: inspectorData.plannerTrace || null,
+            taskDbView: inspectorData.taskDbView || null,
+          },
+          null,
+          2
+        );
       case 'prompt':
         return inspectorData.fullCurrentTurnPrompt;
       case 'accessibility':
@@ -65,6 +97,7 @@ export const ModelInputWindow: React.FC<Props> = ({ inspectorData }) => {
   const tabs: { id: InspectorTab; label: string }[] = [
     { id: 'raw_input', label: 'Input' },
     { id: 'raw_output', label: 'Output' },
+    { id: 'todo', label: 'To-Do' },
     { id: 'history', label: 'History' },
     { id: 'prompt', label: 'Prompt' },
     { id: 'accessibility', label: 'Elements' },
@@ -95,7 +128,7 @@ export const ModelInputWindow: React.FC<Props> = ({ inspectorData }) => {
           <span className="font-mono text-zinc-500 hidden sm:inline">
             {inspectorData.hasScreenshot
               ? `Vision (${inspectorData.screenshotReason || 'on'})`
-              : 'AXT-only'}
+              : 'VTR-only'}
           </span>
           {inspectorData.decisionGate && (
             <>
@@ -166,8 +199,57 @@ export const ModelInputWindow: React.FC<Props> = ({ inspectorData }) => {
           )}
 
           {activeTab === 'raw_output' && (
+            <div className="space-y-4">
+              <div>
+                <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-zinc-500 pb-1.5 mb-2 border-b border-white/[0.06]">
+                  <span>Raw LLM Output (rawText)</span>
+                  <span className="normal-case tracking-normal text-zinc-600">{formattedRawText.note}</span>
+                </div>
+                <pre className="whitespace-pre-wrap leading-relaxed select-text text-zinc-200">
+                  {formattedRawText.body}
+                </pre>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-zinc-500 pb-1.5 mb-2 border-b border-white/[0.06]">
+                  <span>Parsed & Normalized Decision (parsedDecision)</span>
+                  <span className="normal-case tracking-normal text-zinc-600">harness output</span>
+                </div>
+                <pre className="whitespace-pre-wrap leading-relaxed select-text text-zinc-300">
+                  {JSON.stringify(rawOut.parsedDecision ?? null, null, 2)}
+                </pre>
+              </div>
+
+              {(rawOut.usageMetadata || rawOut.candidates) && (
+                <div>
+                  <div className="text-[10px] uppercase tracking-wider text-zinc-500 pb-1.5 mb-2 border-b border-white/[0.06]">
+                    Usage & Provider Metadata
+                  </div>
+                  <pre className="whitespace-pre-wrap leading-relaxed select-text text-zinc-400">
+                    {JSON.stringify(
+                      {
+                        ...(rawOut.usageMetadata ? { usageMetadata: rawOut.usageMetadata } : {}),
+                        ...(rawOut.candidates ? { candidates: rawOut.candidates } : {}),
+                      },
+                      null,
+                      2
+                    )}
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeTab === 'todo' && (
             <pre className="whitespace-pre-wrap leading-relaxed select-text">
-              {JSON.stringify(inspectorData.rawOutputJson || {}, null, 2)}
+              {JSON.stringify(
+                {
+                  plannerTrace: inspectorData.plannerTrace || null,
+                  taskDbView: inspectorData.taskDbView || null,
+                },
+                null,
+                2
+              )}
             </pre>
           )}
 

@@ -8,4 +8,6 @@ coverage/
 !.env.example
 .chrome-profile/
 .llm-config.json
+.agent-runs/
+.core-logs/
 

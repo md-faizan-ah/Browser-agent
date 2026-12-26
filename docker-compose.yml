@@ -10,6 +10,8 @@ services:
       - "3000:3000"
     environment:
       - NODE_ENV=production
+      - REQUIRE_CORE_AUTH=${REQUIRE_CORE_AUTH:-false}
+      - CORE_SIGNING_SECRET=${CORE_SIGNING_SECRET:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - APP_URL=${APP_URL:-http://localhost:3000}
     volumes:

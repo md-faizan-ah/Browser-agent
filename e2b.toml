@@ -1,0 +1,10 @@
+# E2B Sandbox Template Configuration
+# Note: start_cmd is intentionally omitted so E2B does NOT snapshot Node before per-sandbox
+# runtime envs (CORE_SIGNING_SECRET, ALLOWED_FRAME_ORIGINS, LLM keys) are injected.
+# Start the server once right after Sandbox.create() via:
+#   await sandbox.commands.run("cd /app && npm run start", { background: true, envs: { ... } });
+
+template_name = "browser-agent-core"
+dockerfile = "e2b.Dockerfile"
+cpu_count = 2
+memory_mb = 4096

@@ -10,7 +10,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const pingBtn = document.getElementById('pingBtn');
   const feedbackMsg = document.getElementById('feedbackMsg');
 
-  const CLOUD_APP_URL = 'https://ais-dev-exfiywpcnb6acobye7ziaf-439861698598.asia-southeast1.run.app';
+  const CLOUD_APP_URL = 'http://localhost:3000';
   let currentServerUrl = CLOUD_APP_URL;
 
   // Query local active tab
