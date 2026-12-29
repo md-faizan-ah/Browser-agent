@@ -16,6 +16,8 @@ import {
   sampleTasksByDomain,
 } from './remoteDatasets.ts';
 import type {
+  BenchmarkLiveMessage,
+  BenchmarkLiveTaskState,
   BenchmarkSamplingMode,
   BenchmarkSession,
   BenchmarkStateResponse,
@@ -28,6 +30,33 @@ import type {
   RemoteDatasetId,
   StartBenchmarkRequest,
 } from './types.ts';
+
+export interface BenchmarkRunnerOptions {
+  baseDir?: string;
+  isolatedRunManager?: AgentRunManager;
+  prepareBrowserFn?: (startUrl: string, shouldResetSession: boolean) => Promise<void>;
+  captureFinalStateFn?: () => Promise<{
+    url?: string;
+    title?: string;
+    accessibilityTree?: string;
+    screenshotBase64?: string;
+  }>;
+  rateLimitCooldownMs?: number;
+  maxTaskRateLimitRetries?: number;
+  maxConsecutiveRateLimitFailures?: number;
+  betweenTaskDelayMs?: number;
+  pollIntervalMs?: number;
+}
+
+function isRateLimitFailure(
+  status: BenchmarkTaskStatus,
+  stopReason?: string,
+  finalAnswer?: string
+): boolean {
+  if (status !== 'error' && status !== 'paused') return false;
+  const text = `${stopReason || ''} ${finalAnswer || ''}`;
+  return /\b429\b|rate\s*limit|too\s*many\s*requests/i.test(text);
+}
 
 const MAX_STORED_SESSIONS = 25;
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
@@ -126,21 +155,42 @@ export class BenchmarkRunner {
   private readonly resultsFile: string;
   private readonly screenshotsDir: string;
   private readonly isolatedRunManager: AgentRunManager;
+  private readonly prepareBrowserFn?: BenchmarkRunnerOptions['prepareBrowserFn'];
+  private readonly captureFinalStateFn?: BenchmarkRunnerOptions['captureFinalStateFn'];
+  private readonly rateLimitCooldownMs: number;
+  private readonly maxTaskRateLimitRetries: number;
+  private readonly maxConsecutiveRateLimitFailures: number;
+  private readonly betweenTaskDelayMs: number;
+  private readonly pollIntervalMs: number;
   private sessions: BenchmarkSession[] = [];
   private activeSessionId: string | null = null;
+  private activeRunId: string | null = null;
+  private cooldownUntilMs: number | null = null;
+  private cooldownReason: string | null = null;
   private abortController: AbortController | null = null;
   private activePromise: Promise<void> | null = null;
 
-  constructor(baseDir?: string) {
-    this.baseDir = path.resolve(baseDir || path.resolve(process.cwd(), '.benchmark-runs'));
+  constructor(baseDirOrOptions?: string | BenchmarkRunnerOptions) {
+    const opts: BenchmarkRunnerOptions =
+      typeof baseDirOrOptions === 'string' ? { baseDir: baseDirOrOptions } : baseDirOrOptions || {};
+    this.baseDir = path.resolve(opts.baseDir || path.resolve(process.cwd(), '.benchmark-runs'));
     this.resultsFile = path.join(this.baseDir, 'results.json');
     this.screenshotsDir = path.join(this.baseDir, 'screenshots');
+    this.prepareBrowserFn = opts.prepareBrowserFn;
+    this.captureFinalStateFn = opts.captureFinalStateFn;
+    this.rateLimitCooldownMs = Math.max(0, opts.rateLimitCooldownMs ?? 15_000);
+    this.maxTaskRateLimitRetries = Math.max(0, opts.maxTaskRateLimitRetries ?? 1);
+    this.maxConsecutiveRateLimitFailures = Math.max(1, opts.maxConsecutiveRateLimitFailures ?? 3);
+    this.betweenTaskDelayMs = Math.max(0, opts.betweenTaskDelayMs ?? 1200);
+    this.pollIntervalMs = Math.max(10, opts.pollIntervalMs ?? 500);
     // Fully isolated AgentRunManager instance so benchmark runs never touch .agent-runs/ or the main chat session
-    this.isolatedRunManager = new AgentRunManager({
-      persistenceDir: path.join(this.baseDir, 'agent-traces'),
-      includeInspector: false,
-      stepDelayMs: 30,
-    });
+    this.isolatedRunManager =
+      opts.isolatedRunManager ||
+      new AgentRunManager({
+        persistenceDir: path.join(this.baseDir, 'agent-traces'),
+        includeInspector: false,
+        stepDelayMs: 30,
+      });
     this.loadSessions();
   }
 
@@ -213,6 +263,70 @@ export class BenchmarkRunner {
     return fs.existsSync(resolved) ? resolved : null;
   }
 
+  private buildLiveTaskState(): BenchmarkLiveTaskState | null {
+    if (!this.activeSessionId) return null;
+    const session = this.getSession(this.activeSessionId);
+    if (!session || !session.currentTaskId) return null;
+    const result = session.results.find((r) => r.taskId === session.currentTaskId);
+    if (!result) return null;
+
+    let snap: ReturnType<AgentRunManager['getRunSnapshot']> | null = null;
+    if (this.activeRunId) {
+      try {
+        snap = this.isolatedRunManager.getRunSnapshot(this.activeRunId);
+      } catch {
+        snap = null;
+      }
+    }
+
+    const recentMessages: BenchmarkLiveMessage[] = (snap?.messages || [])
+      .slice(-14)
+      .map((m) => ({
+        id: m.id,
+        sender: m.sender,
+        directorRole: m.directorRole,
+        text: String(m.text || '').slice(0, 600),
+        thought: m.thought ? String(m.thought).slice(0, 280) : undefined,
+        actionType: m.action?.type,
+        actionSummary: m.action?.summary ? String(m.action.summary).slice(0, 160) : undefined,
+        receiptTag: m.action_receipt?.tag,
+        receiptSummary: m.action_receipt?.summary
+          ? String(m.action_receipt.summary).slice(0, 180)
+          : undefined,
+        timestamp: m.timestamp,
+      }));
+
+    const cooldownRemainingMs =
+      this.cooldownUntilMs && this.cooldownUntilMs > Date.now()
+        ? Math.max(0, this.cooldownUntilMs - Date.now())
+        : 0;
+
+    return {
+      sessionId: session.id,
+      taskId: result.taskId,
+      site: result.site,
+      prompt: result.prompt,
+      status: result.status,
+      steps: result.steps,
+      maxSteps: session.maxSteps,
+      directorEnabled: session.directorEnabled !== false,
+      isDirecting: Boolean(snap?.isDirecting),
+      activeMissionGoal: snap?.directorState?.activeMission?.goal,
+      currentUrl: result.finalUrl || undefined,
+      currentTitle: result.finalTitle || undefined,
+      ...(cooldownRemainingMs > 0
+        ? {
+            cooldownRemainingMs,
+            cooldownReason: this.cooldownReason || 'Cooling down after rate limit...',
+          }
+        : {}),
+      ...(snap?.streamingTurn?.thinking ? { streamingThought: snap.streamingTurn.thinking } : {}),
+      ...(snap?.streamingTurn?.agentText ? { streamingText: snap.streamingTurn.agentText } : {}),
+      retryStatus: snap?.processingRetryStatus || null,
+      recentMessages,
+    };
+  }
+
   public getState(): BenchmarkStateResponse {
     return {
       running: Boolean(this.activeSessionId),
@@ -229,6 +343,7 @@ export class BenchmarkRunner {
       })),
       remoteDatasets: listRemoteDatasetSummaries(),
       sessions: [...this.sessions].reverse(),
+      liveTask: this.buildLiveTaskState(),
     };
   }
 
@@ -327,6 +442,7 @@ export class BenchmarkRunner {
     const taskTimeoutSec = Math.max(20, Math.min(600, Math.round(Number(req.taskTimeoutSec || 120))));
     const autoJudge = Boolean(req.autoJudge);
     const resetBetweenTasks = Boolean(req.resetBetweenTasks);
+    const directorEnabled = req.directorEnabled !== false;
     const nowIso = new Date().toISOString();
     const sessionId = `bench-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
@@ -357,6 +473,7 @@ export class BenchmarkRunner {
       taskTimeoutSec,
       autoJudge,
       resetBetweenTasks,
+      directorEnabled,
       siteFilter,
       currentTaskId: null,
       createdAt: nowIso,
@@ -518,6 +635,10 @@ export class BenchmarkRunner {
   }
 
   private async prepareBrowserForTask(startUrl: string, shouldResetSession: boolean): Promise<void> {
+    if (this.prepareBrowserFn) {
+      await this.prepareBrowserFn(startUrl, shouldResetSession);
+      return;
+    }
     if (shouldResetSession) {
       await chromiumManager.resetSession();
     } else {
@@ -542,6 +663,9 @@ export class BenchmarkRunner {
     resetSessionBeforeStart: boolean,
     signal: AbortSignal
   ): Promise<void> {
+    let consecutiveRateLimitFailures = 0;
+    let earlyStopRateLimitMsg: string | null = null;
+
     try {
       for (let i = 0; i < session.results.length; i++) {
         if (signal.aborted) break;
@@ -549,139 +673,246 @@ export class BenchmarkRunner {
         const runId = `${session.id}-${result.taskId}`.slice(0, 64);
         const taskStartAt = Date.now();
         result.status = 'running';
+        result.stopReason = undefined;
         result.startedAt = new Date(taskStartAt).toISOString();
         session.currentTaskId = result.taskId;
+        this.activeRunId = runId;
         session.summary = computeBenchmarkSummary(session.results);
         session.updatedAt = result.startedAt;
         this.persistSessions();
 
-        try {
-          await this.prepareBrowserForTask(
-            result.startUrl,
-            (i === 0 && resetSessionBeforeStart) || (i > 0 && session.resetBetweenTasks)
-          );
-          if (signal.aborted) {
-            result.status = 'stopped';
-            result.durationMs = Date.now() - taskStartAt;
-            break;
-          }
+        let taskDoneOrRetried = false;
+        let rateLimitAttempts = 0;
 
-          await this.isolatedRunManager.resetRun(runId);
-          await this.isolatedRunManager.startOrSendMessage({
-            runId,
-            prompt: result.prompt,
-            target: 'cloud',
-            maxSteps: session.maxSteps,
-          });
-
-          const deadline = taskStartAt + session.taskTimeoutSec * 1000;
-          let timedOut = false;
-
-          while (!signal.aborted) {
-            await sleep(500, signal);
-            const snap = this.isolatedRunManager.getRunSnapshot(runId);
-
-            // Live progress updates into the benchmark table
-            const agentMsgs = (snap.messages || []).filter((m) => m.sender === 'agent');
-            result.steps = Math.max(snap.stepCount || 0, agentMsgs.length);
-            result.durationMs = Date.now() - taskStartAt;
-
-            if (snap.status !== 'running') {
-              break;
-            }
-            if (Date.now() >= deadline) {
-              timedOut = true;
-              await this.isolatedRunManager.stopRun(runId).catch(() => {});
-              break;
-            }
-          }
-
-          const finalSnap = this.isolatedRunManager.getRunSnapshot(runId);
-          const agentMsgs = (finalSnap.messages || []).filter((m) => m.sender === 'agent');
-          result.steps = agentMsgs.length || finalSnap.stepCount || 0;
-          result.durationMs = Date.now() - taskStartAt;
-          result.finishedAt = new Date().toISOString();
-          result.stepsTrace = agentMsgs.map(
-            (m, idx): BenchmarkStepTrace => ({
-              step: idx + 1,
-              actionType: String(m.action?.type || 'none'),
-              summary: String(m.action?.summary || '').slice(0, 160),
-              target: m.action?.target,
-              receiptTag: m.action_receipt?.tag,
-              receiptSummary: m.action_receipt?.summary?.slice(0, 180),
-              latencyMs: Number(m.latencyMs || 0),
-            })
-          );
-
-          const lastAgentMsg = agentMsgs[agentMsgs.length - 1];
-          result.finalAnswer = String(lastAgentMsg?.text || '').trim().slice(0, 1600);
-
-          if (signal.aborted) {
-            result.status = 'stopped';
-            result.stopReason = 'Benchmark stopped by user';
-          } else if (timedOut) {
-            result.status = 'timeout';
-            result.stopReason = `Exceeded ${session.taskTimeoutSec}s timeout`;
-          } else if (finalSnap.status === 'completed') {
-            result.status = 'completed';
-          } else if (finalSnap.status === 'paused') {
-            result.status = 'paused';
-            result.stopReason = result.finalAnswer.slice(0, 160) || 'Paused before finishing';
-          } else if (finalSnap.status === 'error') {
-            result.status = 'error';
-            result.stopReason = finalSnap.lastError || 'Run errored';
-          } else {
-            result.status = 'stopped';
-          }
-
-          // Capture final page state + screenshot cleanly
+        while (!taskDoneOrRetried && !signal.aborted) {
           try {
-            const finalState = await chromiumManager.getState({ allowReuse: false, skipScreenshot: false });
-            result.finalUrl = finalState.url || '';
-            result.finalTitle = finalState.title || '';
-            result.finalVtrSnippet = String(finalState.accessibilityTree || '').slice(0, 3000);
-            const savedFile = this.saveScreenshot(session.id, result.taskId, finalState.screenshotBase64);
-            if (savedFile) {
-              result.screenshotFile = savedFile;
-              result.screenshotUrl = `/api/benchmark/screenshots/${session.id}/${result.taskId}`;
+            await this.prepareBrowserForTask(
+              result.startUrl,
+              (i === 0 && rateLimitAttempts === 0 && resetSessionBeforeStart) ||
+                (i > 0 && rateLimitAttempts === 0 && session.resetBetweenTasks)
+            );
+            if (signal.aborted) {
+              result.status = 'stopped';
+              result.stopReason = 'Benchmark stopped by user';
+              result.durationMs = Date.now() - taskStartAt;
+              taskDoneOrRetried = true;
+              break;
             }
-          } catch {
-            // Keep result even if screenshot capture fails
-          }
 
-          // Clean up temporary isolated trace so .benchmark-runs stays tiny
-          await this.isolatedRunManager.resetRun(runId).catch(() => {});
+            await this.isolatedRunManager.resetRun(runId);
+            await this.isolatedRunManager.startOrSendMessage({
+              runId,
+              prompt: result.prompt,
+              target: 'cloud',
+              maxSteps: session.maxSteps,
+              directorEnabled: session.directorEnabled !== false,
+            });
 
-          if (session.autoJudge && !signal.aborted && result.status !== 'stopped') {
+            const attemptStartAt = Date.now();
+            const deadline = attemptStartAt + session.taskTimeoutSec * 1000;
+            let timedOut = false;
+
+            while (!signal.aborted) {
+              await sleep(this.pollIntervalMs, signal);
+              const snap = this.isolatedRunManager.getRunSnapshot(runId);
+
+              const allAgentMsgs = (snap.messages || []).filter((m) => m.sender === 'agent');
+              const operatorMsgs = allAgentMsgs.filter((m) => m.directorRole !== 'director');
+              result.steps = Math.max(snap.stepCount || 0, operatorMsgs.length);
+              result.durationMs = Date.now() - taskStartAt;
+              result.stepsTrace = operatorMsgs.map(
+                (m, idx): BenchmarkStepTrace => ({
+                  step: idx + 1,
+                  actionType: String(m.action?.type || 'none'),
+                  summary: String(m.action?.summary || '').slice(0, 160),
+                  target: m.action?.target,
+                  receiptTag: m.action_receipt?.tag,
+                  receiptSummary: m.action_receipt?.summary?.slice(0, 180),
+                  latencyMs: Number(m.latencyMs || 0),
+                })
+              );
+
+              if (snap.status !== 'running') {
+                break;
+              }
+              if (Date.now() >= deadline) {
+                timedOut = true;
+                await this.isolatedRunManager.stopRun(runId).catch(() => {});
+                break;
+              }
+            }
+
+            const finalSnap = this.isolatedRunManager.getRunSnapshot(runId);
+            const allAgentMsgs = (finalSnap.messages || []).filter((m) => m.sender === 'agent');
+            const operatorMsgs = allAgentMsgs.filter((m) => m.directorRole !== 'director');
+            result.steps = finalSnap.stepCount || operatorMsgs.length || allAgentMsgs.length || 0;
+            result.durationMs = Date.now() - taskStartAt;
+            result.finishedAt = new Date().toISOString();
+            const traceSource = operatorMsgs.length > 0 ? operatorMsgs : allAgentMsgs;
+            result.stepsTrace = traceSource.map(
+              (m, idx): BenchmarkStepTrace => ({
+                step: idx + 1,
+                actionType: String(m.action?.type || 'none'),
+                summary: String(m.action?.summary || '').slice(0, 160),
+                target: m.action?.target,
+                receiptTag: m.action_receipt?.tag,
+                receiptSummary: m.action_receipt?.summary?.slice(0, 180),
+                latencyMs: Number(m.latencyMs || 0),
+              })
+            );
+
+            const lastAgentMsg = allAgentMsgs[allAgentMsgs.length - 1];
+            const finalAnswer = String(lastAgentMsg?.text || '').trim().slice(0, 1600);
+            result.finalAnswer = finalAnswer;
+
+            let nextStatus: BenchmarkTaskStatus;
+            let nextStopReason: string | undefined;
+
+            if (signal.aborted) {
+              nextStatus = 'stopped';
+              nextStopReason = 'Benchmark stopped by user';
+            } else if (timedOut) {
+              nextStatus = 'timeout';
+              nextStopReason = `Exceeded ${session.taskTimeoutSec}s timeout`;
+            } else if (finalSnap.status === 'completed') {
+              nextStatus = 'completed';
+            } else if (finalSnap.status === 'paused') {
+              nextStatus = 'paused';
+              nextStopReason = finalAnswer.slice(0, 160) || 'Paused before finishing';
+            } else if (finalSnap.status === 'error') {
+              nextStatus = 'error';
+              nextStopReason = finalSnap.lastError || 'Run errored';
+            } else {
+              nextStatus = 'stopped';
+            }
+
+            if (
+              !signal.aborted &&
+              !timedOut &&
+              isRateLimitFailure(nextStatus, nextStopReason, finalAnswer)
+            ) {
+              if (rateLimitAttempts < this.maxTaskRateLimitRetries) {
+                rateLimitAttempts += 1;
+                result.status = 'running';
+                result.stopReason = `Rate limited (HTTP 429) — cooling down before retry ${rateLimitAttempts}/${this.maxTaskRateLimitRetries}`;
+                this.cooldownUntilMs = Date.now() + this.rateLimitCooldownMs;
+                this.cooldownReason = `Rate limited (HTTP 429) — cooling down ${Math.round(this.rateLimitCooldownMs / 1000)}s before retrying ${result.taskId}`;
+                session.updatedAt = new Date().toISOString();
+                this.persistSessions();
+                await sleep(this.rateLimitCooldownMs, signal);
+                this.cooldownUntilMs = null;
+                this.cooldownReason = null;
+                if (signal.aborted) {
+                  result.status = 'stopped';
+                  result.stopReason = 'Benchmark stopped by user';
+                  taskDoneOrRetried = true;
+                  break;
+                }
+                continue;
+              }
+              consecutiveRateLimitFailures += 1;
+            } else {
+              consecutiveRateLimitFailures = 0;
+            }
+
+            result.status = nextStatus;
+            result.stopReason = nextStopReason;
+            taskDoneOrRetried = true;
+
+            // Capture final page state + screenshot cleanly
             try {
-              const shotPath = this.resolveScreenshotPath(session.id, result.taskId);
-              const out = await judgeBenchmarkResult(result, shotPath, signal);
-              result.verdict = out.verdict;
-              result.judgeSource = 'llm';
-              result.judgeReason = out.reason;
-              result.judgedAt = new Date().toISOString();
-            } catch (judgeErr: any) {
-              result.judgeSource = 'llm';
-              result.judgeReason = `Judge error: ${judgeErr?.message || judgeErr}`.slice(0, 260);
+              const finalState = this.captureFinalStateFn
+                ? await this.captureFinalStateFn()
+                : await chromiumManager.getState({ allowReuse: false, skipScreenshot: false });
+              result.finalUrl = finalState.url || '';
+              result.finalTitle = finalState.title || '';
+              result.finalVtrSnippet = String(finalState.accessibilityTree || '').slice(0, 3000);
+              const savedFile = this.saveScreenshot(
+                session.id,
+                result.taskId,
+                finalState.screenshotBase64
+              );
+              if (savedFile) {
+                result.screenshotFile = savedFile;
+                result.screenshotUrl = `/api/benchmark/screenshots/${session.id}/${result.taskId}`;
+              }
+            } catch {
+              // Keep result even if screenshot capture fails
             }
+
+            // Clean up temporary isolated trace so .benchmark-runs stays tiny
+            await this.isolatedRunManager.resetRun(runId).catch(() => {});
+
+            if (session.autoJudge && !signal.aborted && result.status !== 'stopped') {
+              try {
+                const shotPath = this.resolveScreenshotPath(session.id, result.taskId);
+                const out = await judgeBenchmarkResult(result, shotPath, signal);
+                result.verdict = out.verdict;
+                result.judgeSource = 'llm';
+                result.judgeReason = out.reason;
+                result.judgedAt = new Date().toISOString();
+              } catch (judgeErr: any) {
+                result.judgeSource = 'llm';
+                result.judgeReason = `Judge error: ${judgeErr?.message || judgeErr}`.slice(0, 260);
+              }
+            }
+          } catch (taskErr: any) {
+            const errMsg = String(taskErr?.message || taskErr).slice(0, 220);
+            if (!signal.aborted && isRateLimitFailure('error', errMsg)) {
+              if (rateLimitAttempts < this.maxTaskRateLimitRetries) {
+                rateLimitAttempts += 1;
+                result.status = 'running';
+                result.stopReason = `Rate limited (HTTP 429) — cooling down before retry ${rateLimitAttempts}/${this.maxTaskRateLimitRetries}`;
+                this.cooldownUntilMs = Date.now() + this.rateLimitCooldownMs;
+                this.cooldownReason = `Rate limited (HTTP 429) — cooling down ${Math.round(this.rateLimitCooldownMs / 1000)}s before retrying ${result.taskId}`;
+                await sleep(this.rateLimitCooldownMs, signal);
+                this.cooldownUntilMs = null;
+                this.cooldownReason = null;
+                continue;
+              }
+              consecutiveRateLimitFailures += 1;
+            } else {
+              consecutiveRateLimitFailures = 0;
+            }
+            result.status = signal.aborted ? 'stopped' : 'error';
+            result.durationMs = Date.now() - taskStartAt;
+            result.finishedAt = new Date().toISOString();
+            result.stopReason = errMsg;
+            taskDoneOrRetried = true;
           }
-        } catch (taskErr: any) {
-          result.status = signal.aborted ? 'stopped' : 'error';
-          result.durationMs = Date.now() - taskStartAt;
-          result.finishedAt = new Date().toISOString();
-          result.stopReason = String(taskErr?.message || taskErr).slice(0, 220);
         }
 
         session.summary = computeBenchmarkSummary(session.results);
         session.updatedAt = new Date().toISOString();
         this.persistSessions();
+
+        if (consecutiveRateLimitFailures >= this.maxConsecutiveRateLimitFailures) {
+          earlyStopRateLimitMsg = `Stopped early after ${consecutiveRateLimitFailures} consecutive rate-limited (HTTP 429) tasks. Wait for provider rate limit recovery before running again.`;
+          break;
+        }
+
+        if (
+          i + 1 < session.results.length &&
+          !signal.aborted &&
+          this.betweenTaskDelayMs > 0
+        ) {
+          await sleep(this.betweenTaskDelayMs, signal);
+        }
       }
 
-      session.status = signal.aborted ? 'stopped' : 'completed';
+      if (earlyStopRateLimitMsg) {
+        session.status = 'error';
+        session.error = earlyStopRateLimitMsg;
+      } else {
+        session.status = signal.aborted ? 'stopped' : 'completed';
+      }
     } catch (err: any) {
       session.status = 'error';
       session.error = String(err?.message || err).slice(0, 260);
     } finally {
+      this.cooldownUntilMs = null;
+      this.cooldownReason = null;
+      this.activeRunId = null;
       session.currentTaskId = null;
       session.finishedAt = new Date().toISOString();
       session.updatedAt = session.finishedAt;

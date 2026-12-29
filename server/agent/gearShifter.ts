@@ -56,14 +56,33 @@ export function getRecentSameActionStreak(recentKeys?: unknown): number {
  * Detects URL ping-pong loops where query params or drawers toggle back and forth
  * (e.g., ?search=llama -> ?search=llama&model=X -> ?search=llama -> ?search=llama&model=X).
  */
+export function normalizeBounceUrlKey(rawUrl: unknown): string {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if (/\/checkpoint\b|\/errors\/validateCaptcha|\/ap\/cvf\b/i.test(u.pathname)) {
+      return `${u.origin}/__checkpoint__`;
+    }
+    const dpMatch = u.pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})(?:[/?#]|$)/i);
+    if (dpMatch && /amazon\./i.test(u.hostname)) {
+      const th = u.searchParams.get('th');
+      return `${u.origin}/dp/${dpMatch[1].toUpperCase()}${th ? `?th=${th}` : ''}`;
+    }
+    return s;
+  } catch {
+    return s;
+  }
+}
+
 export function getUrlBounceLevel(recentUrls?: unknown): 'none' | 'revisit' | 'pingpong' {
   if (!Array.isArray(recentUrls) || recentUrls.length < 3) return 'none';
   const n = recentUrls.length;
-  const a = String(recentUrls[n - 1] || '');
-  const b = String(recentUrls[n - 2] || '');
-  const c = String(recentUrls[n - 3] || '');
+  const a = normalizeBounceUrlKey(recentUrls[n - 1]);
+  const b = normalizeBounceUrlKey(recentUrls[n - 2]);
+  const c = normalizeBounceUrlKey(recentUrls[n - 3]);
   if (n >= 4) {
-    const d = String(recentUrls[n - 4] || '');
+    const d = normalizeBounceUrlKey(recentUrls[n - 4]);
     if (a && b && c && d && a === c && b === d && a !== b) return 'pingpong';
   }
   if (a && b && c && a === c && a !== b) return 'revisit';

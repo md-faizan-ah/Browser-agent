@@ -119,6 +119,7 @@ export async function executeBrowserAction(
     myself?: boolean;
     agentMemory?: any;
     history?: any[];
+    extraObservedUrls?: string[];
   }
 ): Promise<{
   executionResult: any;
@@ -417,33 +418,16 @@ export async function executeBrowserAction(
         } else {
           executionResult = await browserManager.type(selTarget, optVal, false);
         }
-      } else if (actType === 'find_text') {
-        const rawQueries = Array.isArray(act.queries)
-          ? act.queries.map((q: any) => String(q || '').trim()).filter(Boolean).join('|')
-          : '';
-        const findQuery = String(rawQueries || act.text || act.value || act.target || '').trim();
-        if (!findQuery) {
-          failed = true;
-          errorMessage = 'find_text requires a non-empty text query (supports multiple terms separated by "|", e.g. "box|return").';
-        } else if (isChromiumManager && 'findText' in browserManager) {
-          executionResult = await (browserManager as any).findText(findQuery, actionStateOpts);
-        } else if ('findText' in browserManager) {
-          executionResult = await (browserManager as any).findText(findQuery);
+      } else if (actType === 'read_page') {
+        const rawPart = coerceFiniteNumber(act.part ?? act.chunk ?? act.value ?? act.text);
+        const partNum = Math.max(1, Math.round(rawPart ?? 1));
+        if (isChromiumManager && 'readPage' in browserManager) {
+          executionResult = await (browserManager as any).readPage(partNum, actionStateOpts);
+        } else if ('readPage' in browserManager) {
+          executionResult = await (browserManager as any).readPage(partNum);
         } else {
           failed = true;
-          errorMessage = 'find_text is only supported on the Chromium engine.';
-        }
-      } else if (actType === 'scroll_to_text') {
-        const findQuery = String(act.text || act.value || act.target || '').trim();
-        if (!findQuery) {
-          failed = true;
-          errorMessage = 'scroll_to_text requires a non-empty text query.';
-        } else if (isChromiumManager && 'scrollToText' in browserManager) {
-          executionResult = await (browserManager as any).scrollToText(findQuery, actionStateOpts);
-        } else if ('scrollToText' in browserManager) {
-          executionResult = await (browserManager as any).scrollToText(findQuery);
-        } else {
-          updatedBrowserState = await browserManager.scroll('down', 500);
+          errorMessage = 'read_page is not supported by the active browser engine.';
         }
       } else if (actType === 'scroll') {
         const scrollDir = String(act.direction || 'down').trim().toLowerCase() === 'up' ? 'up' : 'down';
@@ -477,7 +461,7 @@ export async function executeBrowserAction(
         const navUrl = String(act.url || act.target || act.text || '').trim();
         if (!navUrl) {
           failed = true;
-          errorMessage = 'navigate requires a non-empty url or search query.';
+          errorMessage = 'navigate requires action.url (e.g. {"type":"navigate","url":"https://www.amazon.com/","summary":"..."}).';
         } else {
           act.url = navUrl;
           const blockedMatch = findMatchingFailedRoute(
@@ -489,7 +473,10 @@ export async function executeBrowserAction(
           const provenanceCheck = blockedMatch
             ? null
             : validateNavigationUrlProvenance(navUrl, {
-                observedUrls: isChromiumManager && 'getObservedUrls' in browserManager ? browserManager.getObservedUrls() : [],
+                observedUrls: [
+                  ...(isChromiumManager && 'getObservedUrls' in browserManager ? browserManager.getObservedUrls() : []),
+                  ...(Array.isArray(options?.extraObservedUrls) ? options.extraObservedUrls : []),
+                ],
                 preState,
                 agentMemory: options?.agentMemory,
                 userPrompt: options?.userPrompt,
@@ -533,7 +520,10 @@ export async function executeBrowserAction(
           const provenanceCheck = blockedMatch
             ? null
             : validateNavigationUrlProvenance(tabUrl, {
-                observedUrls: isChromiumManager && 'getObservedUrls' in browserManager ? browserManager.getObservedUrls() : [],
+                observedUrls: [
+                  ...(isChromiumManager && 'getObservedUrls' in browserManager ? browserManager.getObservedUrls() : []),
+                  ...(Array.isArray(options?.extraObservedUrls) ? options.extraObservedUrls : []),
+                ],
                 preState,
                 agentMemory: options?.agentMemory,
                 userPrompt: options?.userPrompt,

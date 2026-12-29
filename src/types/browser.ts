@@ -15,8 +15,7 @@ export type ActionType =
   | 'zoom_inspect'
   | 'run_macro'
   | 'scroll'
-  | 'find_text'
-  | 'scroll_to_text'
+  | 'read_page'
   | 'go_back'
   | 'open_tab'
   | 'navigate'
@@ -96,6 +95,7 @@ export interface BrowserAction {
   url?: string;
   direction?: 'up' | 'down';
   amount?: number;
+  part?: number;
   tab_id?: string;
   submit?: boolean;
   clear?: boolean;
@@ -271,6 +271,14 @@ export interface AgentTask {
   memory_overflow_count?: number;
   turns_on_same_path?: number;
   last_path_key?: string;
+  read_page_parts?: number[];
+  read_page_total?: number;
+  read_page_by_url?: Record<string, { parts: number[]; total: number }>;
+  visited_urls?: Array<{ key: string; url: string; title?: string }>;
+  last_search_url?: string;
+  checkpoint_hits_in_mission?: number;
+  reopened_visited_url?: boolean;
+  url_bounce_level?: 'none' | 'revisit' | 'pingpong';
   recent_observations?: Array<{
     url: string;
     title: string;
@@ -329,6 +337,101 @@ export interface StreamingTurnState {
   agentText: string;
 }
 
+export type DirectorTodoStatus = 'pending' | 'in_progress' | 'done' | 'blocked';
+
+export interface DirectorTodoItem {
+  id: string;
+  title: string;
+  status: DirectorTodoStatus;
+  evidence?: string;
+}
+
+export type DirectorMissionMode = 'continue' | 'fresh_mission';
+
+export interface DirectorBrowserMission {
+  goal: string;
+  max_steps: number;
+  mode: DirectorMissionMode;
+  hints?: string;
+  steps_used?: number;
+}
+
+export type DirectorDecisionType = 'reply' | 'run_browser' | 'ask_user' | 'finish';
+
+export type DirectorMissionStopReason =
+  | 'mission_done'
+  | 'needs_user'
+  | 'budget_exhausted'
+  | 'stalled'
+  | 'blocked'
+  | 'max_steps_cap';
+
+export interface DirectorDecision {
+  thought: string;
+  decision: DirectorDecisionType;
+  message?: string;
+  todo?: DirectorTodoItem[];
+  mission?: DirectorBrowserMission | null;
+}
+
+export interface DirectorMissionStepSummary {
+  step: number;
+  action: string;
+  target?: string;
+  receiptTag?: string;
+  note?: string;
+}
+
+export interface DirectorMissionReport {
+  goal: string;
+  mode: DirectorMissionMode;
+  stopReason: DirectorMissionStopReason;
+  stepsUsed: number;
+  maxSteps: number;
+  operatorReport: string;
+  stepTrace: DirectorMissionStepSummary[];
+  endUrl: string;
+  endTitle: string;
+  failedReason?: string;
+}
+
+export interface DirectorMissionHistoryItem {
+  missionNumber: number;
+  goal: string;
+  stopReason: DirectorMissionStopReason;
+  stepsUsed: number;
+  maxSteps: number;
+  summary: string;
+  endUrl?: string;
+  endTitle?: string;
+  timestamp: string;
+}
+
+export interface DirectorExecutionStats {
+  currentTaskBrowserSteps: number;
+  currentTaskMissions: number;
+  lastTaskBrowserSteps: number;
+  lastTaskMissions: number;
+  lastTaskCheckIns: number;
+  lastTaskOutcome: 'completed' | 'paused' | 'stopped' | 'error' | null;
+  sessionTotalBrowserSteps: number;
+  sessionTotalMissions: number;
+  sessionTotalCheckIns: number;
+}
+
+export interface DirectorState {
+  todo: DirectorTodoItem[];
+  activeMission: DirectorBrowserMission | null;
+  lastThought?: string;
+  lastStopReason?: DirectorMissionStopReason | null;
+  missionHistory: DirectorMissionHistoryItem[];
+  interventionsUsed: number;
+  maxInterventions: number;
+  isDirecting: boolean;
+  lastReport?: DirectorMissionReport | null;
+  stats?: DirectorExecutionStats;
+}
+
 export interface ChatMessage {
   id: string;
   sender: 'user' | 'agent' | 'system';
@@ -347,6 +450,16 @@ export interface ChatMessage {
   retryEvents?: AgentRetryEvent[];
   latencyMs?: number;
   myself?: boolean;
+  directorRole?: 'director' | 'operator';
+  directorMeta?: {
+    decision?: DirectorDecisionType;
+    stopReason?: DirectorMissionStopReason;
+    missionGoal?: string;
+    stepsUsed?: number;
+    maxSteps?: number;
+    totalSteps?: number;
+    missionsUsed?: number;
+  };
   timestamp: string;
 }
 
@@ -384,6 +497,16 @@ export interface ScrollablePaneInfo {
   inIframe: boolean;
 }
 
+export interface SearchCatalogItem {
+  index: number;
+  title: string;
+  price?: string;
+  rating?: string;
+  sponsored?: boolean;
+  url: string;
+  elId?: string;
+}
+
 export interface RealBrowserStateResponse {
   activeTabId: string;
   tabs: BrowserTab[];
@@ -392,6 +515,7 @@ export interface RealBrowserStateResponse {
   screenshotBase64: string;
   cleanedHtml?: string;
   accessibilityTree?: string;
+  searchCatalog?: SearchCatalogItem[];
   scrollProgress?: {
     scrollY: number;
     maxScrollY: number;

@@ -1576,346 +1576,260 @@ export function scroll(
   });
 }
 
-export interface FindTextMatch {
-  index: number;
-  query: string;
-  matchedText: string;
-  snippet: string;
-  tag: string;
-  position: string;
-  pct: number;
-  heading?: string;
-}
-
-export function findText(
-  runtime: ChromiumRuntime,
-  query: string | string[],
-  options?: { skipScreenshot?: boolean; maxMatches?: number }
-): Promise<{
+export interface ReadPageResult {
   success: boolean;
   changed: boolean;
-  matchCount: number;
-  matches: FindTextMatch[];
-  headings: string[];
+  part: number;
+  totalParts: number;
+  isFinalPart: boolean;
+  percentRange: string;
+  totalChars: number;
+  text: string;
   message: string;
   state: RealBrowserState;
-}> {
+}
+
+export function readPage(
+  runtime: ChromiumRuntime,
+  part: number = 1,
+  options?: { skipScreenshot?: boolean; maxChunkChars?: number }
+): Promise<ReadPageResult> {
   return runtime.enqueueBrowserOp(async () => {
     await runtime.init();
     const page = await runtime.getActivePage();
     const stateOpts = { skipScreenshot: options?.skipScreenshot };
-    const maxMatches = Math.max(1, Math.min(20, Number(options?.maxMatches || 12)));
-
-    const rawTerms = Array.isArray(query)
-      ? query
-      : String(query || '').split('|');
-    const allQueries = Array.from(
-      new Set(
-        rawTerms
-          .map((t) =>
-            String(t || '')
-              .replace(/[\u2018\u2019\u02bc]/g, "'")
-              .replace(/[\u201c\u201d]/g, '"')
-              .replace(/\u00a0/g, ' ')
-              .replace(/\s+/g, ' ')
-              .trim()
-          )
-          .filter(Boolean)
-      )
-    );
-    const maxTerms = 10;
-    const queries = allQueries.slice(0, maxTerms);
-    const skippedQueries = allQueries.slice(maxTerms);
+    const requestedPart = Math.max(1, Math.round(Number(part) || 1));
+    const maxChunkChars = Math.max(2000, Math.min(8000, Math.round(Number(options?.maxChunkChars || 5500))));
 
     try {
-      if (queries.length === 0) {
-        const state = await runtime.getStateUnsafe(stateOpts);
-        return {
-          success: false,
-          changed: false,
-          matchCount: 0,
-          matches: [],
-          headings: [],
-          message: 'find_text requires a non-empty text query (supports multiple terms separated by "|", e.g. "box|return|warranty").',
-          state,
-        };
-      }
+      const frames = page.frames();
+      const allLines: Array<{ text: string; pct: number }> = [];
+      const seenGlobalLines = new Set<string>();
 
-      const frames = [
-        page.mainFrame(),
-        ...page
-          .frames()
-          .filter((f) => f !== page.mainFrame() && !f.isDetached() && !isNoisyAdFrameUrl(f.url()))
-          .slice(0, 5),
-      ];
-
-      const buckets = new Map<string, Array<Omit<FindTextMatch, 'index'>>>();
-      for (const q of queries) buckets.set(q, []);
-      const seenSnippets = new Set<string>();
-      const seenMatchedTitles = new Set<string>();
-      const collectedHeadings: string[] = [];
-      const seenHeadings = new Set<string>();
-
-      for (const frame of frames) {
+      for (let fIdx = 0; fIdx < frames.length; fIdx++) {
+        const frame = frames[fIdx];
         const isMain = frame === page.mainFrame();
         const evalPromise = frame
           .evaluate(
-            ({ qs, limit, includeHeadings }) => {
-              const vh = window.innerHeight || 800;
-              const vw = window.innerWidth || 1280;
-              const docEl = document.scrollingElement || document.documentElement;
-              const scrollY = Math.round(window.scrollY || (docEl ? docEl.scrollTop : 0) || 0);
-              const totalH = Math.max(docEl ? docEl.scrollHeight : 0, document.body ? document.body.scrollHeight : 0, vh);
-              const roots: Array<Document | ShadowRoot> = document.body ? [document] : [];
+            ({ skipChrome }: { skipChrome: boolean }) => {
+              const out: Array<{ text: string; pct: number }> = [];
+              const docH = Math.max(
+                document.documentElement?.scrollHeight || 0,
+                document.body?.scrollHeight || 0,
+                window.innerHeight || 800,
+                1
+              );
+              const scrollY = window.scrollY || 0;
+              const startNode = document.body || document.documentElement;
+              if (!startNode) return out;
 
-              const perQuery: Record<string, Array<{
-                query: string;
-                matchedText: string;
-                snippet: string;
-                tag: string;
-                position: string;
-                pct: number;
-                heading?: string;
-                score: number;
-              }>> = {};
-              const qLowList: string[] = [];
-              for (let i = 0; i < qs.length; i++) {
-                perQuery[qs[i]] = [];
-                qLowList.push(qs[i].toLowerCase());
-              }
+              const stack: Array<{ node: Node; inChrome: boolean }> = [{ node: startNode, inChrome: false }];
+              const skipTags = new Set([
+                'SCRIPT',
+                'STYLE',
+                'NOSCRIPT',
+                'TEMPLATE',
+                'SVG',
+                'PATH',
+                'DEFS',
+                'SYMBOL',
+                'META',
+                'LINK',
+                'HEAD',
+                'IFRAME',
+                'CANVAS',
+                'VIDEO',
+                'AUDIO',
+              ]);
+              const blockLeafSel = 'h1,h2,h3,h4,h5,h6,p,li,tr,dt,dd,blockquote,pre,figcaption,caption,table,ul,ol,section,article';
+              let lastLineNorm = '';
+              let guard = 0;
 
-              const headings: string[] = [];
-              const seenHead = new Set<string>();
-              const seenMatchKeys = new Set<string>();
-              const wordCharRe = /[a-z0-9]/;
-
-              for (let rIdx = 0; rIdx < roots.length; rIdx++) {
-                const root = roots[rIdx];
-                const all = root.querySelectorAll('*');
-                for (let i = 0; i < all.length; i++) {
-                  const el = all[i] as HTMLElement;
-                  if (el.shadowRoot) roots.push(el.shadowRoot);
-                  const tag = el.tagName ? el.tagName.toLowerCase() : '';
-                  if (
-                    tag === 'html' ||
-                    tag === 'body' ||
-                    tag === 'head' ||
-                    tag === 'script' ||
-                    tag === 'style' ||
-                    tag === 'noscript' ||
-                    tag === 'svg' ||
-                    tag === 'path' ||
-                    tag === 'meta' ||
-                    tag === 'link'
-                  ) {
-                    continue;
-                  }
-
-                  const isHeadingEl = /^h[1-4]$/.test(tag) || el.getAttribute('role') === 'heading';
-                  if (includeHeadings && isHeadingEl && headings.length < 15) {
-                    if (!el.closest('[aria-hidden="true"], [inert]')) {
-                      const hRaw = String(el.textContent || '')
-                        .replace(/[\u2018\u2019\u02bc]/g, "'")
-                        .replace(/[\u201c\u201d]/g, '"')
-                        .replace(/\u00a0/g, ' ')
-                        .replace(/\s+/g, ' ')
-                        .trim();
-                      if (hRaw && hRaw.length >= 2 && hRaw.length <= 90) {
-                        const hLow = hRaw.toLowerCase();
-                        if (!seenHead.has(hLow)) {
-                          const hcs = window.getComputedStyle(el);
-                          if (hcs.display !== 'none' && hcs.visibility !== 'hidden' && Number(hcs.opacity) > 0) {
-                            seenHead.add(hLow);
-                            headings.push(hRaw);
-                          }
-                        }
-                      }
-                    }
-                  }
-
-                  let directText = '';
-                  for (let c = 0; c < el.childNodes.length; c++) {
-                    if (el.childNodes[c].nodeType === 3) {
-                      directText += (el.childNodes[c].textContent || '') + ' ';
-                    }
-                  }
-                  const attrText =
-                    el.getAttribute('aria-label') ||
-                    el.getAttribute('placeholder') ||
-                    el.getAttribute('title') ||
-                    (tag === 'img' ? el.getAttribute('alt') || '' : '');
-                  const leafFallback = el.children.length === 0 ? el.textContent || '' : '';
-                  const rawCandidate = directText.trim() ? directText : attrText || leafFallback;
-                  if (!rawCandidate) continue;
-
-                  const candidate = rawCandidate
+              while (stack.length > 0 && guard < 18000) {
+                guard++;
+                const cur = stack.pop()!;
+                const node = cur.node;
+                if (node.nodeType === 3) {
+                  if (cur.inChrome) continue;
+                  const txt = String(node.textContent || '')
                     .replace(/[\u2018\u2019\u02bc]/g, "'")
                     .replace(/[\u201c\u201d]/g, '"')
                     .replace(/\u00a0/g, ' ')
                     .replace(/\s+/g, ' ')
                     .trim();
-                  if (!candidate || candidate.length < 2) continue;
-
-                  const candLow = candidate.toLowerCase();
-                  let matchedAny = false;
-                  for (let qi = 0; qi < qLowList.length; qi++) {
-                    if (candLow.includes(qLowList[qi])) {
-                      matchedAny = true;
-                      break;
+                  if (txt.length >= 2 && /[a-z0-9]/i.test(txt)) {
+                    const norm = txt.toLowerCase();
+                    if (norm !== lastLineNorm) {
+                      const parentEl = node.parentElement;
+                      const py = parentEl ? parentEl.getBoundingClientRect().top + scrollY : scrollY;
+                      const pct = Math.max(0, Math.min(100, Math.round((py / docH) * 100)));
+                      out.push({ text: txt, pct });
+                      lastLineNorm = norm;
                     }
                   }
-                  if (!matchedAny) continue;
+                  continue;
+                }
+                if (node.nodeType !== 1) continue;
+                const el = node as HTMLElement;
+                const tag = el.tagName ? el.tagName.toUpperCase() : '';
+                if (skipTags.has(tag)) continue;
+                if (el.getAttribute('aria-hidden') === 'true' || el.hasAttribute('inert')) continue;
+                if (el.hasAttribute('hidden')) continue;
 
-                  if (el.closest('[aria-hidden="true"], [inert]')) continue;
-                  const cs = window.getComputedStyle(el);
-                  if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0) continue;
+                const cs = window.getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0) continue;
 
-                  const rect = el.getBoundingClientRect();
-                  if (rect.width < 2 || rect.height < 2) continue;
-                  if (rect.width > vw * 1.5 && rect.height > vh * 1.8) continue;
+                const roleAttr = String(el.getAttribute('role') || '').toLowerCase();
+                const isChromeEl =
+                  skipChrome &&
+                  (tag === 'HEADER' ||
+                    tag === 'NAV' ||
+                    tag === 'FOOTER' ||
+                    roleAttr === 'banner' ||
+                    roleAttr === 'navigation' ||
+                    roleAttr === 'contentinfo');
+                const nextInChrome = cur.inChrome || isChromeEl;
+                if (nextInChrome) continue;
 
-                  // Build compact contextual snippet from element/parent if direct text is tiny (e.g. a label)
-                  let snippetBase = candidate;
-                  if (snippetBase.length < 55 && el.parentElement) {
-                    const pTag = el.parentElement.tagName.toLowerCase();
-                    if (pTag !== 'body' && pTag !== 'html' && pTag !== 'main') {
-                      const pText = String(el.parentElement.textContent || '')
+                if (tag === 'IMG') {
+                  const alt = String(el.getAttribute('alt') || '')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+                  if (alt.length >= 2 && alt.length <= 120 && /[a-z0-9]/i.test(alt)) {
+                    const norm = alt.toLowerCase();
+                    if (norm !== lastLineNorm) {
+                      const iy = el.getBoundingClientRect().top + scrollY;
+                      const pct = Math.max(0, Math.min(100, Math.round((iy / docH) * 100)));
+                      out.push({ text: `[img: ${alt}]`, pct });
+                      lastLineNorm = norm;
+                    }
+                  }
+                  continue;
+                }
+
+                const isHeading = /^H[1-6]$/.test(tag) || roleAttr === 'heading';
+                const isTableRow = tag === 'TR';
+                const isAtomicBlock =
+                  isHeading ||
+                  isTableRow ||
+                  tag === 'P' ||
+                  tag === 'LI' ||
+                  tag === 'DT' ||
+                  tag === 'DD' ||
+                  tag === 'BLOCKQUOTE' ||
+                  tag === 'PRE' ||
+                  tag === 'FIGCAPTION' ||
+                  tag === 'CAPTION' ||
+                  tag === 'BUTTON' ||
+                  tag === 'LABEL' ||
+                  tag === 'OPTION';
+
+                if (isAtomicBlock && !el.querySelector(isTableRow ? 'table, tr' : blockLeafSel)) {
+                  let rawText = '';
+                  if (isTableRow) {
+                    const cells = el.querySelectorAll('th, td');
+                    const parts: string[] = [];
+                    for (let ci = 0; ci < cells.length; ci++) {
+                      const cEl = cells[ci] as HTMLElement;
+                      if (cEl.getAttribute('aria-hidden') === 'true') continue;
+                      const ccs = window.getComputedStyle(cEl);
+                      if (ccs.display === 'none' || ccs.visibility === 'hidden' || Number(ccs.opacity) <= 0) continue;
+                      const cTxt = String(cEl.textContent || '')
                         .replace(/[\u2018\u2019\u02bc]/g, "'")
                         .replace(/[\u201c\u201d]/g, '"')
                         .replace(/\u00a0/g, ' ')
                         .replace(/\s+/g, ' ')
                         .trim();
-                      if (pText.length >= snippetBase.length && pText.length <= 260) {
-                        snippetBase = pText;
-                      }
+                      if (cTxt) parts.push(cTxt);
                     }
-                  }
-
-                  const absY = Math.max(0, Math.round(rect.top + scrollY));
-                  const pct = Math.max(0, Math.min(100, Math.round((absY / Math.max(1, totalH)) * 100)));
-                  const inView = rect.bottom > 10 && rect.top < vh - 10 && rect.right > 0 && rect.left < vw;
-                  const posLabel = inView ? `in view, ${pct}% down` : `${pct}% down`;
-
-                  // Find nearest preceding/ancestor heading for context
-                  let nearestHeading = '';
-                  if (isHeadingEl) {
-                    nearestHeading = candidate.slice(0, 60);
+                    rawText = parts.join(' | ');
                   } else {
-                    const sec = el.closest('section, article, [role="tabpanel"], [role="dialog"], tr, li');
-                    if (sec) {
-                      const sh = sec.querySelector('h1, h2, h3, h4, [role="heading"], th');
-                      if (sh && sh !== el) {
-                        const shText = String(sh.textContent || '').replace(/\s+/g, ' ').trim();
-                        if (shText && shText.length <= 60) nearestHeading = shText;
+                    const tStack: Node[] = [];
+                    for (let ci = el.childNodes.length - 1; ci >= 0; ci--) {
+                      tStack.push(el.childNodes[ci]);
+                    }
+                    const tParts: string[] = [];
+                    let tGuard = 0;
+                    while (tStack.length > 0 && tGuard < 4000) {
+                      tGuard++;
+                      const tn = tStack.pop()!;
+                      if (tn.nodeType === 3) {
+                        const seg = String(tn.textContent || '').replace(/\s+/g, ' ').trim();
+                        if (seg) tParts.push(seg);
+                      } else if (tn.nodeType === 1) {
+                        const te = tn as HTMLElement;
+                        const tt = te.tagName ? te.tagName.toUpperCase() : '';
+                        if (tt === 'STYLE' || tt === 'SCRIPT' || tt === 'NOSCRIPT' || tt === 'TEMPLATE' || tt === 'SVG') {
+                          continue;
+                        }
+                        if (te.getAttribute('aria-hidden') === 'true' || te.hasAttribute('hidden') || te.hasAttribute('inert')) {
+                          continue;
+                        }
+                        const tcs = window.getComputedStyle(te);
+                        if (tcs.display === 'none' || tcs.visibility === 'hidden' || Number(tcs.opacity) <= 0) {
+                          continue;
+                        }
+                        for (let k = te.childNodes.length - 1; k >= 0; k--) {
+                          tStack.push(te.childNodes[k]);
+                        }
+                      }
+                    }
+                    rawText = tParts.join(' ');
+                  }
+
+                  const clean = rawText
+                    .replace(/[\u2018\u2019\u02bc]/g, "'")
+                    .replace(/[\u201c\u201d]/g, '"')
+                    .replace(/\u00a0/g, ' ')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+                  if (clean.length >= 2 && /[a-z0-9]/i.test(clean)) {
+                    const half = Math.floor(clean.length / 2);
+                    const deduped =
+                      clean.length <= 80 && clean.length % 2 === 1 && clean.slice(0, half) === clean.slice(half + 1)
+                        ? clean.slice(0, half)
+                        : clean;
+                    const norm = deduped.toLowerCase();
+                    if (norm !== lastLineNorm) {
+                      const ey = el.getBoundingClientRect().top + scrollY;
+                      const pct = Math.max(0, Math.min(100, Math.round((ey / docH) * 100)));
+                      const prefix = isHeading ? '## ' : tag === 'LI' ? '- ' : '';
+                      out.push({ text: `${prefix}${deduped.slice(0, 600)}`, pct });
+                      lastLineNorm = norm;
+                    }
+                  }
+                  if (tag === 'BUTTON' || tag === 'LABEL') {
+                    const imgs = el.querySelectorAll('img[alt]');
+                    for (let ii = 0; ii < imgs.length && ii < 6; ii++) {
+                      const im = imgs[ii] as HTMLElement;
+                      const alt = String(im.getAttribute('alt') || '').replace(/\s+/g, ' ').trim();
+                      if (alt.length >= 2 && alt.length <= 120 && !clean.toLowerCase().includes(alt.toLowerCase())) {
+                        const iy = im.getBoundingClientRect().top + scrollY;
+                        const pct = Math.max(0, Math.min(100, Math.round((iy / docH) * 100)));
+                        out.push({ text: `[img: ${alt}]`, pct });
                       }
                     }
                   }
+                  continue;
+                }
 
-                  const inChrome = Boolean(el.closest('nav, header, footer'));
-                  const inCarouselOrAd = Boolean(
-                    el.closest(
-                      '[id*="sims"], [id*="similar"], [id*="sp_detail"], [id*="carousel"], [data-component-type="sp-sponsored-result"], [class*="sponsored"], [class*="carousel"], [aria-label*="Sponsored" i], aside'
-                    )
-                  );
-
-                  const roleAttr = el.getAttribute('role') || '';
-                  const tagLabel = roleAttr ? roleAttr : tag;
-
-                  for (let qi = 0; qi < qs.length; qi++) {
-                    const q = qs[qi];
-                    const qLow = qLowList[qi];
-                    let bestPos = candLow.indexOf(qLow);
-                    if (bestPos === -1) continue;
-
-                    // Prefer a whole-word occurrence inside the same candidate string (e.g. avoid "Red" matching "Redragon" first)
-                    let wholeWordHit = false;
-                    let wordStartHit = false;
-                    let searchFrom = 0;
-                    while (searchFrom <= candLow.length - qLow.length) {
-                      const idx = candLow.indexOf(qLow, searchFrom);
-                      if (idx === -1) break;
-                      const beforeOk = idx === 0 || !wordCharRe.test(candLow[idx - 1]);
-                      const afterIdx = idx + qLow.length;
-                      const afterOk = afterIdx >= candLow.length || !wordCharRe.test(candLow[afterIdx]);
-                      if (beforeOk && afterOk) {
-                        wholeWordHit = true;
-                        wordStartHit = true;
-                        bestPos = idx;
-                        break;
-                      }
-                      if (beforeOk && !wordStartHit) {
-                        wordStartHit = true;
-                        bestPos = idx;
-                      }
-                      searchFrom = idx + 1;
-                    }
-
-                    const snipLow = snippetBase.toLowerCase();
-                    const sPos = snipLow.indexOf(qLow);
-                    let snippet = snippetBase;
-                    if (snippet.length > 170) {
-                      const start = Math.max(0, (sPos >= 0 ? sPos : 0) - 55);
-                      const end = Math.min(snippet.length, start + 170);
-                      snippet = `${start > 0 ? '…' : ''}${snippet.slice(start, end).trim()}${end < snippet.length ? '…' : ''}`;
-                    }
-
-                    const normCandKey = candidate.toLowerCase().replace(/^product:\s*/, '').replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 50);
-                    const dedupeKey = `${qLow}|${normCandKey || snippet.toLowerCase().slice(0, 60)}`;
-                    if (seenMatchKeys.has(dedupeKey)) continue;
-                    seenMatchKeys.add(dedupeKey);
-
-                    let score = 0;
-                    if (candLow === qLow) score += 110;
-                    else if (wholeWordHit) score += 78;
-                    else if (wordStartHit) score += qLow.length <= 4 ? 5 : 28;
-                    else score += 8;
-
-                    if (isHeadingEl) score += 50;
-                    else if (
-                      tag === 'button' ||
-                      tag === 'a' ||
-                      tag === 'summary' ||
-                      tag === 'th' ||
-                      tag === 'dt' ||
-                      tag === 'label' ||
-                      tag === 'img' ||
-                      roleAttr === 'radio' ||
-                      roleAttr === 'option' ||
-                      roleAttr === 'tab'
-                    ) {
-                      score += 30;
-                    } else if (tag === 'tr' || tag === 'li' || tag === 'td' || tag === 'dd' || tag === 'p') {
-                      score += 18;
-                    }
-                    if (candidate.length <= 80) score += 12;
-                    if (pct <= 25 && !inChrome && !inCarouselOrAd) score += 16;
-                    if (inChrome) score -= 45;
-                    if (inCarouselOrAd) score -= 35;
-
-                    const list = perQuery[q];
-                    if (list.length < limit * 2) {
-                      list.push({
-                        query: q,
-                        matchedText: candidate.slice(0, 80),
-                        snippet,
-                        tag: tagLabel,
-                        position: posLabel,
-                        pct,
-                        ...(nearestHeading ? { heading: nearestHeading } : {}),
-                        score,
-                      });
-                    }
+                const children: Node[] = [];
+                if (el.shadowRoot) {
+                  for (let si = 0; si < el.shadowRoot.childNodes.length; si++) {
+                    children.push(el.shadowRoot.childNodes[si]);
                   }
+                }
+                for (let ci = 0; ci < el.childNodes.length; ci++) {
+                  children.push(el.childNodes[ci]);
+                }
+                for (let k = children.length - 1; k >= 0; k--) {
+                  stack.push({ node: children[k], inChrome: nextInChrome });
                 }
               }
 
-              for (let qi = 0; qi < qs.length; qi++) {
-                perQuery[qs[qi]].sort((a, b) => b.score - a.score || a.pct - b.pct);
-                perQuery[qs[qi]] = perQuery[qs[qi]].slice(0, limit);
-              }
-              return { perQuery, headings };
+              return out;
             },
-            { qs: queries, limit: maxMatches, includeHeadings: isMain }
+            { skipChrome: isMain }
           )
           .catch(() => null);
 
@@ -1923,108 +1837,106 @@ export function findText(
           ? await evalPromise
           : await Promise.race([evalPromise, new Promise<null>((resolve) => setTimeout(() => resolve(null), 120))]);
 
-        if (res) {
-          for (const h of res.headings || []) {
-            const hl = h.toLowerCase();
-            if (!seenHeadings.has(hl) && collectedHeadings.length < 15) {
-              seenHeadings.add(hl);
-              collectedHeadings.push(h);
+        if (Array.isArray(res)) {
+          for (const line of res) {
+            const cleanText = String(line?.text || '').trim();
+            if (!cleanText) continue;
+            const urlMatches = cleanText.match(/https?:\/\/[^\s"'<>()[\]{}]+/gi);
+            if (urlMatches) {
+              for (const rawU of urlMatches) {
+                const cleanedU = rawU.replace(/[.,;:!?}]+$/, '');
+                if (cleanedU) runtime.recordObservedUrl(cleanedU);
+              }
             }
-          }
-          for (const q of queries) {
-            const bucket = buckets.get(q)!;
-            for (const m of res.perQuery?.[q] || []) {
-              const titleKey = m.matchedText
-                .toLowerCase()
-                .replace(/^product:\s*/, '')
-                .replace(/[^a-z0-9]+/g, ' ')
-                .trim()
-                .slice(0, 50);
-              const sk = m.snippet
-                .toLowerCase()
-                .replace(/^…/, '')
-                .replace(/^product:\s*/, '')
-                .replace(/[^a-z0-9]+/g, ' ')
-                .trim()
-                .slice(0, 55);
-              if ((titleKey && seenMatchedTitles.has(titleKey)) || (sk && seenSnippets.has(sk))) continue;
-              if (titleKey) seenMatchedTitles.add(titleKey);
-              if (sk) seenSnippets.add(sk);
-              bucket.push({
-                query: m.query,
-                matchedText: m.matchedText,
-                snippet: m.snippet,
-                tag: m.tag,
-                position: m.position,
-                pct: m.pct,
-                ...(m.heading ? { heading: m.heading } : {}),
-              });
-            }
+            const norm = cleanText.toLowerCase().replace(/^##\s+|^-\s+/, '').trim();
+            if (seenGlobalLines.has(norm) && norm.length > 24) continue;
+            if (norm.length > 24) seenGlobalLines.add(norm);
+            allLines.push({ text: cleanText, pct: Number(line.pct || 0) });
           }
         }
       }
 
-      // Interleave results across multiple queries so one common term never crowds out the others
-      const merged: FindTextMatch[] = [];
-      let round = 0;
-      while (merged.length < maxMatches) {
-        let addedInRound = false;
-        for (const q of queries) {
-          const list = buckets.get(q) || [];
-          if (round < list.length && merged.length < maxMatches) {
-            merged.push({ index: merged.length + 1, ...list[round] });
-            addedInRound = true;
+      const totalChars = allLines.reduce((acc, s) => acc + s.text.length + 1, 0);
+
+      const chunks: Array<{ text: string; startPct: number; endPct: number }> = [];
+      if (allLines.length === 0) {
+        chunks.push({ text: '(No readable main content found on this page.)', startPct: 0, endPct: 100 });
+      } else {
+        const targetChunkSize =
+          totalChars <= maxChunkChars
+            ? totalChars
+            : totalChars <= maxChunkChars * 3
+              ? Math.ceil(totalChars / Math.ceil(totalChars / maxChunkChars))
+              : maxChunkChars;
+        const maxParts = 6;
+        let curLines: string[] = [];
+        let curLen = 0;
+        let startPct = allLines[0].pct;
+        let endPct = allLines[0].pct;
+
+        for (let i = 0; i < allLines.length; i++) {
+          const item = allLines[i];
+          const addLen = item.text.length + 1;
+          if (curLines.length > 0 && curLen + addLen > targetChunkSize && chunks.length < maxParts - 1) {
+            chunks.push({ text: curLines.join('\n'), startPct, endPct });
+            curLines = [];
+            curLen = 0;
+            startPct = item.pct;
+          }
+          if (chunks.length >= maxParts - 1 && curLen + addLen > maxChunkChars * 1.35) {
+            curLines.push('... (remaining tail omitted to fit context cap)');
+            endPct = item.pct;
+            break;
+          }
+          curLines.push(item.text);
+          curLen += addLen;
+          endPct = item.pct;
+        }
+        if (curLines.length > 0) {
+          chunks.push({ text: curLines.join('\n'), startPct, endPct });
+        }
+        if (chunks.length >= 2) {
+          const lastChunk = chunks[chunks.length - 1];
+          const prevChunk = chunks[chunks.length - 2];
+          if (
+            lastChunk.text.length < maxChunkChars * 0.25 &&
+            prevChunk.text.length + 1 + lastChunk.text.length <= maxChunkChars * 1.2
+          ) {
+            prevChunk.text = `${prevChunk.text}\n${lastChunk.text}`;
+            prevChunk.endPct = Math.max(prevChunk.endPct, lastChunk.endPct);
+            chunks.pop();
           }
         }
-        if (!addedInRound) break;
-        round += 1;
       }
 
-      const zeroMatchTerms = queries.filter((q) => (buckets.get(q) || []).length === 0);
-      const state = await runtime.getStateUnsafe(stateOpts);
-
-      const queryLabel = queries.join('|');
-      const skippedNote =
-        skippedQueries.length > 0
-          ? `\n(Note: searched first ${maxTerms} terms; skipped: ${skippedQueries.join(', ')})`
+      const totalParts = chunks.length;
+      const actualPart = Math.min(requestedPart, totalParts);
+      const chosen = chunks[actualPart - 1];
+      const percentRange = `${chosen.startPct}%-${Math.max(chosen.startPct, chosen.endPct)}%`;
+      const isFinalPart = actualPart >= totalParts;
+      const outOfBoundsNote =
+        requestedPart > totalParts
+          ? ` (Requested part ${requestedPart}, clamped to final part ${totalParts}/${totalParts}.)`
           : '';
-      if (merged.length === 0) {
-        const headingLine =
-          collectedHeadings.length > 0
-            ? `\nAvailable page headings: ${collectedHeadings.map((h) => `# ${h}`).join(' | ')}`
-            : '';
-        return {
-          success: true,
-          changed: false,
-          matchCount: 0,
-          matches: [],
-          headings: collectedHeadings,
-          message: `find_text("${queryLabel}") found 0 matches on this page.${skippedNote}${headingLine}`,
-          state,
-        };
-      }
+      const footer = isFinalPart
+        ? `\n\n[END OF PAGE — PART ${actualPart}/${totalParts} COMPLETE (~${percentRange} down). You have now read the full page. Save verified facts via agent_memory.add_info. Any requested detail NOT present across parts 1..${totalParts} is not listed on this page — do NOT re-read or keep scrolling.]`
+        : `\n\n[PART ${actualPart}/${totalParts} COMPLETE (~${percentRange} down). Save any facts found via agent_memory.add_info. If needed information is still missing, call read_page({ part: ${actualPart + 1} }) next. To click a control in this band, scroll normally.]`;
 
-      const zeroLine =
-        zeroMatchTerms.length > 0
-          ? `\nNo matches for: ${zeroMatchTerms.map((t) => `"${t}"`).join(', ')}`
-          : '';
-      const lines = merged.map((m) => {
-        const secPart = m.heading && m.heading.toLowerCase() !== m.matchedText.toLowerCase() ? `, under "${m.heading}"` : '';
-        return `[${m.index}] (${m.position}, <${m.tag}>${secPart}) match="${m.matchedText}" — ${m.snippet}`;
-      });
       const message =
-        `find_text("${queryLabel}") found ${merged.length} match(es):\n` +
-        lines.join('\n') +
-        zeroLine +
-        skippedNote +
-        `\n(Read directly above if sufficient, save key facts to agent_memory.add_info, or call scroll_to_text("...") to jump & interact.)`;
+        `read_page(part=${actualPart}/${totalParts}, ~${percentRange} down, ${totalChars} total chars)${outOfBoundsNote}:\n` +
+        chosen.text +
+        footer;
 
+      const state = await runtime.getStateUnsafe(stateOpts);
       return {
         success: true,
         changed: true,
-        matchCount: merged.length,
-        matches: merged,
-        headings: collectedHeadings,
+        part: actualPart,
+        totalParts,
+        isFinalPart,
+        percentRange,
+        totalChars,
+        text: chosen.text,
         message,
         state,
       };
@@ -2033,211 +1945,15 @@ export function findText(
       return {
         success: false,
         changed: false,
-        matchCount: 0,
-        matches: [],
-        headings: [],
-        message: `find_text error: ${err.message}`,
+        part: requestedPart,
+        totalParts: 0,
+        isFinalPart: false,
+        percentRange: '0%-0%',
+        totalChars: 0,
+        text: '',
+        message: `read_page error: ${err?.message || err}`,
         state,
       };
-    }
-  });
-}
-
-export function scrollToText(
-  runtime: ChromiumRuntime,
-  query: string,
-  options?: { skipScreenshot?: boolean }
-): Promise<{ success: boolean; moved: boolean; message: string; state: RealBrowserState }> {
-  return runtime.enqueueBrowserOp(async () => {
-    await runtime.init();
-    const page = await runtime.getActivePage();
-    const stateOpts = { skipScreenshot: options?.skipScreenshot };
-    const cleanQuery = String(query || '')
-      .replace(/[\u2018\u2019\u02bc]/g, "'")
-      .replace(/[\u201c\u201d]/g, '"')
-      .replace(/\u00a0/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-    try {
-      if (!cleanQuery) {
-        const state = await runtime.getStateUnsafe(stateOpts);
-        return { success: false, moved: false, message: 'scroll_to_text requires a non-empty text query.', state };
-      }
-
-      const frames = [
-        page.mainFrame(),
-        ...page
-          .frames()
-          .filter((f) => f !== page.mainFrame() && !f.isDetached() && !isNoisyAdFrameUrl(f.url()))
-          .slice(0, 5),
-      ];
-      let scrolledMatch: { matchedText: string; tag: string; inViewBefore: boolean; movedPx: number } | null = null;
-      const fallbackHeadings: string[] = [];
-
-      for (const frame of frames) {
-        const isMain = frame === page.mainFrame();
-        const evalPromise = frame
-          .evaluate(
-            ({ qRaw, collectHeadings }) => {
-              const q = qRaw.toLowerCase();
-              const vh = window.innerHeight || 800;
-              const vw = window.innerWidth || 1280;
-              const roots: Array<Document | ShadowRoot> = document.body ? [document] : [];
-              let bestEl: HTMLElement | null = null;
-              let bestScore = -1;
-              let bestText = '';
-              let bestInView = false;
-              const headings: string[] = [];
-              const seenHead = new Set<string>();
-
-              for (let rIdx = 0; rIdx < roots.length; rIdx++) {
-                const root = roots[rIdx];
-                const all = root.querySelectorAll('*');
-                for (let i = 0; i < all.length; i++) {
-                  const el = all[i] as HTMLElement;
-                  if (el.shadowRoot) roots.push(el.shadowRoot);
-                  const tag = el.tagName ? el.tagName.toLowerCase() : '';
-                  if (tag === 'html' || tag === 'body' || tag === 'head' || tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'svg' || tag === 'path') {
-                    continue;
-                  }
-
-                  const isHeadingEl = /^h[1-4]$/.test(tag) || el.getAttribute('role') === 'heading';
-                  if (collectHeadings && isHeadingEl && headings.length < 12) {
-                    if (!el.closest('[aria-hidden="true"], [inert]')) {
-                      const hRaw = String(el.textContent || '')
-                        .replace(/[\u2018\u2019\u02bc]/g, "'")
-                        .replace(/[\u201c\u201d]/g, '"')
-                        .replace(/\u00a0/g, ' ')
-                        .replace(/\s+/g, ' ')
-                        .trim();
-                      if (hRaw && hRaw.length >= 2 && hRaw.length <= 80) {
-                        const hl = hRaw.toLowerCase();
-                        if (!seenHead.has(hl)) {
-                          const hcs = window.getComputedStyle(el);
-                          if (hcs.display !== 'none' && hcs.visibility !== 'hidden' && Number(hcs.opacity) > 0) {
-                            seenHead.add(hl);
-                            headings.push(hRaw);
-                          }
-                        }
-                      }
-                    }
-                  }
-
-                  let directText = '';
-                  for (let c = 0; c < el.childNodes.length; c++) {
-                    if (el.childNodes[c].nodeType === 3) {
-                      directText += el.childNodes[c].textContent || '';
-                    }
-                  }
-                  const attrText =
-                    el.getAttribute('aria-label') ||
-                    el.getAttribute('placeholder') ||
-                    el.getAttribute('title') ||
-                    '';
-                  const leafFallback = el.children.length === 0 ? el.textContent || '' : '';
-                  const rawCandidate = directText.trim() ? directText : attrText || leafFallback;
-                  if (!rawCandidate) continue;
-                  const candidateRaw = rawCandidate
-                    .replace(/[\u2018\u2019\u02bc]/g, "'")
-                    .replace(/[\u201c\u201d]/g, '"')
-                    .replace(/\u00a0/g, ' ')
-                    .replace(/\s+/g, ' ')
-                    .trim();
-                  if (!candidateRaw || candidateRaw.length > 320) continue;
-
-                  const norm = candidateRaw.toLowerCase();
-                  if (!norm.includes(q)) continue;
-
-                  if (el.closest('[aria-hidden="true"], [inert]')) continue;
-                  const cs = window.getComputedStyle(el);
-                  if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0) continue;
-
-                  const rect = el.getBoundingClientRect();
-                  if (rect.width < 2 || rect.height < 2) continue;
-                  if (rect.width > vw * 1.5 && rect.height > vh * 1.5) continue;
-
-                  let score = 0;
-                  if (norm === q) score += 100;
-                  else if (norm.startsWith(q) || norm.includes(' ' + q + ' ') || norm.includes(' ' + q)) score += 65;
-                  else score += 35;
-
-                  if (/^h[1-6]$/.test(tag) || el.getAttribute('role') === 'heading') score += 45;
-                  else if (tag === 'button' || tag === 'a' || tag === 'label' || tag === 'summary' || tag === 'input') score += 20;
-
-                  const inView = rect.bottom > 10 && rect.top < vh - 10 && rect.right > 0 && rect.left < vw;
-                  // Prefer matches that are off-screen below/above so scrolling actually advances the view when e.g. a top nav link shares the label
-                  if (!inView) score += 35;
-                  if (inView && el.closest('nav, header')) score -= 25;
-
-                  score += Math.max(0, 20 - Math.round((norm.length - q.length) / 5));
-
-                  if (score > bestScore) {
-                    bestScore = score;
-                    bestEl = el;
-                    bestText = candidateRaw.slice(0, 80);
-                    bestInView = inView;
-                  }
-                }
-              }
-
-              if (!bestEl) return { match: null, headings };
-              const beforeRect = bestEl.getBoundingClientRect();
-              const beforeWinY = Math.round(window.scrollY || document.documentElement?.scrollTop || 0);
-              bestEl.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
-              const afterRect = bestEl.getBoundingClientRect();
-              const afterWinY = Math.round(window.scrollY || document.documentElement?.scrollTop || 0);
-              const movedPx = Math.max(Math.abs(afterWinY - beforeWinY), Math.round(Math.abs(afterRect.top - beforeRect.top)));
-              return { match: { matchedText: bestText, tag: bestEl.tagName.toLowerCase(), inViewBefore: bestInView, movedPx }, headings };
-            },
-            { qRaw: cleanQuery, collectHeadings: isMain }
-          )
-          .catch(() => null);
-
-        const res = isMain
-          ? await evalPromise
-          : await Promise.race([evalPromise, new Promise<null>((resolve) => setTimeout(() => resolve(null), 90))]);
-
-        if (res) {
-          if (isMain && Array.isArray(res.headings)) {
-            fallbackHeadings.push(...res.headings);
-          }
-          if (res.match) {
-            scrolledMatch = res.match;
-            break;
-          }
-        }
-      }
-
-      if (!scrolledMatch) {
-        const state = await runtime.getStateUnsafe(stateOpts);
-        const hint =
-          fallbackHeadings.length > 0
-            ? ` Try find_text("term1|term2") or use a heading: ${fallbackHeadings.map((h) => `# ${h}`).join(' | ')}`
-            : ' Try find_text("term1|term2") with shorter keywords.';
-        return { success: false, moved: false, message: `Text "${cleanQuery}" was not found on the current page.${hint}`, state };
-      }
-
-      await timeExecSettle(() => page.waitForTimeout(30).catch(() => {}));
-      const state = await runtime.getStateUnsafe(stateOpts);
-      const actuallyMoved = scrolledMatch.movedPx >= 15 || !scrolledMatch.inViewBefore;
-      if (!actuallyMoved) {
-        return {
-          success: false,
-          moved: false,
-          message: `Text "${scrolledMatch.matchedText}" is already centered in the current viewport (moved 0px). Use scroll("down") to view more results below.`,
-          state,
-        };
-      }
-      return {
-        success: true,
-        moved: true,
-        message: `Scrolled to "${scrolledMatch.matchedText}" (<${scrolledMatch.tag}>, moved ${scrolledMatch.movedPx}px)`,
-        state,
-      };
-    } catch (err: any) {
-      const state = await runtime.getStateUnsafe(stateOpts);
-      return { success: false, moved: false, message: `scroll_to_text error: ${err.message}`, state };
     }
   });
 }

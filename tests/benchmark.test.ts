@@ -16,6 +16,8 @@ import {
   fetchRemoteDataset,
   sampleTasksByDomain,
 } from '../server/benchmark/remoteDatasets.ts';
+import { AgentRunManager } from '../server/agent/runManager.ts';
+import { LlmDiagnosticError } from '../llmProvider.ts';
 
 test('Benchmark datasets and WebVoyager JSONL parser validate and normalize tasks cleanly', () => {
   assert.ok(BENCHMARK_BATCHES.length >= 4);
@@ -187,6 +189,146 @@ test('sampleTasksByDomain balances 100 tasks evenly across 15 domains and fetchR
     assert.equal(fetchCalls, 1);
     assert.equal(second.cached, true);
     assert.equal(second.totalCount, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('BenchmarkRunner cools down and retries HTTP 429 tasks, exposes liveTask, and stops consecutive 429 chains cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bench-429-test-'));
+  try {
+    let callCount = 0;
+    const isolatedMgr = new AgentRunManager({
+      persistenceDir: path.join(tmpDir, 'traces'),
+      stepDelayMs: 1,
+      stepExecutor: async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          throw new LlmDiagnosticError('Custom LLM HTTP 429', {
+            origin: 'inference',
+            category: 'INFERENCE_UPSTREAM_HTTP_ERROR',
+            retryable: true,
+            diagnostics: {
+              provider: 'custom',
+              model: 'test',
+              attempt: 1,
+              maxRetries: 2,
+              httpStatus: 429,
+              detail: 'Upstream HTTP 429',
+            },
+          });
+        }
+        return {
+          thought: 'Recovered after cooldown',
+          agent_text: 'Found answer cleanly.',
+          action: { type: 'finish', summary: 'Finished' },
+          action_receipt: { tag: 'CONFIRMED_UPDATE', summary: 'Finished' },
+          should_call_myself: false,
+          task_status: 'stop',
+          browserState: { url: 'https://example.com/', title: 'Example' },
+        };
+      },
+    });
+
+    let liveSeenDuringRun: any = null;
+    const runner = new BenchmarkRunner({
+      baseDir: tmpDir,
+      isolatedRunManager: isolatedMgr,
+      prepareBrowserFn: async () => {},
+      captureFinalStateFn: async () => ({
+        url: 'https://example.com/',
+        title: 'Example',
+        accessibilityTree: 'Example tree',
+      }),
+      rateLimitCooldownMs: 25,
+      maxTaskRateLimitRetries: 1,
+      maxConsecutiveRateLimitFailures: 2,
+      betweenTaskDelayMs: 5,
+      pollIntervalMs: 15,
+    });
+
+    const session = runner.startBenchmark({
+      batchId: 'custom',
+      customTasksJsonl: JSON.stringify([
+        { id: 't-recover', site: 'Example', startUrl: 'https://example.com/', prompt: 'Recover test' },
+      ]),
+      directorEnabled: false,
+      maxSteps: 3,
+      taskTimeoutSec: 30,
+    });
+
+    const deadline = Date.now() + 4000;
+    while (runner.getState().running && Date.now() < deadline) {
+      const st = runner.getState();
+      if (st.liveTask && !liveSeenDuringRun) {
+        liveSeenDuringRun = st.liveTask;
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    const doneSession = runner.getSession(session.id)!;
+    assert.equal(doneSession.status, 'completed');
+    assert.equal(doneSession.results[0].status, 'completed');
+    assert.equal(doneSession.results[0].finalAnswer, 'Found answer cleanly.');
+    assert.ok(callCount >= 2, 'Task should have been retried after 429 cooldown');
+    assert.ok(liveSeenDuringRun && liveSeenDuringRun.taskId === 't-recover');
+
+    // Now verify 2 consecutive 429 failures stop a 4-task batch early instead of failing all remaining pending tasks
+    const always429Mgr = new AgentRunManager({
+      persistenceDir: path.join(tmpDir, 'traces-always-429'),
+      stepDelayMs: 1,
+      stepExecutor: async () => {
+        throw new LlmDiagnosticError('Custom LLM HTTP 429', {
+          origin: 'inference',
+          category: 'INFERENCE_UPSTREAM_HTTP_ERROR',
+          retryable: true,
+          diagnostics: {
+            provider: 'custom',
+            model: 'test',
+            attempt: 1,
+            maxRetries: 2,
+            httpStatus: 429,
+            detail: 'Upstream HTTP 429',
+          },
+        });
+      },
+    });
+    const stopRunner = new BenchmarkRunner({
+      baseDir: path.join(tmpDir, 'stop-run'),
+      isolatedRunManager: always429Mgr,
+      prepareBrowserFn: async () => {},
+      captureFinalStateFn: async () => ({ url: 'https://example.com/', title: 'Example' }),
+      rateLimitCooldownMs: 10,
+      maxTaskRateLimitRetries: 1,
+      maxConsecutiveRateLimitFailures: 2,
+      betweenTaskDelayMs: 5,
+      pollIntervalMs: 10,
+    });
+
+    const batch4 = stopRunner.startBenchmark({
+      batchId: 'custom',
+      customTasksJsonl: JSON.stringify([
+        { id: 't1', site: 'Ex', startUrl: 'https://example.com/', prompt: 'Q1' },
+        { id: 't2', site: 'Ex', startUrl: 'https://example.com/', prompt: 'Q2' },
+        { id: 't3', site: 'Ex', startUrl: 'https://example.com/', prompt: 'Q3' },
+        { id: 't4', site: 'Ex', startUrl: 'https://example.com/', prompt: 'Q4' },
+      ]),
+      directorEnabled: false,
+      maxSteps: 3,
+      taskTimeoutSec: 30,
+    });
+
+    const d2 = Date.now() + 4000;
+    while (stopRunner.getState().running && Date.now() < d2) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const stopped = stopRunner.getSession(batch4.id)!;
+    assert.equal(stopped.status, 'error');
+    assert.match(stopped.error || '', /consecutive rate-limited \(HTTP 429\) tasks/);
+    assert.equal(stopped.results[0].status, 'error');
+    assert.equal(stopped.results[1].status, 'error');
+    assert.equal(stopped.results[2].status, 'pending');
+    assert.equal(stopped.results[3].status, 'pending');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

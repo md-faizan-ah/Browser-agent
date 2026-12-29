@@ -18,6 +18,7 @@ import {
   CornerDownLeft,
   Delete,
   Trash2,
+  Camera,
 } from 'lucide-react';
 import { BrowserAction, BrowserTab, RealBrowserStateResponse } from '../../types/browser';
 
@@ -37,7 +38,7 @@ interface Props {
   onOpenTab: (url?: string) => void;
   onSwitchTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
-  onRefresh: () => void;
+  onRefresh: (forceFresh?: boolean) => void | Promise<void>;
   onScroll: (direction: 'up' | 'down') => void;
   onManualClickCanvas: (x: number, y: number) => void;
   onKeyboardType?: (text: string) => void;
@@ -85,9 +86,13 @@ export const ChromiumBrowser: React.FC<Props> = ({
   );
   const [typeInputValue, setTypeInputValue] = useState('');
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [copiedVtr, setCopiedVtr] = useState(false);
+  const [capturingShot, setCapturingShot] = useState(false);
+  const [shotDone, setShotDone] = useState(false);
   const [showKeyboardBar, setShowKeyboardBar] = useState(false);
   const [showDevDrawer, setShowDevDrawer] = useState(false);
   const [devTab, setDevTab] = useState<'overview' | 'dom' | 'action'>('overview');
+  const [isRefreshingVtr, setIsRefreshingVtr] = useState(false);
   const [clickIndicator, setClickIndicator] = useState<{ x: number; y: number } | null>(null);
   const [agentCursor, setAgentCursor] = useState<{
     x: number;
@@ -116,6 +121,12 @@ export const ChromiumBrowser: React.FC<Props> = ({
   const lastMoveSentAtRef = useRef(0);
   const httpInFlightRef = useRef(false);
   const httpBatchQueueRef = useRef<Array<Record<string, any>>>([]);
+  const showDevDrawerRef = useRef(showDevDrawer);
+  showDevDrawerRef.current = showDevDrawer;
+  const vtrRefreshInFlightRef = useRef(false);
+  const vtrRefreshQueuedRef = useRef(false);
+  const vtrAutoRefreshTimerRef = useRef<number | null>(null);
+  const lastMetaSigRef = useRef('');
 
   // Coalesced rendering queue (always draws only the newest incoming frame on rAF)
   const pendingFrameRef = useRef<ArrayBuffer | string | null>(null);
@@ -132,6 +143,61 @@ export const ChromiumBrowser: React.FC<Props> = ({
   onScreencastMetaRef.current = onScreencastMeta;
   const onWsConnectionChangeRef = useRef(onWsConnectionChange);
   onWsConnectionChangeRef.current = onWsConnectionChange;
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
+
+  const triggerVtrRefresh = useCallback(async (forceFresh: boolean = true) => {
+    if (vtrRefreshInFlightRef.current) {
+      vtrRefreshQueuedRef.current = true;
+      return;
+    }
+    vtrRefreshInFlightRef.current = true;
+    setIsRefreshingVtr(true);
+    try {
+      await Promise.resolve(onRefreshRef.current(forceFresh));
+    } finally {
+      vtrRefreshInFlightRef.current = false;
+      setIsRefreshingVtr(false);
+      if (vtrRefreshQueuedRef.current) {
+        vtrRefreshQueuedRef.current = false;
+        void triggerVtrRefresh(true);
+      }
+    }
+  }, []);
+
+  const scheduleDrawerVtrRefresh = useCallback(
+    (delayMs: number = 180) => {
+      if (!showDevDrawerRef.current) return;
+      if (vtrAutoRefreshTimerRef.current !== null) {
+        clearTimeout(vtrAutoRefreshTimerRef.current);
+      }
+      vtrAutoRefreshTimerRef.current = window.setTimeout(() => {
+        vtrAutoRefreshTimerRef.current = null;
+        if (showDevDrawerRef.current) {
+          void triggerVtrRefresh(true);
+        }
+      }, delayMs);
+    },
+    [triggerVtrRefresh]
+  );
+
+  useEffect(() => {
+    if (!showDevDrawer || hideDevTools) {
+      if (vtrAutoRefreshTimerRef.current !== null) {
+        clearTimeout(vtrAutoRefreshTimerRef.current);
+        vtrAutoRefreshTimerRef.current = null;
+      }
+      return;
+    }
+    const timer = window.setInterval(() => {
+      if (!vtrRefreshInFlightRef.current && !isLoadingBrowser) {
+        void triggerVtrRefresh(true);
+      }
+    }, 1500);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [showDevDrawer, hideDevTools, isLoadingBrowser, triggerVtrRefresh]);
 
   const isCloudMode = activeTarget !== 'extension';
 
@@ -319,6 +385,13 @@ export const ChromiumBrowser: React.FC<Props> = ({
         activeTabId: msg.activeTabId || 'tab-1',
         tabs: Array.isArray(msg.tabs) ? msg.tabs : [],
       });
+      const metaSig = `${msg.activeTabId || ''}|${msg.url || ''}|${msg.title || ''}`;
+      if (metaSig !== lastMetaSigRef.current) {
+        lastMetaSigRef.current = metaSig;
+        if (showDevDrawerRef.current) {
+          scheduleDrawerVtrRefresh(140);
+        }
+      }
     };
 
     const connectSseFallback = () => {
@@ -509,6 +582,7 @@ export const ChromiumBrowser: React.FC<Props> = ({
   const flushHttpBatch = useCallback(() => {
     if (httpInFlightRef.current || httpBatchQueueRef.current.length === 0) return;
     const events = httpBatchQueueRef.current.splice(0);
+    const hasMutatingEvent = events.some((ev) => ev?.type && ev.type !== 'mouse_move');
     const body = events.length === 1 ? events[0] : { type: 'batch', events };
     httpInFlightRef.current = true;
     fetch('/api/chromium/input', {
@@ -521,17 +595,26 @@ export const ChromiumBrowser: React.FC<Props> = ({
         httpInFlightRef.current = false;
         if (httpBatchQueueRef.current.length > 0) {
           flushHttpBatch();
+        } else if (hasMutatingEvent && showDevDrawerRef.current) {
+          scheduleDrawerVtrRefresh(180);
         }
       });
-  }, []);
+  }, [scheduleDrawerVtrRefresh]);
 
   const sendCloudInput = useCallback(
     (payload: Record<string, any>): boolean => {
       if (!isCloudMode) return false;
+      const shouldRefreshVtr =
+        showDevDrawerRef.current &&
+        payload.type !== 'mouse_move' &&
+        payload.type !== 'mouse_down';
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
         try {
           ws.send(JSON.stringify(payload));
+          if (shouldRefreshVtr) {
+            scheduleDrawerVtrRefresh(payload.type === 'wheel' ? 220 : 180);
+          }
           return true;
         } catch {}
       }
@@ -555,7 +638,7 @@ export const ChromiumBrowser: React.FC<Props> = ({
       flushHttpBatch();
       return true;
     },
-    [flushHttpBatch, isCloudMode]
+    [flushHttpBatch, isCloudMode, scheduleDrawerVtrRefresh]
   );
 
   const flushBufferedText = useCallback(() => {
@@ -660,10 +743,114 @@ export const ChromiumBrowser: React.FC<Props> = ({
     viewportRef.current?.focus({ preventScroll: true });
   };
 
-  const handleCopyUrl = () => {
-    navigator.clipboard.writeText(realBrowserState?.url || '');
+  const copyTextWithFallback = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        return ok;
+      } catch {
+        return false;
+      }
+    }
+  };
+
+  const handleCopyUrl = async () => {
+    await copyTextWithFallback(realBrowserState?.url || '');
     setCopiedUrl(true);
     setTimeout(() => setCopiedUrl(false), 1500);
+  };
+
+  const handleCopyVtr = async () => {
+    const tree = realBrowserState?.accessibilityTree || '';
+    if (!tree) return;
+    await copyTextWithFallback(tree);
+    setCopiedVtr(true);
+    setTimeout(() => setCopiedVtr(false), 1800);
+  };
+
+  const handleTakeScreenshot = async () => {
+    if (capturingShot) return;
+    setCapturingShot(true);
+    try {
+      let pngBlob: Blob | null = null;
+      if (isCloudMode && canvasRef.current && hasAnyFrameRef.current) {
+        pngBlob = await new Promise<Blob | null>((resolve) =>
+          canvasRef.current?.toBlob((b) => resolve(b), 'image/png')
+        );
+      }
+
+      if (!pngBlob) {
+        let shotSrc = realBrowserState?.screenshotBase64 || '';
+        if (isCloudMode) {
+          try {
+            const res = await fetch('/api/chromium/screenshot');
+            if (res.ok) {
+              const data = await res.json();
+              if (data?.success && data.screenshotBase64) {
+                shotSrc = data.screenshotBase64;
+              }
+            }
+          } catch {}
+        }
+        if (shotSrc) {
+          const dataUrl = shotSrc.startsWith('data:') ? shotSrc : `data:image/jpeg;base64,${shotSrc}`;
+          pngBlob = await new Promise<Blob | null>((resolve) => {
+            const img = new Image();
+            img.onload = () => {
+              const offscreen = document.createElement('canvas');
+              offscreen.width = img.naturalWidth || 1280;
+              offscreen.height = img.naturalHeight || 800;
+              const octx = offscreen.getContext('2d');
+              if (!octx) {
+                resolve(null);
+                return;
+              }
+              octx.drawImage(img, 0, 0, offscreen.width, offscreen.height);
+              offscreen.toBlob((b) => resolve(b), 'image/png');
+            };
+            img.onerror = () => resolve(null);
+            img.src = dataUrl;
+          });
+        }
+      }
+
+      if (pngBlob) {
+        // Best-effort copy PNG to clipboard so user can paste directly into a VLM
+        try {
+          if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+            await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+          }
+        } catch {}
+
+        // Trigger clean PNG download so it works reliably even in sandboxed iframes
+        const dlUrl = URL.createObjectURL(pngBlob);
+        const link = document.createElement('a');
+        const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        link.href = dlUrl;
+        link.download = `browser-screenshot-${ts}.png`;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(dlUrl), 1500);
+
+        setShotDone(true);
+        setTimeout(() => setShotDone(false), 1800);
+      }
+    } finally {
+      setCapturingShot(false);
+    }
   };
 
   const mapMouseButton = (btnNum: number): 'left' | 'middle' | 'right' => {
@@ -949,7 +1136,7 @@ export const ChromiumBrowser: React.FC<Props> = ({
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
           <button
-            onClick={onRefresh}
+            onClick={() => void triggerVtrRefresh(true)}
             className="p-1.5 rounded-md hover:bg-white/[0.06] text-zinc-400 hover:text-zinc-100 transition-colors"
             title="Reload state"
           >
@@ -1029,14 +1216,29 @@ export const ChromiumBrowser: React.FC<Props> = ({
             <Keyboard className="w-3.5 h-3.5" />
           </button>
 
+          <button
+            type="button"
+            onClick={() => void handleTakeScreenshot()}
+            disabled={capturingShot || showLoadingOverlay}
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 ${
+              shotDone
+                ? 'bg-zinc-100 text-zinc-950'
+                : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]'
+            }`}
+            title="Capture & download PNG screenshot (and copy to clipboard)"
+          >
+            {shotDone ? <Check className="w-3.5 h-3.5" /> : <Camera className={`w-3.5 h-3.5 ${capturingShot ? 'animate-pulse' : ''}`} />}
+            <span className="hidden lg:inline">{shotDone ? 'Saved' : 'Screenshot'}</span>
+          </button>
+
           {!hideDevTools && (
             <button
               onClick={() => {
                 const next = !showDevDrawer;
                 setShowDevDrawer(next);
-                if (next) onRefresh();
+                if (next) void triggerVtrRefresh(true);
               }}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 showDevDrawer
                   ? 'bg-zinc-100 text-zinc-950'
                   : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]'
@@ -1251,14 +1453,20 @@ export const ChromiumBrowser: React.FC<Props> = ({
                   Overview
                 </button>
                 <button
-                  onClick={() => setDevTab('dom')}
-                  className={`py-2 text-xs font-medium border-b-2 transition-colors ${
+                  onClick={() => {
+                    setDevTab('dom');
+                    void triggerVtrRefresh(true);
+                  }}
+                  className={`py-2 text-xs font-medium border-b-2 transition-colors flex items-center gap-1.5 ${
                     devTab === 'dom'
                       ? 'text-zinc-100 border-zinc-100'
                       : 'text-zinc-500 border-transparent hover:text-zinc-300'
                   }`}
                 >
-                  VTR ({realBrowserState?.elementCount || 0})
+                  <span>VTR ({realBrowserState?.elementCount || 0})</span>
+                  {isRefreshingVtr && (
+                    <RefreshCw className="w-3 h-3 text-zinc-400 animate-spin" />
+                  )}
                 </button>
                 <button
                   onClick={() => setDevTab('action')}
@@ -1272,12 +1480,40 @@ export const ChromiumBrowser: React.FC<Props> = ({
                 </button>
               </div>
 
-              <button
-                onClick={() => setShowDevDrawer(false)}
-                className="text-zinc-400 hover:text-white p-1 rounded hover:bg-white/[0.06] transition-colors"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void triggerVtrRefresh(true)}
+                  disabled={isRefreshingVtr}
+                  className="p-1 rounded hover:bg-white/[0.06] text-zinc-400 hover:text-white disabled:opacity-50 transition-colors"
+                  title="Refresh VTR snapshot now"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingVtr ? 'animate-spin text-zinc-100' : ''}`} />
+                </button>
+                {devTab === 'dom' && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyVtr()}
+                    disabled={!realBrowserState?.accessibilityTree}
+                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 ${
+                      copiedVtr
+                        ? 'bg-zinc-100 text-zinc-950 border-zinc-100'
+                        : 'bg-[#0a0a0b] text-zinc-300 hover:text-white border-white/[0.1] hover:bg-white/[0.06]'
+                    }`}
+                    title="Copy indented VTR hierarchy to clipboard"
+                  >
+                    {copiedVtr ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                    <span>{copiedVtr ? 'Copied' : 'Copy VTR'}</span>
+                  </button>
+                )}
+                <button
+                  onClick={() => setShowDevDrawer(false)}
+                  className="text-zinc-400 hover:text-white p-1 rounded hover:bg-white/[0.06] transition-colors"
+                  title="Close drawer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
 
             <div className="flex-1 overflow-auto p-4 text-xs">

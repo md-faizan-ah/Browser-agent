@@ -26,9 +26,8 @@ import {
 } from '../chromium/actions/pointerActions.ts';
 import { selectOption, type as typeAction } from '../chromium/actions/inputActions.ts';
 import {
-  findText as findTextAction,
+  readPage as readPageAction,
   scroll as scrollAction,
-  scrollToText as scrollToTextAction,
 } from '../chromium/actions/spatialAndMacroActions.ts';
 import { resolveChromiumExecutablePath } from '../chromium/runtimeUtils.ts';
 
@@ -265,9 +264,9 @@ test('executeBrowserAction routes aliases, fallbacks, and reports explicit failu
       calls.push({ method: 'scroll', args });
       return makeMockState(extra.scrollState || {});
     },
-    scrollToText: async (...args: any[]) => {
-      calls.push({ method: 'scrollToText', args });
-      return { success: true, message: 'scrolled to text', state: makeMockState() };
+    readPage: async (...args: any[]) => {
+      calls.push({ method: 'readPage', args });
+      return { success: true, changed: true, part: 1, totalParts: 1, isFinalPart: true, message: 'read page', state: makeMockState() };
     },
     navigate: async (...args: any[]) => {
       calls.push({ method: 'navigate', args });
@@ -584,7 +583,7 @@ test('clickUnsafe and clickVisualUnsafe activate targets covered by sibling scri
   }
 });
 
-test('Firefox extension contentScript executes click ([el-X], #L1, SVG), double_click, right_click, hover, type, select_option, drag_and_drop, scroll, and scroll_to_text', async () => {
+test('Firefox extension contentScript executes click ([el-X], #L1, SVG), double_click, right_click, hover, type, select_option, drag_and_drop, scroll, and read_page', async () => {
   const contentScriptSource = fs.readFileSync(path.resolve(process.cwd(), 'firefox-extension/contentScript.js'), 'utf8');
   const exe = resolveChromiumExecutablePath();
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'], ...(exe ? { executablePath: exe } : {}) });
@@ -712,12 +711,14 @@ test('Firefox extension contentScript executes click ([el-X], #L1, SVG), double_
     assert.equal(pageUpRes.lastScrollResult?.moved, true);
     assert.ok(pageUpRes.lastScrollResult?.deltaY < 0);
 
-    // scroll_to_text
-    const findTextRes: any = await page.evaluate(() =>
-      (window as any).__dispatchCs('scroll_to_text', { text: 'Bottom Target Heading' })
+    // read_page
+    const readPageRes: any = await page.evaluate(() =>
+      (window as any).__dispatchCs('read_page', { part: 1 })
     );
-    assert.equal(findTextRes.success, true);
-    assert.ok((await page.evaluate(() => window.scrollY)) > 400);
+    assert.equal(readPageRes.success, true);
+    assert.equal(readPageRes.part, 1);
+    assert.ok(readPageRes.totalParts >= 1);
+    assert.ok(String(readPageRes.message || '').includes('Bottom Target Heading'));
 
     const ffLog = await page.evaluate(() => (window as any).__ffLog);
     for (const expected of ['pointerdown', 'click', 'dblclick', 'contextmenu', 'mouseenter', 'drag-mouseup']) {
@@ -728,7 +729,7 @@ test('Firefox extension contentScript executes click ([el-X], #L1, SVG), double_
   }
 });
 
-test('Chromium findText performs multi-query DOM search with curly-quote normalization and heading fallbacks, and scrollToText falls back to headings', async () => {
+test('Chromium readPage splits long pages into clean ordered chunks, reads Shadow DOM, skips hidden/chrome text, and reports % down + final marker', async () => {
   const execPath = resolveChromiumExecutablePath();
   const browser = await chromium.launch({
     headless: true,
@@ -738,27 +739,33 @@ test('Chromium findText performs multi-query DOM search with curly-quote normali
   try {
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     const page = await context.newPage();
+    const filler = Array.from(
+      { length: 28 },
+      (_, i) => `<p>Paragraph block ${i + 1}: informative body content explaining specifications, usage, maintenance, and warranty terms in detail.</p>`
+    ).join('\n');
     await page.setContent(`
       <!doctype html>
       <html>
-        <head><title>Long Product Page</title></head>
+        <head><title>Long Page</title></head>
         <body>
-          <h1>Mechanical Keyboard Pro</h1>
-          <p>Compact 75% wireless keyboard with hot-swappable switches and USB-C.</p>
-          <div style="height: 1600px;"></div>
-          <section>
-            <h2>What’s in the box</h2>
-            <p>Keyboard, 2.4G dongle, USB-C cable, keycap puller, and quick start guide.</p>
-          </section>
-          <div style="height: 1400px;"></div>
-          <section>
-            <h2>Warranty &amp; Returns</h2>
-            <p>30-day free return policy and 1-year limited manufacturer warranty.</p>
-          </section>
-          <script>const decoy = "secret_script_only_token";</script>
-          <span aria-hidden="true">hidden_aria_only_token</span>
-          <div style="display:none">hidden_display_only_token</div>
-          <div id="shadow-host"></div>
+          <header><nav><a>Global Top Menu Item</a></nav></header>
+          <main>
+            <h1>Main Document Heading</h1>
+            <p>Overview summary line with key specifications.</p>
+            <section>
+              <h2>Middle Section Heading</h2>
+              ${filler}
+            </section>
+            <section>
+              <h2>Warranty &amp; Returns</h2>
+              <p>30-day free return policy and 1-year limited manufacturer warranty.</p>
+            </section>
+            <script>const decoy = "secret_script_only_token";</script>
+            <span aria-hidden="true">hidden_aria_only_token</span>
+            <div style="display:none">hidden_display_only_token</div>
+            <div id="shadow-host"></div>
+          </main>
+          <footer><p>Bottom Legal Footer</p></footer>
           <script>
             const host = document.getElementById('shadow-host');
             const root = host.attachShadow({ mode: 'open' });
@@ -772,76 +779,22 @@ test('Chromium findText performs multi-query DOM search with curly-quote normali
 
     const runtime = createPlaywrightRuntime(page);
 
-    // 1. Multi-query search with curly apostrophe + Shadow DOM match
-    const multi = await findTextAction(runtime, "What's in the box|warranty", { skipScreenshot: true });
-    assert.equal(multi.success, true);
-    assert.equal(multi.changed, true);
-    assert.ok(multi.matchCount >= 2, `Expected >=2 matches, got ${multi.matchCount}: ${multi.message}`);
-    assert.ok(multi.message.includes('in the box'), multi.message);
-    assert.ok(multi.message.includes('warranty'), multi.message);
-    assert.ok(multi.message.includes('Shadow DOM note') || multi.message.includes('1-year limited manufacturer warranty'), multi.message);
-    assert.ok(multi.matches.some((m) => m.position.includes('% down')));
+    const p1 = await readPageAction(runtime, 1, { skipScreenshot: true, maxChunkChars: 2200 });
+    assert.equal(p1.success, true);
+    assert.equal(p1.part, 1);
+    assert.ok(p1.totalParts >= 2, `Expected >=2 chunks, got ${p1.totalParts}`);
+    assert.equal(p1.isFinalPart, false);
+    assert.match(p1.message, /~\d+%-\d+% down/);
+    assert.ok(p1.text.includes('## Main Document Heading'));
+    assert.doesNotMatch(p1.text, /Global Top Menu Item|Bottom Legal Footer|secret_script_only_token|hidden_aria_only_token|hidden_display_only_token/);
 
-    // 2. Hidden / script / aria-hidden text is ignored and 0 matches returns page headings
-    const miss = await findTextAction(runtime, 'secret_script_only_token|hidden_aria_only_token|hidden_display_only_token', {
-      skipScreenshot: true,
-    });
-    assert.equal(miss.success, true);
-    assert.equal(miss.changed, false);
-    assert.equal(miss.matchCount, 0);
-    assert.ok(miss.headings.some((h) => h.includes('Mechanical Keyboard Pro')));
-    assert.ok(miss.message.includes('Available page headings:'));
-
-    // 3. scrollToText matches curly apostrophe text and scrolls down
-    const scrolled = await scrollToTextAction(runtime, "What's in the box", { skipScreenshot: true });
-    assert.equal(scrolled.success, true);
-    assert.equal(scrolled.moved, true);
-    assert.ok((await page.evaluate(() => window.scrollY)) > 500);
-
-    // 4. scrollToText miss returns heading fallback pointing to find_text
-    const scrollMiss = await scrollToTextAction(runtime, 'Totally Absent Section XYZ', { skipScreenshot: true });
-    assert.equal(scrollMiss.success, false);
-    assert.equal(scrollMiss.moved, false);
-    assert.ok(scrollMiss.message.includes('find_text'), scrollMiss.message);
-    assert.ok(scrollMiss.message.includes('Warranty & Returns'), scrollMiss.message);
-
-    // 5. Real-world Amazon noise regression: dedupe repeated carousel ads, prefer whole-word "Red Switch" over "Redragon",
-    // scan img[alt] swatches, report zero-match terms, support 10 terms + skipped notice, and include % down on in-view hits
-    await page.setContent(`
-      <!doctype html>
-      <html>
-        <body>
-          <header><nav><a>Returns &amp; Orders</a></nav></header>
-          <main>
-            <a href="#">Visit the Redragon Store</a>
-            <div role="radio" aria-checked="true"><img alt="Gemini Eclipse" width="40" height="40" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" /></div>
-            <div><span>Red Switch</span></div>
-            <div style="height: 2000px;"></div>
-            <section id="sp_detail_carousel">
-              <div class="carousel"><a>product: Merdia 104 Keys Mechanical Keyboard | Brown Switch</a></div>
-              <div class="carousel"><a>product: Merdia 104 Keys Mechanical Keyboard | Brown Switch</a></div>
-              <div class="carousel"><a>Merdia 104 Keys Mechanical Keyboard | Brown Switch</a></div>
-            </section>
-          </main>
-        </body>
-      </html>
-    `);
-
-    const noiseRes = await findTextAction(
-      runtime,
-      'red|gemini|brown|t1|t2|t3|t4|t5|t6|t7|t8_skipped',
-      { skipScreenshot: true }
-    );
-    assert.equal(noiseRes.success, true);
-    const merdiaHits = noiseRes.matches.filter((m) => m.matchedText.toLowerCase().includes('merdia'));
-    assert.equal(merdiaHits.length, 1, `Expected duplicate carousel ads deduped to 1, got ${merdiaHits.length}: ${noiseRes.message}`);
-    assert.ok(noiseRes.matches.some((m) => m.matchedText === 'Gemini Eclipse'), `Expected img[alt] swatch match in: ${noiseRes.message}`);
-    const redMatches = noiseRes.matches.filter((m) => m.query === 'red');
-    assert.equal(redMatches[0]?.matchedText, 'Red Switch', `Expected whole-word "Red Switch" ranked first, got: ${JSON.stringify(redMatches)}`);
-    assert.ok(redMatches[0]?.position.includes('% down'), `Expected % down in position label, got: ${redMatches[0]?.position}`);
-    assert.ok(noiseRes.message.includes('No matches for:'), noiseRes.message);
-    assert.ok(noiseRes.message.includes('"t7"'), noiseRes.message);
-    assert.ok(noiseRes.message.includes('skipped: t8_skipped'), noiseRes.message);
+    const last = await readPageAction(runtime, p1.totalParts, { skipScreenshot: true, maxChunkChars: 2200 });
+    assert.equal(last.success, true);
+    assert.equal(last.part, p1.totalParts);
+    assert.equal(last.isFinalPart, true);
+    assert.ok(last.text.includes('Warranty & Returns'), last.text);
+    assert.ok(last.text.includes('Shadow DOM note: extra warranty coverage available.'), last.text);
+    assert.ok(last.message.includes('END OF PAGE'), last.message);
   } finally {
     await browser.close();
   }

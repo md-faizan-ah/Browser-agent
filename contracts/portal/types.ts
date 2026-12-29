@@ -5,6 +5,7 @@ import type {
   BrowserAction,
   BrowserTab,
   ChatMessage,
+  DirectorState,
   ModelInputInspector,
   RealBrowserStateResponse,
   StreamingTurnState,
@@ -55,6 +56,9 @@ export interface PublicAgentRunSnapshot {
   taskStatus: TaskStatus;
   isProcessing: boolean;
   isPlanning?: boolean;
+  directorEnabled?: boolean;
+  isDirecting?: boolean;
+  directorState?: DirectorState | null;
   target: RunTarget;
   messages: ChatMessage[];
   activeTask: AgentTask | null;
@@ -95,6 +99,7 @@ export type AgentWsCommandAction =
   | 'resume'
   | 'stop'
   | 'reset'
+  | 'set_director_mode'
   | 'get_snapshot';
 
 export type AgentWsClientCommand =
@@ -119,6 +124,13 @@ export type AgentWsClientCommand =
       active_task?: AgentTask | null;
       agent_memory?: AgentMemory | null;
       maxSteps?: number;
+      directorEnabled?: boolean;
+    }
+  | {
+      type: 'set_director_mode';
+      requestId?: string;
+      runId?: string;
+      enabled: boolean;
     }
   | {
       type: 'pause' | 'stop' | 'reset';

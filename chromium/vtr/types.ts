@@ -1,11 +1,12 @@
 import type { Frame } from 'patchright';
-import type { UiProfile } from '../../src/types/browser.ts';
+import type { SearchCatalogItem, UiProfile } from '../../src/types/browser.ts';
 import type { UiClassifierSignals } from '../uiClassifier.ts';
 import type { FocusedElementInfo, RealBrowserState, ScrollablePaneInfo } from '../types.ts';
 
 export interface VtrRenderResult {
   title: string;
   accessibilityTree: string;
+  searchCatalog?: SearchCatalogItem[];
   elementCount: number;
   offscreenElements: {
     aboveCount: number;
@@ -156,6 +157,14 @@ export interface VtrFrameEvalResult {
   hasWorkspaceCanvas: boolean;
   uiSignals: UiClassifierSignals;
   collectedHrefs: string[];
+  rawSearchCatalog?: Array<{
+    title: string;
+    price?: string;
+    rating?: string;
+    sponsored?: boolean;
+    url: string;
+    rawHref?: string;
+  }>;
   visibleIframeCount: number;
   focusedElement: FocusedElementInfo | null;
   quickDomSig: string;

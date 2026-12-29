@@ -3,8 +3,8 @@ export const AGENT_MEMORY_LIMITS = {
   MAX_ENTRIES: 50,
   MAX_FAILED_ROUTE_CHARS: 120,
   MAX_FAILED_REASON_CHARS: 180,
-  MAX_ENTRY_CHARS: 500,
-  MAX_TOTAL_CHARS: 8000, // ~2,000 tokens generous persistent RAM (only consumes what is saved)
+  MAX_ENTRY_CHARS: 900,
+  MAX_TOTAL_CHARS: 12000, // ~3,000 tokens generous persistent RAM (only consumes what is saved)
 } as const;
 
 export interface AgentMemoryEntry {

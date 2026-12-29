@@ -547,10 +547,11 @@ export function runBrowserVtrRender({
     const nInModal =
       cur.inModal ||
       inlineFieldPopupSet.has(el) ||
-      tag === 'DIALOG' ||
-      roleAttr === 'dialog' ||
+      (tag === 'DIALOG' && el.hasAttribute('open')) ||
       roleAttr === 'alertdialog' ||
-      el.getAttribute('aria-modal') === 'true';
+      el.getAttribute('aria-modal') === 'true' ||
+      el === activeModalEl ||
+      (roleAttr === 'dialog' && floatingPortalSet.has(el));
 
     if (cs.position === 'fixed') {
       nT = 0;
@@ -1323,13 +1324,30 @@ export function runBrowserVtrRender({
           if (mr.bottom > nT + 2 && mr.top < nB - 2 && entries.length < MAX_FRAME_ENTRIES) {
             const mName = fn.sanitize(el.getAttribute('aria-label') || fn.getLabelledByText(el), 80);
             const mRole = roleAttr === 'alertdialog' ? 'alertdialog' : 'dialog';
-            entries.push({
-              kind: 'line',
-              text: `${mRole}${mName ? ` "${mName}"` : ''} [modal]`,
-              depth: cur.depth,
-            });
-            nextDepth = Math.min(6, cur.depth + 1);
-            nextGroupStack = [];
+            const isTrueModal =
+              (el === activeModalEl && isBlockingModal) ||
+              el.getAttribute('aria-modal') === 'true' ||
+              (tag === 'DIALOG' && el.hasAttribute('open')) ||
+              roleAttr === 'alertdialog';
+            const isFloatingDialog = floatingPortalSet.has(el);
+            if (isTrueModal) {
+              entries.push({
+                kind: 'line',
+                text: `${mRole}${mName ? ` "${mName}"` : ''} [modal]`,
+                depth: cur.depth,
+              });
+              nextDepth = Math.min(6, cur.depth + 1);
+              nextGroupStack = [];
+            } else if (mName || isFloatingDialog) {
+              entries.push({
+                kind: 'line',
+                text: `${mRole}${mName ? ` "${mName}"` : ''}`,
+                depth: cur.depth,
+                keepGroupAlive: true,
+                ...(nextGroupStack.length > 0 ? { groupStack: nextGroupStack } : {}),
+              });
+              nextDepth = Math.min(6, cur.depth + 1);
+            }
           }
         } else if (isHeading) {
           const hr = rectCache || (rectCache = el.getBoundingClientRect());
@@ -2023,6 +2041,33 @@ export function runBrowserVtrRender({
     }
   }
 
+  // Pass 2: paint-visibility gap check (catches visible painted prices & hidden-select dropdowns missed by Pass 1)
+  if (typeof fn.runPaintGapPass === 'function' && body) {
+    const gapRes = fn.runPaintGapPass({
+      entries,
+      refMap,
+      refSeq,
+      emittedInteractive,
+      maxViewportEls: MAX_VIEWPORT_ELS,
+      maxFrameEntries: MAX_FRAME_ENTRIES,
+      body,
+      activeModalEl,
+      isBlockingModal,
+      docVw,
+      docVh,
+      vw,
+      vh,
+      fOffX,
+      fOffY,
+      isMain,
+      includeProse,
+    });
+    if (gapRes) {
+      refSeq = gapRes.refSeq;
+      emittedInteractive = gapRes.emittedInteractive;
+    }
+  }
+
   // Order same-row horizontal sibling controls strictly left-to-right (fixes Notion flexbox/cell DOM inversion)
   let iSort = 0;
   while (iSort < entries.length) {
@@ -2091,6 +2136,177 @@ export function runBrowserVtrRender({
       delete ent.groupStack;
     }
   }
+  // Full-page Search/Listing Catalog Digest (eliminates multi-step blind scrolling on listing pages)
+  const rawSearchCatalog: Array<{
+    title: string;
+    price?: string;
+    rating?: string;
+    sponsored?: boolean;
+    url: string;
+    rawHref?: string;
+  }> = [];
+  if (isMain && !isBlockingModal) {
+    const locHref = String(window.location?.href || '');
+    const isProductDetailPage = /\/(?:dp|gp\/product)\/[A-Z0-9]{10}(?:[/?#]|$)/i.test(locHref);
+    if (!isProductDetailPage) {
+      const amzCards = Array.from(
+        document.querySelectorAll('[data-component-type="s-search-result"][data-asin]')
+      ).filter((n) => /^[A-Z0-9]{10}$/i.test((n.getAttribute('data-asin') || '').trim()));
+      const looksLikeSearchPage =
+        amzCards.length >= 3 ||
+        /[/?](?:s\b|search|sch\b)|[?&](?:k|q|query|_nkw|search_query)=/i.test(locHref);
+
+      let cardEls: Element[] = amzCards;
+      if (cardEls.length < 3 && looksLikeSearchPage) {
+        const fallbackCandidates = Array.from(
+          document.querySelectorAll(
+            'li.s-item, [data-testid*="result" i], [data-testid*="product" i], article, [role="listitem"], div[class*="product-card" i], div[class*="search-result" i], li[class*="product" i]'
+          )
+        );
+        const filteredCards: Element[] = [];
+        for (let fi = 0; fi < fallbackCandidates.length && filteredCards.length < 40; fi++) {
+          const cand = fallbackCandidates[fi] as HTMLElement;
+          if (cand.closest('header, nav, footer, aside, [id*="carousel"], [class*="carousel" i]')) continue;
+          const cr = fn.getRect(cand);
+          if (cr.width < 120 || cr.height < 60 || cr.width > docVw * 0.94 || cr.height > 980) continue;
+          if (cand.querySelector('a[href]')) filteredCards.push(cand);
+        }
+        cardEls = filteredCards;
+      }
+
+      if (cardEls.length >= 3) {
+        const seenCatKeys = new Set<string>();
+        for (let ci = 0; ci < cardEls.length && rawSearchCatalog.length < 18; ci++) {
+          const card = cardEls[ci] as HTMLElement;
+          const ccs = fn.getCs(card);
+          if (!ccs || ccs.display === 'none' || ccs.visibility === 'hidden' || Number(ccs.opacity) <= 0) continue;
+
+          const cardAsin = (card.getAttribute('data-asin') || '').trim();
+          const hasAmzSponsoredAttr =
+            card.getAttribute('data-component-type') === 'sp-sponsored-result' ||
+            card.classList.contains('AdHolder') ||
+            Boolean(card.closest('[data-component-type="sp-sponsored-result"], .AdHolder'));
+          const spBadgeEl = card.querySelector(
+            '.puis-sponsored-label-text, .s-sponsored-label-text, [aria-label*="Sponsored" i], [data-cy*="sponsored" i]'
+          );
+          let isSponsored = Boolean(hasAmzSponsoredAttr || spBadgeEl);
+          if (!isSponsored) {
+            const spans = card.querySelectorAll('span, div, a');
+            for (let si = 0; si < spans.length && si < 24; si++) {
+              const sTxt = (spans[si].textContent || '').trim();
+              if (/^(?:sponsored|ad)$/i.test(sTxt)) {
+                isSponsored = true;
+                break;
+              }
+            }
+          }
+
+          let bestAnchor = card.querySelector(
+            'h2 a[href], h3 a[href], [data-cy="title-recipe"] a[href], a[href*="/dp/"], a[href*="/gp/product/"]'
+          ) as HTMLAnchorElement | null;
+          if (!bestAnchor) {
+            const anchors = card.querySelectorAll('a[href]');
+            let bestLen = 0;
+            for (let ai = 0; ai < anchors.length && ai < 16; ai++) {
+              const a = anchors[ai] as HTMLAnchorElement;
+              const ah = a.href || '';
+              if (!ah || !ah.startsWith('http') || /(?:#customerReviews|\/product-reviews\/|\/gp\/help\/|javascript:)/i.test(ah)) {
+                continue;
+              }
+              const at = fn.sanitize(a.textContent || '', 120);
+              if (at.length > bestLen && !/^\d[\d,.]*\s*(?:out of|ratings|reviews|stars)?$/i.test(at)) {
+                bestLen = at.length;
+                bestAnchor = a;
+              }
+            }
+          }
+
+          const rawHref = bestAnchor?.href || '';
+          let catUrl = rawHref;
+          if (cardAsin && /^[A-Z0-9]{10}$/i.test(cardAsin) && /amazon\./i.test(window.location.hostname || '')) {
+            catUrl = `${window.location.origin}/dp/${cardAsin.toUpperCase()}`;
+          }
+          if (!catUrl || !catUrl.startsWith('http')) continue;
+
+          const dedupKey =
+            cardAsin && /^[A-Z0-9]{10}$/i.test(cardAsin)
+              ? `asin:${cardAsin.toUpperCase()}`
+              : catUrl.split('#')[0];
+          if (seenCatKeys.has(dedupKey)) continue;
+
+          const headEl = card.querySelector('h2, h3, h4, [data-cy="title-recipe"] span, [role="heading"]') as HTMLElement | null;
+          let titleTxt = fn.sanitize(headEl?.textContent || bestAnchor?.textContent || '', 125);
+          if (!titleTxt || titleTxt.length < 6) {
+            titleTxt = fn.sanitize(card.getAttribute('aria-label') || '', 125);
+          }
+          if (!titleTxt || titleTxt.length < 6) continue;
+
+          let priceTxt = '';
+          const priceSelectors = [
+            '.a-price:not([data-a-strike="true"]) .a-offscreen',
+            '[data-a-color="price"] .a-offscreen',
+            '.a-price .a-offscreen',
+            '.s-item__price',
+            '[data-testid*="price" i]',
+            '[class*="price" i]',
+          ];
+          for (let pi = 0; pi < priceSelectors.length && !priceTxt; pi++) {
+            const pEls = card.querySelectorAll(priceSelectors[pi]);
+            for (let pj = 0; pj < pEls.length && pj < 6; pj++) {
+              const pEl = pEls[pj] as HTMLElement;
+              if (pEl.getAttribute('data-a-strike') === 'true' || pEl.closest('[data-a-strike="true"], .a-text-price')) continue;
+              const pMatch = (pEl.textContent || '').replace(/\s+/g, ' ').match(/[$£€₹]\s?\d[\d,]*(?:\.\d{2})?/);
+              if (pMatch) {
+                priceTxt = pMatch[0].replace(/\s+/g, '');
+                break;
+              }
+            }
+          }
+          if (!priceTxt) {
+            const cardPriceMatch = (card.textContent || '').replace(/\s+/g, ' ').match(/[$£€₹]\s?\d[\d,]*(?:\.\d{2})?/);
+            if (cardPriceMatch) priceTxt = cardPriceMatch[0].replace(/\s+/g, '');
+          }
+
+          let ratingTxt = '';
+          const starEl = card.querySelector('[aria-label*="out of 5" i], [aria-label*="stars" i], .a-icon-alt') as HTMLElement | null;
+          const starSource = (starEl?.getAttribute('aria-label') || starEl?.textContent || card.textContent || '').replace(/\s+/g, ' ');
+          const starMatch =
+            starSource.match(/\b(\d(?:\.\d)?)\s*out of\s*5(?:\s*stars?)?\b/i) ||
+            starSource.match(/\b(\d\.\d)\s*(?:★|stars?)\b/i);
+          if (starMatch) {
+            ratingTxt = `${starMatch[1]}★`;
+            const revEl = card.querySelector('a[href*="customerReviews"], [aria-label*="ratings" i], .s-underline-text') as HTMLElement | null;
+            const revSource = revEl ? (revEl.getAttribute('aria-label') || revEl.textContent || '') : '';
+            const revMatch = revSource.replace(/\s+/g, ' ').match(/\(?([\d,]{1,8}(?:\.\d+)?[kKmM]?)\)?/);
+            if (revMatch) {
+              ratingTxt += ` (${revMatch[1]})`;
+            }
+          }
+
+          if (!priceTxt && !ratingTxt && amzCards.length === 0) continue;
+
+          seenCatKeys.add(dedupKey);
+          if (catUrl.startsWith('http') && !seenCollectedHrefs.has(catUrl)) {
+            seenCollectedHrefs.add(catUrl);
+            collectedHrefs.push(catUrl);
+          }
+          if (rawHref && rawHref.startsWith('http') && !seenCollectedHrefs.has(rawHref)) {
+            seenCollectedHrefs.add(rawHref);
+            collectedHrefs.push(rawHref);
+          }
+          rawSearchCatalog.push({
+            title: titleTxt,
+            ...(priceTxt ? { price: priceTxt } : {}),
+            ...(ratingTxt ? { rating: ratingTxt } : {}),
+            ...(isSponsored ? { sponsored: true } : {}),
+            url: catUrl,
+            ...(rawHref && rawHref !== catUrl ? { rawHref } : {}),
+          });
+        }
+      }
+    }
+  }
+
   const extraHrefs: string[] = [];
   for (let hi = 0; hi < collectedHrefs.length; hi++) {
     const href = collectedHrefs[hi];
@@ -2139,6 +2355,7 @@ export function runBrowserVtrRender({
       filterControlHints,
     },
     collectedHrefs: extraHrefs,
+    ...(rawSearchCatalog.length >= 3 ? { rawSearchCatalog } : {}),
     visibleIframeCount,
     focusedElement,
     quickDomSig,

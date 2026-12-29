@@ -80,6 +80,7 @@ export interface LlmErrorDiagnostics {
   ttftMs?: number | null;
   chunksReceived?: number;
   promptChars?: number;
+  retryAfterMs?: number;
 }
 
 export class LlmDiagnosticError extends Error {

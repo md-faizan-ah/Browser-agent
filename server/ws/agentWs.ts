@@ -138,8 +138,21 @@ export function attachAgentWebSocket(
             activeTask: msg.active_task !== undefined ? msg.active_task : msg.activeTask,
             agentMemory: msg.agent_memory !== undefined ? msg.agent_memory : msg.agentMemory,
             maxSteps: typeof msg.maxSteps === 'number' ? msg.maxSteps : undefined,
+            directorEnabled:
+              typeof msg.directorEnabled === 'boolean' ? msg.directorEnabled : undefined,
           });
           sendAck('send_message', run);
+          return;
+        }
+
+        if (msg.type === 'set_director_mode') {
+          markActivity();
+          const targetRunId = resolveCommandRunId(msg.runId);
+          if (targetRunId !== activeRunId) {
+            subscribeToRun(targetRunId, manager.getRunSnapshot(targetRunId).seq);
+          }
+          const run = manager.setDirectorMode(targetRunId, Boolean(msg.enabled));
+          sendAck('set_director_mode', run);
           return;
         }
 

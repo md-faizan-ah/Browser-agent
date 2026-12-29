@@ -1,5 +1,6 @@
 import {
   coerceFiniteNumber,
+  formatPromptUrl,
   isGenericSearchHost,
   normalizeActionPayload,
   normalizeActionType,
@@ -16,8 +17,97 @@ import {
   type NormalizedAgentMemoryResult,
 } from './memory.ts';
 import { normalizePathKey } from './promptBuilder.ts';
-import { appendRecentActionKey, appendRecentUrl } from './gearShifter.ts';
-import { appendPastObservation } from './pastObservations.ts';
+import { appendRecentActionKey, appendRecentUrl, getUrlBounceLevel } from './gearShifter.ts';
+import {
+  appendPastObservation,
+  PAST_OBSERVATION_LIMITS,
+  toReadOnlyObservation,
+} from './pastObservations.ts';
+
+export function isCheckpointBounceUrl(rawUrl: string): boolean {
+  return /\/checkpoint\b|\/errors\/validateCaptcha|\/ap\/cvf\b|\/challenge-platform\b/i.test(String(rawUrl || ''));
+}
+
+export function isSearchResultsUrl(rawUrl: string): boolean {
+  const s = String(rawUrl || '').trim();
+  if (!s || !/^https?:\/\//i.test(s) || isCheckpointBounceUrl(s)) return false;
+  try {
+    const u = new URL(s);
+    const p = u.pathname.toLowerCase();
+    if (p === '/s' || p.startsWith('/s/') || p.includes('/search') || p.includes('/sch/')) {
+      return Boolean(u.search && u.search.length > 1);
+    }
+    return (
+      u.searchParams.has('k') ||
+      u.searchParams.has('q') ||
+      u.searchParams.has('query') ||
+      u.searchParams.has('_nkw')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function canonicalizeVisitedContentUrl(rawUrl: string): { key: string; canonicalUrl: string } | null {
+  const s = String(rawUrl || '').trim();
+  if (!s || !/^https?:\/\//i.test(s)) return null;
+  if (isCheckpointBounceUrl(s) || isSearchResultsUrl(s)) return null;
+  try {
+    const u = new URL(s);
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    if (isGenericSearchHost(host)) return null;
+    let pathname = u.pathname || '/';
+    if (pathname === '/' || pathname === '') return null;
+    if (/^\/(?:ap|gp\/sign-in|signin|login|auth|cart|gp\/cart)\b/i.test(pathname)) return null;
+
+    const dpMatch = pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})(?:[/?#]|$)/i);
+    if (dpMatch) {
+      const asin = dpMatch[1].toUpperCase();
+      return {
+        key: `${host}/dp/${asin}`,
+        canonicalUrl: `${u.origin}/dp/${asin}`,
+      };
+    }
+
+    pathname = pathname.replace(/\/ref=[^/]+$/i, '');
+    if (pathname.length > 1 && pathname.endsWith('/')) pathname = pathname.slice(0, -1);
+    return {
+      key: `${host}${pathname}`,
+      canonicalUrl: `${u.origin}${pathname}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function upsertVisitedUrlList(
+  prevList: Array<{ key: string; url: string; title?: string }>,
+  item: { key: string; canonicalUrl: string } | null,
+  title: string
+): Array<{ key: string; url: string; title?: string }> {
+  if (!item) return prevList;
+  const cleanTitle = String(title || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+  const idx = prevList.findIndex((entry) => entry.key === item.key);
+  if (idx >= 0) {
+    const existing = prevList[idx];
+    const nextTitle = existing.title || cleanTitle;
+    const updated = prevList.slice();
+    updated[idx] = {
+      key: item.key,
+      url: item.canonicalUrl,
+      ...(nextTitle ? { title: nextTitle } : {}),
+    };
+    return updated;
+  }
+  return [
+    ...prevList,
+    {
+      key: item.key,
+      url: item.canonicalUrl,
+      ...(cleanTitle ? { title: cleanTitle } : {}),
+    },
+  ].slice(-25);
+}
 
 const ACTIVE_BROWSER_ACTIONS = new Set([
   'click',
@@ -36,8 +126,7 @@ const ACTIVE_BROWSER_ACTIONS = new Set([
   'zoom_inspect',
   'run_macro',
   'scroll',
-  'find_text',
-  'scroll_to_text',
+  'read_page',
   'go_back',
   'open_tab',
   'navigate',
@@ -56,9 +145,9 @@ export function buildSemanticRepeatKey(action: any, preTree: string = ''): strin
     type === 'wait' ||
     type === 'finish' ||
     type === 'scroll' ||
-    type === 'scroll_to_text' ||
     type === 'request_screenshot' ||
-    type === 'zoom_inspect'
+    type === 'zoom_inspect' ||
+    type === 'drag_and_drop'
   ) {
     return undefined;
   }
@@ -68,11 +157,9 @@ export function buildSemanticRepeatKey(action: any, preTree: string = ''): strin
   if (type === 'navigate' || type === 'open_tab') {
     return `${type}:${String(action?.url || action?.target || '').trim().toLowerCase().slice(0, 90)}`;
   }
-  if (type === 'find_text') {
-    const q = Array.isArray(action?.queries)
-      ? action.queries.join('|')
-      : String(action?.text || action?.value || action?.target || '');
-    return `find_text:${q.trim().toLowerCase().replace(/\s+/g, ' ').slice(0, 60)}`;
+  if (type === 'read_page') {
+    const p = Math.max(1, Math.round(coerceFiniteNumber(action?.part ?? action?.chunk ?? action?.value ?? action?.text) ?? 1));
+    return `read_page:part=${p}`;
   }
   if (type === 'click_visual') {
     const labelPart = String(action?.text || action?.target || '').trim().toLowerCase().slice(0, 50);
@@ -529,16 +616,25 @@ export function buildBrainActionKey(action: any, preTree: string): string | unde
     return `type:focused:${String(action.value ?? action.text ?? '').slice(0, 24)}`;
   }
   if (type === 'drag_and_drop') {
+    const pathPts = Array.isArray(action.path) ? action.path : [];
+    const firstPt = pathPts.length > 0 && pathPts[0] && typeof pathPts[0].x === 'number' && typeof pathPts[0].y === 'number'
+      ? `${Math.round(pathPts[0].x)},${Math.round(pathPts[0].y)}`
+      : null;
+    const lastPt = pathPts.length > 0 && pathPts[pathPts.length - 1] && typeof pathPts[pathPts.length - 1].x === 'number' && typeof pathPts[pathPts.length - 1].y === 'number'
+      ? `${Math.round(pathPts[pathPts.length - 1].x)},${Math.round(pathPts[pathPts.length - 1].y)}`
+      : null;
     const fromPart =
       action.source ||
       (nFromX !== undefined && nFromY !== undefined
         ? `${Math.round(nFromX)},${Math.round(nFromY)}`
-        : 'path');
+        : firstPt || 'path');
     const toPart =
       targetClean ||
       (nx !== undefined && ny !== undefined
         ? `${Math.round(nx)},${Math.round(ny)}`
-        : `pts${Array.isArray(action.path) ? action.path.length : 0}`);
+        : lastPt
+          ? `pts${pathPts.length}:${lastPt}`
+          : `pts${pathPts.length}`);
     return `drag_and_drop:${fromPart}:${toPart}`;
   }
   if (type === 'scroll') {
@@ -549,14 +645,9 @@ export function buildBrainActionKey(action: any, preTree: string): string | unde
     const dir = String(action.direction || 'down').trim().toLowerCase() === 'up' ? 'up' : 'down';
     return `scroll:${dir}:${coordPart}`;
   }
-  if (type === 'find_text' && (action?.text || action?.value || targetClean || Array.isArray(action?.queries))) {
-    const q = Array.isArray(action?.queries)
-      ? action.queries.join('|')
-      : String(action?.text || action?.value || targetClean);
-    return `find_text:${q.toLowerCase().trim().slice(0, 45)}`;
-  }
-  if (type === 'scroll_to_text' && (action?.text || action?.value || targetClean)) {
-    return `scroll_to_text:${String(action.text || action.value || targetClean).toLowerCase().trim().slice(0, 35)}`;
+  if (type === 'read_page') {
+    const p = Math.max(1, Math.round(coerceFiniteNumber(action?.part ?? action?.chunk ?? action?.value ?? action?.text) ?? 1));
+    return `read_page:part=${p}`;
   }
   if (type === 'select_option' && targetClean) {
     return `select_option:${targetClean}:${String(action.value ?? action.text ?? '').toLowerCase().trim().slice(0, 30)}`;
@@ -637,7 +728,7 @@ export function updateTaskProgressAndCaptureFailedRoutes(input: {
   const urlMovedOrTabChanged = urlMovedBrain || tabSwitchedBrain;
   const nextSamePathTurns =
     !tabSwitchedBrain && postPathKeyBrain === currentPathKey ? prevSamePathTurns + 1 : 0;
-  const isScrollActionBrain = actionTypeFinal === 'scroll' || actionTypeFinal === 'scroll_to_text';
+  const isScrollActionBrain = actionTypeFinal === 'scroll';
   const scrollSucceededBrain =
     actionTypeFinal === 'scroll' &&
     !execOutcome.failed &&
@@ -645,31 +736,100 @@ export function updateTaskProgressAndCaptureFailedRoutes(input: {
   const postTreeBrain = execOutcome.updatedBrowserState?.accessibilityTree || '';
   const preTreeBrain = currentLiveState?.accessibilityTree || '';
   const scrollRevealedNewContent = postTreeBrain !== preTreeBrain;
-  const scrollToTextMoved =
-    actionTypeFinal === 'scroll_to_text' &&
-    !execOutcome.failed &&
-    Boolean(execOutcome.executionResult?.success) &&
-    execOutcome.executionResult?.moved !== false &&
-    scrollRevealedNewContent;
+  const pathChangedOnTurn = tabSwitchedBrain || postPathKeyBrain !== currentPathKey;
+  const preReadUrlKey = canonicalizeVisitedContentUrl(currentUrl)?.key || formatPromptUrl(currentUrl, 220);
+  const postReadUrlKey = canonicalizeVisitedContentUrl(postUrlBrain)?.key || formatPromptUrl(postUrlBrain, 220);
+  const prevReadPageMapRaw =
+    active_task?.read_page_by_url && typeof active_task.read_page_by_url === 'object'
+      ? (active_task.read_page_by_url as Record<string, { parts: number[]; total: number }>)
+      : {};
+  const nextReadPageByUrl: Record<string, { parts: number[]; total: number }> = {};
+  for (const [k, v] of Object.entries(prevReadPageMapRaw).slice(-12)) {
+    if (v && Array.isArray(v.parts)) {
+      nextReadPageByUrl[k] = {
+        parts: v.parts.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n >= 1),
+        total: Number(v.total || 0),
+      };
+    }
+  }
+  const prevReadPageEntry = nextReadPageByUrl[preReadUrlKey];
+  const prevReadPageParts: number[] =
+    prevReadPageEntry && Array.isArray(prevReadPageEntry.parts)
+      ? prevReadPageEntry.parts
+      : !pathChangedOnTurn && Array.isArray(active_task?.read_page_parts)
+        ? active_task.read_page_parts.map((n: any) => Number(n)).filter((n: number) => Number.isFinite(n) && n >= 1)
+        : [];
+  const prevReadPageTotal =
+    prevReadPageEntry && prevReadPageEntry.total > 0
+      ? prevReadPageEntry.total
+      : !pathChangedOnTurn && typeof active_task?.read_page_total === 'number'
+        ? active_task.read_page_total
+        : undefined;
+  const readPartNow =
+    actionTypeFinal === 'read_page'
+      ? Math.max(
+          1,
+          Math.round(
+            Number(
+              execOutcome.executionResult?.part ||
+                coerceFiniteNumber(decision.action?.part ?? decision.action?.chunk ?? decision.action?.value ?? decision.action?.text) ||
+                1
+            )
+          )
+        )
+      : 0;
+  const readTotalNow =
+    actionTypeFinal === 'read_page' && Number(execOutcome.executionResult?.totalParts || 0) >= 1
+      ? Number(execOutcome.executionResult.totalParts)
+      : prevReadPageTotal;
+  const revisitedReadPart = Boolean(readPartNow > 0 && prevReadPageParts.includes(readPartNow));
+  if (actionTypeFinal === 'read_page' && readPartNow > 0 && !execOutcome.failed) {
+    const mergedParts = prevReadPageParts.includes(readPartNow)
+      ? prevReadPageParts
+      : [...prevReadPageParts, readPartNow].sort((a, b) => a - b).slice(-10);
+    delete nextReadPageByUrl[preReadUrlKey];
+    nextReadPageByUrl[preReadUrlKey] = {
+      parts: mergedParts,
+      total: Number(readTotalNow || 0),
+    };
+    const mapKeys = Object.keys(nextReadPageByUrl);
+    while (mapKeys.length > 12) {
+      delete nextReadPageByUrl[mapKeys.shift()!];
+    }
+  }
+  const postReadEntry = nextReadPageByUrl[postReadUrlKey];
+  const nextReadPageParts = postReadEntry
+    ? postReadEntry.parts
+    : urlMovedOrTabChanged
+      ? []
+      : readPartNow > 0 && !execOutcome.failed && !prevReadPageParts.includes(readPartNow)
+        ? [...prevReadPageParts, readPartNow].sort((a, b) => a - b).slice(-10)
+        : prevReadPageParts;
+  const nextReadPageTotal = postReadEntry && postReadEntry.total > 0
+    ? postReadEntry.total
+    : urlMovedOrTabChanged
+      ? undefined
+      : readTotalNow;
+
   const nextConsecutiveScrolls =
-    (actionTypeFinal === 'scroll' || (actionTypeFinal === 'scroll_to_text' && !scrollToTextMoved)) &&
-    !urlMovedOrTabChanged
+    actionTypeFinal === 'scroll' && !urlMovedOrTabChanged
       ? prevConsecutiveScrolls + 1
       : 0;
   const meaningfulScrollProgress =
     scrollSucceededBrain && nextConsecutiveScrolls <= 3 && scrollRevealedNewContent;
-  const scrollToTextSucceeded = scrollToTextMoved && nextConsecutiveScrolls <= 3;
   const smartWaitChanged =
     actionTypeFinal === 'wait' &&
     !execOutcome.failed &&
     Boolean(execOutcome.executionResult?.changed);
-  const findTextFoundMatches =
-    actionTypeFinal === 'find_text' &&
+  const readPageAdvanced =
+    actionTypeFinal === 'read_page' &&
     !execOutcome.failed &&
-    (Number(execOutcome.executionResult?.matchCount || 0) > 0 || Boolean(execOutcome.executionResult?.changed));
+    !revisitedReadPart &&
+    Boolean(execOutcome.executionResult?.success !== false);
   const canvasOrActionChanged =
-    Boolean(execOutcome.executionResult?.changed || execOutcome.executionResult?.tooltipAppeared) ||
-    findTextFoundMatches ||
+    (actionTypeFinal !== 'read_page' &&
+      Boolean(execOutcome.executionResult?.changed || execOutcome.executionResult?.tooltipAppeared)) ||
+    readPageAdvanced ||
     (actionTypeFinal === 'zoom_inspect' && Boolean(execOutcome.executionResult?.zoomImageBase64)) ||
     (actionTypeFinal === 'copy_read' && Boolean(execOutcome.executionResult?.success));
   const dragSucceededWithEffect =
@@ -679,7 +839,6 @@ export function updateTaskProgressAndCaptureFailedRoutes(input: {
   const domUnchangedBrain =
     !urlMovedOrTabChanged &&
     !meaningfulScrollProgress &&
-    !scrollToTextSucceeded &&
     !dragSucceededWithEffect &&
     !canvasOrActionChanged &&
     postTreeBrain === preTreeBrain;
@@ -696,9 +855,7 @@ export function updateTaskProgressAndCaptureFailedRoutes(input: {
     !isScrollActionBrain &&
     Boolean(brainActionKey && active_task?.last_action_key === brainActionKey);
   const isNoOpWait = actionTypeFinal === 'wait' && !smartWaitChanged && domUnchangedBrain && !urlMovedOrTabChanged;
-  const isWastedScroll =
-    (actionTypeFinal === 'scroll' && !meaningfulScrollProgress) ||
-    (actionTypeFinal === 'scroll_to_text' && !scrollToTextSucceeded);
+  const isWastedScroll = actionTypeFinal === 'scroll' && !meaningfulScrollProgress;
   const receiptBlockedProgress =
     actionReceipt?.tag === 'REVERTED_OR_UNCHANGED' ||
     actionReceipt?.tag === 'NO_EFFECT' ||
@@ -708,7 +865,12 @@ export function updateTaskProgressAndCaptureFailedRoutes(input: {
   if (
     !urlMovedOrTabChanged &&
     brainActionKey &&
-    (actionHadEffectiveFailure || repeatedSameStagnantAction || repeatedSameNonScrollAction || isNoOpWait || isWastedScroll)
+    (actionHadEffectiveFailure ||
+      repeatedSameStagnantAction ||
+      repeatedSameNonScrollAction ||
+      revisitedReadPart ||
+      isNoOpWait ||
+      isWastedScroll)
   ) {
     if (!nextAttemptedBrain.includes(brainActionKey)) {
       nextAttemptedBrain.push(brainActionKey);
@@ -785,17 +947,51 @@ export function updateTaskProgressAndCaptureFailedRoutes(input: {
     }
   }
 
+  const prevVisitedUrls: Array<{ key: string; url: string; title?: string }> = Array.isArray(
+    active_task?.visited_urls
+  )
+    ? active_task.visited_urls.filter((v: any) => v && typeof v.key === 'string' && typeof v.url === 'string')
+    : [];
+  const preVisitedInfo = canonicalizeVisitedContentUrl(currentUrl);
+  const postVisitedInfo = canonicalizeVisitedContentUrl(postUrlBrain);
+  const postTitleBrain = String(execOutcome.updatedBrowserState?.title || '');
+
+  const reopenedVisitedUrl = Boolean(
+    urlMovedBrain &&
+      !tabSwitchedBrain &&
+      actionTypeFinal !== 'switch_tab' &&
+      postVisitedInfo &&
+      (!preVisitedInfo || postVisitedInfo.key !== preVisitedInfo.key) &&
+      prevVisitedUrls.some((v) => v.key === postVisitedInfo.key)
+  );
+  const landedOnCheckpointNow = urlMovedBrain && isCheckpointBounceUrl(postUrlBrain);
+  const nextCheckpointHits =
+    (Number(active_task?.checkpoint_hits_in_mission || 0)) + (landedOnCheckpointNow ? 1 : 0);
+
+  let nextVisitedUrls = upsertVisitedUrlList(prevVisitedUrls, preVisitedInfo, currentTitle);
+  nextVisitedUrls = upsertVisitedUrlList(nextVisitedUrls, postVisitedInfo, postTitleBrain);
+
+  const nextLastSearchUrl = isSearchResultsUrl(postUrlBrain)
+    ? postUrlBrain
+    : isSearchResultsUrl(currentUrl)
+      ? currentUrl
+      : active_task?.last_search_url;
+
+  const nextRecentUrls = appendRecentUrl(active_task?.recent_urls, postUrlBrain);
+  const urlBounceLevel = getUrlBounceLevel(nextRecentUrls);
+
   const madeMeaningfulProgress =
     !receiptBlockedProgress &&
+    !reopenedVisitedUrl &&
+    !(landedOnCheckpointNow && nextCheckpointHits >= 2) &&
     (urlMovedOrTabChanged ||
       meaningfulScrollProgress ||
-      scrollToTextSucceeded ||
-      findTextFoundMatches ||
+      readPageAdvanced ||
       smartWaitChanged ||
       dragSucceededWithEffect ||
       (actionTypeFinal !== 'wait' &&
         actionTypeFinal !== 'scroll' &&
-        actionTypeFinal !== 'scroll_to_text' &&
+        actionTypeFinal !== 'read_page' &&
         !execOutcome.failed &&
         !domUnchangedBrain));
   const nextStagnantCount = madeMeaningfulProgress ? 0 : prevStagnantCount + 1;
@@ -827,11 +1023,50 @@ export function updateTaskProgressAndCaptureFailedRoutes(input: {
     decision.task.last_path_key = postPathKeyBrain;
     decision.task.turns_on_same_path = nextSamePathTurns;
     decision.task.last_action_key = brainActionKey;
+    decision.task.visited_urls = nextVisitedUrls;
+    decision.task.last_search_url = nextLastSearchUrl;
+    decision.task.checkpoint_hits_in_mission = nextCheckpointHits;
+    decision.task.reopened_visited_url = reopenedVisitedUrl;
+    decision.task.url_bounce_level = urlBounceLevel;
+    decision.task.recent_urls = nextRecentUrls;
     decision.task.attempted_action_keys = nextAttemptedBrain;
     return;
   }
 
-  if (urlMovedOrTabChanged || !semanticKeyNow) {
+  const isMutatingConfirmedAction =
+    actionTypeFinal === 'click' ||
+    actionTypeFinal === 'click_visual' ||
+    actionTypeFinal === 'click_at' ||
+    actionTypeFinal === 'double_click' ||
+    actionTypeFinal === 'select_option' ||
+    actionTypeFinal === 'press_key';
+  const preTreeNorm = preTreeBrain.replace(/\[el-\d+\]/gi, '[el]');
+  const postTreeNorm = postTreeBrain.replace(/\[el-\d+\]/gi, '[el]');
+  const domActuallyChanged =
+    postTreeNorm !== preTreeNorm ||
+    Boolean(execOutcome.executionResult?.isCanvas && execOutcome.executionResult?.changed);
+  const postReadOnly = postTreeBrain ? toReadOnlyObservation(postTreeBrain) : '';
+  const prevObsTexts: string[] = Array.isArray(active_task?.recent_observations)
+    ? active_task.recent_observations
+        .filter((o: any) => o && typeof o.text === 'string' && (!o.url || o.url === postUrlBrain))
+        .map((o: any) => String(o.text))
+    : [];
+  const revertedToRecentState = Boolean(
+    postReadOnly &&
+      postReadOnly.length < PAST_OBSERVATION_LIMITS.MAX_CHARS_PER_ENTRY &&
+      prevObsTexts.includes(postReadOnly)
+  );
+  const confirmedDomAdvance = Boolean(
+    isMutatingConfirmedAction &&
+      actionReceipt?.tag === 'CONFIRMED_UPDATE' &&
+      !execOutcome.failed &&
+      !receiptBlockedProgress &&
+      !reopenedVisitedUrl &&
+      domActuallyChanged &&
+      !revertedToRecentState
+  );
+
+  if (urlMovedOrTabChanged || !semanticKeyNow || confirmedDomAdvance) {
     decision.task.consecutive_same_action_key = undefined;
     decision.task.consecutive_same_action_count = 0;
   } else if (active_task?.consecutive_same_action_key === semanticKeyNow) {
@@ -843,7 +1078,26 @@ export function updateTaskProgressAndCaptureFailedRoutes(input: {
     decision.task.consecutive_same_action_count = 1;
   }
 
-  decision.task.stagnant_count = nextStagnantCount;
+  const pathChangedBrain = postPathKeyBrain !== currentPathKey;
+  const recentHistoryKey = confirmedDomAdvance ? undefined : semanticKeyNow;
+  const nextRecentActionKeys = appendRecentActionKey(
+    active_task?.recent_action_keys,
+    recentHistoryKey,
+    tabSwitchedBrain || pathChangedBrain
+  );
+  // Catch A -> B -> A -> B ping-pong oscillation on the same page OR cross-URL ping-pong bouncing through checkpoint/product pages
+  const oscWindow = !urlMovedOrTabChanged ? nextRecentActionKeys.slice(-4) : [];
+  const samePageOscillation =
+    oscWindow.length === 4 &&
+    oscWindow[0] === oscWindow[2] &&
+    oscWindow[1] === oscWindow[3] &&
+    oscWindow[0] !== oscWindow[1];
+  const crossUrlPingPongStall =
+    urlBounceLevel === 'pingpong' && (isCheckpointBounceUrl(postUrlBrain) || reopenedVisitedUrl || nextCheckpointHits >= 2);
+  decision.task.stagnant_count =
+    samePageOscillation || crossUrlPingPongStall
+      ? Math.max(nextStagnantCount, 2)
+      : nextStagnantCount;
   decision.task.consecutive_scrolls = nextConsecutiveScrolls;
   decision.task.last_action_failed = actionHadEffectiveFailure;
   decision.task.last_action_error = actionHadEffectiveFailure
@@ -855,16 +1109,16 @@ export function updateTaskProgressAndCaptureFailedRoutes(input: {
   decision.task.last_path_key = postPathKeyBrain;
   decision.task.turns_on_same_path = nextSamePathTurns;
   decision.task.last_action_key = brainActionKey;
-  const pathChangedBrain = postPathKeyBrain !== currentPathKey;
-  decision.task.recent_action_keys = appendRecentActionKey(
-    active_task?.recent_action_keys,
-    semanticKeyNow,
-    tabSwitchedBrain || pathChangedBrain
-  );
-  decision.task.recent_urls = appendRecentUrl(
-    active_task?.recent_urls,
-    postUrlBrain
-  );
+  decision.task.recent_action_keys = nextRecentActionKeys;
+  decision.task.read_page_parts = nextReadPageParts;
+  decision.task.read_page_total = nextReadPageTotal;
+  decision.task.read_page_by_url = nextReadPageByUrl;
+  decision.task.visited_urls = nextVisitedUrls;
+  decision.task.last_search_url = nextLastSearchUrl;
+  decision.task.checkpoint_hits_in_mission = nextCheckpointHits;
+  decision.task.reopened_visited_url = reopenedVisitedUrl;
+  decision.task.url_bounce_level = urlBounceLevel;
+  decision.task.recent_urls = nextRecentUrls;
   decision.task.recent_observations = appendPastObservation(
     active_task?.recent_observations,
     {

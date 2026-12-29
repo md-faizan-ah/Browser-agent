@@ -80,6 +80,37 @@ test('URL provenance, action verification receipts, and agent memory bounds enfo
     true
   );
 
+  // URLs inside read_page / non-FAILED action_receipt (including BibTeX {url}) are trusted,
+  // while FAILED error receipts quoting an unverified URL must never self-whitelist it.
+  assert.equal(
+    validateNavigationUrlProvenance('https://arxiv.org/abs/2505.09388', {
+      history: [
+        {
+          role: 'agent',
+          action_receipt: {
+            tag: 'CONFIRMED_UPDATE',
+            summary: 'read_page(part=3/3): url={https://arxiv.org/abs/2505.09388},',
+          },
+        },
+      ],
+    }).allowed,
+    true
+  );
+  assert.equal(
+    validateNavigationUrlProvenance('https://arxiv.org/abs/9999.99999', {
+      history: [
+        {
+          role: 'agent',
+          action_receipt: {
+            tag: 'FAILED',
+            summary: 'Blocked unverified deep URL "https://arxiv.org/abs/9999.99999"',
+          },
+        },
+      ],
+    }).allowed,
+    false
+  );
+
   const preTree = '- [el-1] combobox "City" (value: "") [focused: true] @ (120, 200)';
   const popupTree = [
     '- [el-1] combobox "City" (value: "San") [expanded: true, focused: true] @ (120, 200)',
@@ -115,7 +146,7 @@ test('URL provenance, action verification receipts, and agent memory bounds enfo
     'REVERTED_OR_UNCHANGED'
   );
 
-  const oversizedNotes = Array.from({ length: 30 }, (_, i) => `Note ${i}: ${'x'.repeat(280)}`);
+  const oversizedNotes = Array.from({ length: 48 }, (_, i) => `Note ${i}: ${'x'.repeat(280)}`);
   const normalized = normalizeAndBoundAgentMemory({
     scratchpad: 'Line 1',
     working_notes: oversizedNotes,
@@ -219,6 +250,212 @@ test('Decision guardrails trip on 3rd identical action, preserve active clicks w
   assert.equal(t3.decision.task.repeat_breaker_tripped, true);
   const resumed = mkTurn('el-5', t3.decision.task, preTree, false);
   assert.equal(resumed.actionTypeFinal, 'click');
+
+  // Advancing repeated clicks with CONFIRMED_UPDATE to genuinely new DOM states (e.g., stepper "+" or sibling "add" buttons) do NOT trip the 3x pause breaker
+  let stepperTask: any = null;
+  const stepperTrees = [
+    '- [el-10] button "add" @ (400, 200)\n- text "Count: 0"',
+    '- [el-10] button "add" @ (400, 200)\n- text "Count: 1"',
+    '- [el-10] button "add" @ (400, 200)\n- text "Count: 2"',
+    '- [el-10] button "add" @ (400, 200)\n- text "Count: 3"',
+    '- [el-10] button "add" @ (400, 200)\n- text "Count: 4"',
+  ];
+  for (let i = 0; i < 4; i++) {
+    const stTurn = normalizeAgentDecision({
+      llmResult: {
+        parsed: {
+          action: { type: 'click', target: 'el-10', summary: `Increment count to ${i + 1}` },
+          agent_memory: {},
+          should_call_myself: true,
+          task_status: 'processing',
+        },
+      },
+      active_task: stepperTask,
+      agent_memory: null,
+      incomingMemoryState: normalizeAndBoundAgentMemory(null),
+      visionAvailable: false,
+      hasScreenshot: false,
+      myself: i > 0,
+      preAccessibilityTree: stepperTrees[i],
+      currentUrl: 'https://booking.example.com/',
+    });
+    assert.equal(stTurn.actionTypeFinal, 'click');
+    assert.equal(stTurn.decision.task_status, 'processing');
+    assert.equal(stTurn.decision.task.repeat_breaker_tripped, false);
+    updateTaskProgressAndCaptureFailedRoutes({
+      decision: stTurn.decision,
+      active_task: stepperTask,
+      actionTypeFinal: stTurn.actionTypeFinal,
+      actionReceipt: { tag: 'CONFIRMED_UPDATE', targetLabel: 'button "add"', summary: 'DOM updated' },
+      execOutcome: {
+        executionResult: { success: true, changed: true },
+        updatedBrowserState: {
+          url: 'https://booking.example.com/',
+          activeTabId: 'tab-1',
+          accessibilityTree: stepperTrees[i + 1],
+        },
+        failed: false,
+      },
+      currentLiveState: {
+        url: 'https://booking.example.com/',
+        activeTabId: 'tab-1',
+        accessibilityTree: stepperTrees[i],
+      },
+      currentUrl: 'https://booking.example.com/',
+      currentTitle: 'Booking',
+      activeTabId: 'tab-1',
+      currentPathKey: 'https://booking.example.com/',
+      aboveCount: 0,
+      belowCount: 0,
+      visionAvailable: false,
+      prevSamePathTurns: i,
+      prevStagnantCount: 0,
+      prevConsecutiveScrolls: 0,
+      prevSingleGridTypes: 0,
+      prevCopyReads: 0,
+    });
+    assert.equal(stTurn.decision.task.consecutive_same_action_count, 0);
+    stepperTask = stTurn.decision.task;
+  }
+
+  // Open/close toggle loops that revert to a recently observed DOM state STILL accumulate repeat count and trip the breaker
+  const closedTree = '- [el-12] button "Options" @ (200, 100)\n- text "Panel: closed"';
+  const openTree = '- [el-12] button "Options" @ (200, 100)\n- text "Panel: open"';
+  let toggleTask: any = null;
+  for (let i = 0; i < 3; i++) {
+    const pre = i % 2 === 0 ? closedTree : openTree;
+    const post = i % 2 === 0 ? openTree : closedTree;
+    const togTurn = normalizeAgentDecision({
+      llmResult: {
+        parsed: {
+          action: { type: 'click', target: 'el-12', summary: 'Toggle options' },
+          agent_memory: {},
+          should_call_myself: true,
+          task_status: 'processing',
+        },
+      },
+      active_task: toggleTask,
+      agent_memory: null,
+      incomingMemoryState: normalizeAndBoundAgentMemory(null),
+      visionAvailable: false,
+      hasScreenshot: false,
+      myself: i > 0,
+      preAccessibilityTree: pre,
+      currentUrl: 'https://toggle.example.com/',
+    });
+    updateTaskProgressAndCaptureFailedRoutes({
+      decision: togTurn.decision,
+      active_task: toggleTask,
+      actionTypeFinal: togTurn.actionTypeFinal,
+      actionReceipt: { tag: 'CONFIRMED_UPDATE', targetLabel: 'button "Options"', summary: 'DOM updated' },
+      execOutcome: {
+        executionResult: { success: true, changed: true },
+        updatedBrowserState: {
+          url: 'https://toggle.example.com/',
+          activeTabId: 'tab-1',
+          accessibilityTree: post,
+        },
+        failed: false,
+      },
+      currentLiveState: {
+        url: 'https://toggle.example.com/',
+        activeTabId: 'tab-1',
+        accessibilityTree: pre,
+      },
+      currentUrl: 'https://toggle.example.com/',
+      currentTitle: 'Toggle',
+      activeTabId: 'tab-1',
+      currentPathKey: 'https://toggle.example.com/',
+      aboveCount: 0,
+      belowCount: 0,
+      visionAvailable: false,
+      prevSamePathTurns: i,
+      prevStagnantCount: 0,
+      prevConsecutiveScrolls: 0,
+      prevSingleGridTypes: 0,
+      prevCopyReads: 0,
+    });
+    toggleTask = togTurn.decision.task;
+  }
+  assert.equal(toggleTask.consecutive_same_action_count, 2);
+  const toggleBlocked = normalizeAgentDecision({
+    llmResult: {
+      parsed: {
+        action: { type: 'click', target: 'el-12', summary: 'Toggle options' },
+        agent_memory: {},
+        should_call_myself: true,
+        task_status: 'processing',
+      },
+    },
+    active_task: toggleTask,
+    agent_memory: null,
+    incomingMemoryState: normalizeAndBoundAgentMemory(null),
+    visionAvailable: false,
+    hasScreenshot: false,
+    myself: true,
+    preAccessibilityTree: openTree,
+    currentUrl: 'https://toggle.example.com/',
+  });
+  assert.equal(toggleBlocked.actionTypeFinal, 'wait');
+  assert.equal(toggleBlocked.decision.task.repeat_breaker_tripped, true);
+
+  // Consecutive drag_and_drop strokes (e.g., drawing multiple strokes on <canvas>) never trip the repeat pause breaker
+  let dragTask: any = null;
+  for (let s = 0; s < 4; s++) {
+    const dragTurn = normalizeAgentDecision({
+      llmResult: {
+        parsed: {
+          action: {
+            type: 'drag_and_drop',
+            from_x: 300 + s * 10,
+            from_y: 250,
+            x: 350 + s * 10,
+            y: 380,
+            summary: `Draw stroke ${s + 1}`,
+          },
+          agent_memory: {},
+          should_call_myself: true,
+          task_status: 'processing',
+        },
+      },
+      active_task: dragTask,
+      agent_memory: null,
+      incomingMemoryState: normalizeAndBoundAgentMemory(null),
+      visionAvailable: false,
+      hasScreenshot: false,
+      myself: true,
+      preAccessibilityTree: preTree,
+      currentUrl: 'https://canvas.example.com/draw',
+    });
+    assert.equal(dragTurn.actionTypeFinal, 'drag_and_drop');
+    assert.equal(dragTurn.decision.task_status, 'processing');
+    assert.equal(dragTurn.decision.task.repeat_breaker_tripped, false);
+    updateTaskProgressAndCaptureFailedRoutes({
+      decision: dragTurn.decision,
+      active_task: dragTask,
+      actionTypeFinal: dragTurn.actionTypeFinal,
+      execOutcome: {
+        executionResult: { success: true, changed: true, canvasDiffRatio: 0.02 },
+        updatedBrowserState: { url: 'https://canvas.example.com/draw', activeTabId: 'tab-1', accessibilityTree: preTree },
+        failed: false,
+      },
+      currentLiveState: { url: 'https://canvas.example.com/draw', activeTabId: 'tab-1', accessibilityTree: preTree },
+      currentUrl: 'https://canvas.example.com/draw',
+      currentTitle: 'Canvas',
+      activeTabId: 'tab-1',
+      currentPathKey: 'https://canvas.example.com/draw',
+      aboveCount: 0,
+      belowCount: 0,
+      visionAvailable: false,
+      prevSamePathTurns: s,
+      prevStagnantCount: 0,
+      prevConsecutiveScrolls: 0,
+      prevSingleGridTypes: 0,
+      prevCopyReads: 0,
+    });
+    assert.equal(dragTurn.decision.task.consecutive_same_action_count, 0);
+    dragTask = dragTurn.decision.task;
+  }
 
   // Role & region forwarding + finish/pause-wait skipping getState
   const calls: Array<{ fn: string; args: any[] }> = [];
@@ -621,7 +858,52 @@ test('Slim JSON output requires only action (with summary), agent_memory, should
   assert.deepEqual(histObj.agent_memory, { add_info: ['Origin input focused'] });
   assert.equal(histObj.visual_summary, '');
   assert.equal(histObj.agent_text, '');
-  assert.equal(histObj.outcome, '[CONFIRMED_UPDATE] Origin focused');
+  assert.equal(histObj.outcome, undefined);
+  assert.equal(ctx.llmMessages[1].role, 'user');
+  assert.equal(ctx.llmMessages[1].text, '[Result] [CONFIRMED_UPDATE] Origin focused');
+
+  // Giant read_page receipts in older history are compacted to their 1-line header
+  const rpCtx = await buildAgentTurnContext({
+    history: [
+      {
+        role: 'agent',
+        action: { type: 'read_page', part: 1, summary: 'Read part 1' },
+        agent_memory_delta: {},
+        visual_summary: '',
+        agent_text: '',
+        action_receipt: {
+          tag: 'CONFIRMED_UPDATE',
+          summary: `read_page(part=1/3, ~2%-33% down, 12000 total chars):\n${'Very long page content line.\n'.repeat(120)}`,
+        },
+        task_status: 'processing',
+        should_call_myself: true,
+      },
+    ],
+    currentLiveState: {
+      url: 'https://example.com/item/1',
+      title: 'Item',
+      activeTabId: 'tab-1',
+      tabs: [{ id: 'tab-1', title: 'Item', url: 'https://example.com/item/1' }],
+      accessibilityTree: '- [el-1] button "Buy"',
+    },
+    isChromium: true,
+    visionAvailable: false,
+    customThoughtEnabled: false,
+    myself: true,
+    timestamp: new Date().toISOString(),
+    user_prompt: '',
+    active_task: {
+      ...existingTask,
+      read_page_by_url: {
+        'example.com/item/1': { parts: [1], total: 3 },
+      },
+    },
+    agent_memory: null,
+  });
+  assert.equal(rpCtx.llmMessages[1].text, '[Result] [CONFIRMED_UPDATE] read_page(part=1/3, ~2%-33% down, 12000 total chars):');
+  assert.ok(!rpCtx.llmMessages[1].text.includes('Very long page content line'));
+  assert.ok(rpCtx.currentTurnPrompt.includes('[ALREADY READ ON THIS PAGE — DO NOT RE-READ]'));
+  assert.ok(rpCtx.currentTurnPrompt.includes('1 of 3'));
 });
 
 test('Planner (Beta) is unplugged by default: no planner calls, no stale paused plan carryover, clean prompt/schema', async () => {
@@ -1089,7 +1371,7 @@ test('Adaptive 3-gear shifter uses strict failure-only escalation, zero hold car
   assert.ok(!taskBlock.includes('finish_verified'));
   assert.ok(!taskBlock.includes('recent_urls'));
 
-  // 8b. Navigating to a new pathname clears stale recent_action_keys, and successful scroll_to_text resets consecutive_scrolls
+  // 8b. Navigating to a new pathname clears stale recent_action_keys, and unread read_page resets consecutive_scrolls
   const navDecision: any = {
     action: { type: 'press_key', key: 'Enter', summary: 'Submit CAPTCHA' },
     task: { title: 'Find keyboard', summary: 'Search Amazon', approach: '', status: 'processing' },
@@ -1130,7 +1412,7 @@ test('Adaptive 3-gear shifter uses strict failure-only escalation, zero hold car
   assert.deepEqual(navDecision.task.recent_action_keys, ['press_key:enter:focused']);
 
   const jumpDecision: any = {
-    action: { type: 'scroll_to_text', text: 'Product information', summary: 'Jump to specs' },
+    action: { type: 'read_page', part: 1, summary: 'Read page part 1' },
     task: { title: 'Find keyboard', summary: 'Check specs', approach: '', status: 'processing' },
     task_status: 'processing',
     agent_memory: { entries: [], next_id: 1, failed_routes: [] },
@@ -1138,9 +1420,9 @@ test('Adaptive 3-gear shifter uses strict failure-only escalation, zero hold car
   updateTaskProgressAndCaptureFailedRoutes({
     decision: jumpDecision,
     active_task: { consecutive_scrolls: 2 },
-    actionTypeFinal: 'scroll_to_text',
+    actionTypeFinal: 'read_page',
     execOutcome: {
-      executionResult: { success: true, changed: true, moved: true },
+      executionResult: { success: true, changed: true, part: 1, totalParts: 2, isFinalPart: false },
       updatedBrowserState: {
         url: 'https://www.amazon.com/dp/B0H8N5J85Q',
         title: 'SOPPY Keyboard',
@@ -1432,15 +1714,15 @@ test('Pivot guidance and progress banners prioritize changing method on-page bef
       agent_memory: null,
     });
 
-  // 2 scrolls and 6 turns on a detail page no longer fire panic banners
-  const calmCtx = await mkCtx({ consecutive_scrolls: 2, turns_on_same_path: 6, stagnant_count: 0 });
-  assert.ok(!calmCtx.currentTurnPrompt.includes('[LONG SCROLL STREAK'));
+  // 1 scroll and 6 turns on a detail page do not fire panic banners
+  const calmCtx = await mkCtx({ consecutive_scrolls: 1, turns_on_same_path: 6, stagnant_count: 0 });
+  assert.ok(!calmCtx.currentTurnPrompt.includes('[SCROLL LIMIT REACHED'));
   assert.ok(!calmCtx.currentTurnPrompt.includes('[SAME-PAGE PROGRESS CHECK'));
 
-  // 3 scrolls, 8 turns, and 2 stagnant turns nudge changing method — never blindly abandoning site
-  const nudgeCtx = await mkCtx({ consecutive_scrolls: 3, turns_on_same_path: 8, stagnant_count: 2 });
-  assert.ok(nudgeCtx.currentTurnPrompt.includes('[LONG SCROLL STREAK — 3 CONSECUTIVE SCROLLS]'));
-  assert.ok(nudgeCtx.currentTurnPrompt.includes('Change your method instead of blind scrolling'));
+  // 2 scrolls, 8 turns, and 2 stagnant turns nudge switching to read_page / changing method — never blindly abandoning site
+  const nudgeCtx = await mkCtx({ consecutive_scrolls: 2, turns_on_same_path: 8, stagnant_count: 2 });
+  assert.ok(nudgeCtx.currentTurnPrompt.includes('[SCROLL LIMIT REACHED — 2 CONSECUTIVE SCROLLS]'));
+  assert.ok(nudgeCtx.currentTurnPrompt.includes('read_page({ part: 1 })'));
   assert.ok(!nudgeCtx.currentTurnPrompt.includes('PIVOT to a better site'));
   assert.ok(nudgeCtx.currentTurnPrompt.includes('[CHANGE APPROACH — 2 CONSECUTIVE TURNS WITHOUT PROGRESS'));
   assert.ok(!nudgeCtx.currentTurnPrompt.includes('[ROUTE PIVOT ALERT'));
@@ -1566,11 +1848,11 @@ test('Required indexed agent_memory supports add_info, update_info, del_info, {}
   });
   assert.equal(addedAgain.memory.entries[addedAgain.memory.entries.length - 1].id, 5);
 
-  // 3. System prompt & responseSchema require agent_memory and encourage saving anything freely
+  // 3. System prompt & responseSchema require agent_memory and distinguish durable facts from UI chatter
   const sys = buildSystemInstruction(false, false, false);
   assert.ok(!sys.includes('Required keys ONLY'));
   assert.ok(sys.includes('REQUIRED FIELD'));
-  assert.ok(sys.includes('Save Literally Anything & Lots of It'));
+  assert.ok(sys.includes('What to Save vs. Skip'));
   assert.ok(sys.includes('add_info'));
   assert.ok(sys.includes('update_info'));
   assert.ok(sys.includes('del_info'));
@@ -1741,222 +2023,219 @@ test('Required indexed agent_memory supports add_info, update_info, del_info, {}
   assert.ok(buildRetryFeedbackMessage(1, 3, missingMemErr, { includeThought: false }).includes('REQUIRED top-level "agent_memory"'));
 });
 
-test('find_text is first-class, preserves full numbered receipts, counts matches as progress, and supports multi-query repeat tracking', async () => {
-  // 1. Action normalization no longer aliases find_text -> scroll_to_text
-  assert.equal(normalizeActionType('find_text'), 'find_text');
-  assert.equal(normalizeActionType('search_text'), 'find_text');
-  assert.equal(normalizeActionType('search_page'), 'find_text');
-  assert.equal(normalizeActionType('ctrl_f'), 'find_text');
+test('read_page is first-class, preserves full chunked receipts, tracks read parts sequentially, and flags duplicate reads', async () => {
+  // 1. Action normalization maps aliases to read_page
+  assert.equal(normalizeActionType('read_page'), 'read_page');
+  assert.equal(normalizeActionType('read'), 'read_page');
+  assert.equal(normalizeActionType('read_chunk'), 'read_page');
+  assert.equal(normalizeActionType('read_full_page'), 'read_page');
+  assert.equal(normalizeActionType('page_text'), 'read_page');
+  assert.equal(normalizeActionType('next_part'), 'read_page');
 
-  // 2. Prompt & schema advertise find_text as preferred on long pages
+  // 2. Prompt & schema advertise read_page with numeric part field (no find_text/scroll_to_text)
   const sys = buildSystemInstruction(false, false, false);
-  assert.ok(sys.includes('- find_text [PREFERRED ON LONG PAGES]:'));
-  assert.ok(buildAgentResponseSchema(false, false).properties.action.properties.text.description.includes('find_text'));
+  assert.ok(sys.includes('- read_page [CHUNKED FULL-PAGE READER — READ-ONLY, NO CLICK IDs]:'));
+  assert.ok(!sys.includes('find_text'));
+  assert.ok(!sys.includes('scroll_to_text'));
+  const schema = buildAgentResponseSchema(false, false);
+  assert.ok(schema.properties.action.properties.part?.description?.includes('read_page'));
+  assert.ok(!schema.properties.action.properties.text.description.includes('find_text'));
 
   const tallState = {
-    url: 'https://www.amazon.com/dp/B0TEST',
-    title: 'Keyboard',
+    url: 'https://example.com/item/1',
+    title: 'Product',
     activeTabId: 'tab-1',
-    tabs: [{ id: 'tab-1', title: 'Keyboard', url: 'https://www.amazon.com/dp/B0TEST' }],
-    accessibilityTree: 'heading [1] "Mechanical Keyboard"',
+    tabs: [{ id: 'tab-1', title: 'Product', url: 'https://example.com/item/1' }],
+    accessibilityTree: 'heading [1] "Sample Item"',
     scrollProgress: { percent: 0, scrollY: 0, maxScrollY: 4200, canScrollDown: true, canScrollUp: false, atBottom: false },
   };
-  const beforeFindCtx = await buildAgentTurnContext({
-    history: [
-      { role: 'agent', action: { type: 'navigate', url: 'https://www.amazon.com/dp/B0TEST', summary: 'Open' }, action_receipt: { tag: 'NAVIGATED', summary: 'Loaded' }, task_status: 'processing', should_call_myself: true },
-    ],
+  const beforeReadCtx = await buildAgentTurnContext({
+    history: [],
     currentLiveState: tallState,
     isChromium: false,
     visionAvailable: false,
     myself: true,
     timestamp: new Date().toISOString(),
     user_prompt: '',
-    active_task: { title: 'Check keyboard', summary: 'Verify details', approach: '', status: 'processing' },
+    active_task: { title: 'Check item', summary: 'Verify details', approach: '', status: 'processing' },
     agent_memory: null,
   });
-  assert.ok(beforeFindCtx.currentTurnPrompt.includes('LONG PAGE — USE find_text FIRST'));
-  assert.ok(beforeFindCtx.currentTurnPrompt.includes('[TIP — SEARCH BEFORE SCROLLING]'));
+  assert.ok(beforeReadCtx.currentTurnPrompt.includes('LONG PAGE — USE read_page({ part: 1 }) IF NEEDED'));
+  assert.ok(beforeReadCtx.currentTurnPrompt.includes('[TIP — READ FULL PAGE IN CHUNKS]'));
 
-  const afterFindCtx = await buildAgentTurnContext({
-    history: [
-      { role: 'agent', action: { type: 'navigate', url: 'https://www.amazon.com/dp/B0TEST', summary: 'Open' }, action_receipt: { tag: 'NAVIGATED', summary: 'Loaded' }, task_status: 'processing', should_call_myself: true },
-      { role: 'agent', action: { type: 'find_text', text: 'box|return', summary: 'Search' }, action_receipt: { tag: 'CONFIRMED_UPDATE', summary: 'Found 2' }, task_status: 'processing', should_call_myself: true },
-    ],
+  const midReadCtx = await buildAgentTurnContext({
+    history: [],
     currentLiveState: tallState,
     isChromium: false,
     visionAvailable: false,
     myself: true,
     timestamp: new Date().toISOString(),
     user_prompt: '',
-    active_task: { title: 'Check keyboard', summary: 'Verify details', approach: '', status: 'processing' },
+    active_task: {
+      title: 'Check item',
+      summary: 'Verify details',
+      approach: '',
+      status: 'processing',
+      last_path_key: 'https://example.com/item/1',
+      read_page_parts: [1],
+      read_page_total: 3,
+    },
     agent_memory: null,
   });
-  assert.ok(!afterFindCtx.currentTurnPrompt.includes('LONG PAGE — USE find_text FIRST'));
-  assert.ok(!afterFindCtx.currentTurnPrompt.includes('[TIP — SEARCH BEFORE SCROLLING]'));
+  assert.ok(midReadCtx.currentTurnPrompt.includes('Already read part(s) 1 of 3'));
+  assert.ok(midReadCtx.currentTurnPrompt.includes('read_page({ part: 2 })'));
 
-  const afterNewNavCtx = await buildAgentTurnContext({
-    history: [
-      { role: 'agent', action: { type: 'find_text', text: 'box|return', summary: 'Search' }, action_receipt: { tag: 'CONFIRMED_UPDATE', summary: 'Found 2' }, task_status: 'processing', should_call_myself: true },
-      { role: 'agent', action: { type: 'click', target: 'el-2', summary: 'Next product' }, action_receipt: { tag: 'NAVIGATED', summary: 'Loaded' }, task_status: 'processing', should_call_myself: true },
-    ],
+  const doneReadCtx = await buildAgentTurnContext({
+    history: [],
     currentLiveState: tallState,
     isChromium: false,
     visionAvailable: false,
     myself: true,
     timestamp: new Date().toISOString(),
     user_prompt: '',
-    active_task: { title: 'Check keyboard', summary: 'Verify details', approach: '', status: 'processing' },
+    active_task: {
+      title: 'Check item',
+      summary: 'Verify details',
+      approach: '',
+      status: 'processing',
+      last_path_key: 'https://example.com/item/1',
+      read_page_parts: [1, 2, 3],
+      read_page_total: 3,
+    },
     agent_memory: null,
   });
-  assert.ok(afterNewNavCtx.currentTurnPrompt.includes('LONG PAGE — USE find_text FIRST'));
+  assert.ok(doneReadCtx.currentTurnPrompt.includes('FULL PAGE ALREADY READ (3/3 parts)'));
 
-  // 3. Action receipt preserves long match lists (>180 chars, up to 2200) and tags CONFIRMED_UPDATE vs NO_EFFECT
-  const longList =
-    'find_text("box|return") found 4 match(es):\n' +
-    Array.from(
-      { length: 4 },
-      (_, i) => `${i + 1}. [${(i + 1) * 20}% down] <p> # Details — "...sample snippet text ${'word '.repeat(12)}..." (match="box")`
-    ).join('\n');
-  assert.ok(longList.length > 300);
+  const scrollLimitCtx = await buildAgentTurnContext({
+    history: [],
+    currentLiveState: tallState,
+    isChromium: false,
+    visionAvailable: false,
+    myself: true,
+    timestamp: new Date().toISOString(),
+    user_prompt: '',
+    active_task: {
+      title: 'Check item',
+      summary: 'Verify details',
+      approach: '',
+      status: 'processing',
+      consecutive_scrolls: 2,
+    },
+    agent_memory: null,
+  });
+  assert.ok(scrollLimitCtx.currentTurnPrompt.includes('[SCROLL LIMIT REACHED — 2 CONSECUTIVE SCROLLS]'));
+  assert.ok(scrollLimitCtx.currentTurnPrompt.includes('read_page({ part: 1 })'));
 
-  const hitReceipt = buildActionReceipt(
-    { type: 'find_text', text: 'box|return', summary: 'Search box and return policy' },
-    { url: 'https://example.com/product', accessibilityTree: '- [el-1] button "Buy"' },
+  // 3. Action receipt preserves long read_page chunks (>5000 chars, up to 7200)
+  const chunkBody =
+    'READ_PAGE PART 1/3 (~0%-33% down) — clean read-only text:\n' +
+    'sample detail line '.repeat(260) +
+    '\n[PART 1/3 COMPLETE — Call read_page({ part: 2 })]';
+  assert.ok(chunkBody.length > 4800 && chunkBody.length < 7000);
+
+  const readReceipt = buildActionReceipt(
+    { type: 'read_page', part: 1, summary: 'Read part 1' },
+    { url: 'https://example.com/item/1', accessibilityTree: '- [el-1] button "Buy"' },
     {
       failed: false,
-      executionResult: { success: true, changed: true, matchCount: 4, message: longList },
-      updatedBrowserState: { url: 'https://example.com/product', accessibilityTree: '- [el-1] button "Buy"' },
+      executionResult: { success: true, changed: true, part: 1, totalParts: 3, isFinalPart: false, message: chunkBody },
+      updatedBrowserState: { url: 'https://example.com/item/1', accessibilityTree: '- [el-1] button "Buy"' },
     }
   );
-  assert.equal(hitReceipt.tag, 'CONFIRMED_UPDATE');
-  assert.ok(hitReceipt.summary.length > 300);
-  assert.ok(hitReceipt.summary.includes('4. [80% down]'));
+  assert.equal(readReceipt.tag, 'CONFIRMED_UPDATE');
+  assert.ok(readReceipt.summary.length > 4800);
+  assert.ok(readReceipt.summary.includes('[PART 1/3 COMPLETE'));
 
-  const missReceipt = buildActionReceipt(
-    { type: 'find_text', text: 'nonexistent', summary: 'Search nonexistent' },
-    { url: 'https://example.com/product', accessibilityTree: '- [el-1] button "Buy"' },
-    {
-      failed: false,
-      executionResult: {
-        success: true,
-        changed: false,
-        matchCount: 0,
-        message: 'find_text("nonexistent") found 0 matches on this page. Page headings: # Specs | # Reviews',
-      },
-      updatedBrowserState: { url: 'https://example.com/product', accessibilityTree: '- [el-1] button "Buy"' },
-    }
-  );
-  assert.equal(missReceipt.tag, 'NO_EFFECT');
-  assert.ok(missReceipt.summary.includes('# Specs | # Reviews'));
-
-  // scroll_to_text miss preserves heading fallback guidance
-  const scrollMissReceipt = buildActionReceipt(
-    { type: 'scroll_to_text', text: "What's in the box", summary: 'Jump to box contents' },
-    { url: 'https://example.com/product', accessibilityTree: '- [el-1] button "Buy"' },
-    {
-      failed: false,
-      executionResult: {
-        success: false,
-        moved: false,
-        message: 'scroll_to_text("What\'s in the box") found no match. Try find_text("term1|term2") or use a heading: # Product details',
-      },
-      updatedBrowserState: { url: 'https://example.com/product', accessibilityTree: '- [el-1] button "Buy"' },
-    }
-  );
-  assert.equal(scrollMissReceipt.tag, 'NO_EFFECT');
-  assert.ok(scrollMissReceipt.summary.includes('Try find_text'));
-  assert.ok(scrollMissReceipt.summary.includes('# Product details'));
-
-  // 4. Executor wires find_text with string or queries array and rejects empty query
+  // 4. Executor wires read_page part number (defaults to 1)
   const recorded: any[] = [];
-  const fakeState = { activeTabId: 'tab-1', tabs: [], url: 'https://example.com/product', title: 'P', accessibilityTree: '- [el-1] button "Buy"' };
+  const fakeState = { activeTabId: 'tab-1', tabs: [], url: 'https://example.com/item/1', title: 'P', accessibilityTree: '- [el-1] button "Buy"' };
   const fakeMgr = {
-    findText: async (q: any, opts?: any) => {
-      recorded.push({ q, opts });
-      return { success: true, changed: true, matchCount: 2, matches: [], headings: [], message: 'ok', state: fakeState };
+    readPage: async (part: any, opts?: any) => {
+      recorded.push({ part, opts });
+      return { success: true, changed: true, part: part || 1, totalParts: 3, isFinalPart: false, message: 'ok', state: fakeState };
     },
     getState: async () => fakeState,
   };
-  await executeBrowserAction(fakeMgr, { type: 'find_text', text: 'box|return', summary: 'Find' }, fakeState);
-  await executeBrowserAction(fakeMgr, { type: 'find_text', queries: ['usb', 'warranty'], summary: 'Find multi' }, fakeState);
-  const emptyRes = await executeBrowserAction(fakeMgr, { type: 'find_text', text: '   ', summary: 'Empty' }, fakeState);
+  await executeBrowserAction(fakeMgr, { type: 'read_page', part: 2, summary: 'Read part 2' }, fakeState);
+  await executeBrowserAction(fakeMgr, { type: 'read_page', summary: 'Read default' }, fakeState);
   assert.deepEqual(recorded, [
-    { q: 'box|return', opts: undefined },
-    { q: 'usb|warranty', opts: undefined },
+    { part: 2, opts: undefined },
+    { part: 1, opts: undefined },
   ]);
-  assert.equal(emptyRes.failed, true);
 
-  // 5. Repeat keys distinguish different find_text queries; matches reset stagnant_count & consecutive_scrolls
-  assert.equal(buildSemanticRepeatKey({ type: 'find_text', text: 'Box|Return' }, ''), 'find_text:box|return');
+  // 5. Repeat keys distinguish read_page parts; unread part resets stagnant_count & consecutive_scrolls, duplicate part increments stagnant_count
+  assert.equal(buildSemanticRepeatKey({ type: 'read_page', part: 1 }, ''), 'read_page:part=1');
   assert.notEqual(
-    buildSemanticRepeatKey({ type: 'find_text', text: 'box' }, ''),
-    buildSemanticRepeatKey({ type: 'find_text', text: 'warranty' }, '')
+    buildSemanticRepeatKey({ type: 'read_page', part: 1 }, ''),
+    buildSemanticRepeatKey({ type: 'read_page', part: 2 }, '')
   );
-  assert.equal(buildBrainActionKey({ type: 'find_text', text: 'Warranty' }, ''), 'find_text:warranty');
+  assert.equal(buildBrainActionKey({ type: 'read_page', part: 3 }, ''), 'read_page:part=3');
 
-  const hitDecision: any = {
-    action: { type: 'find_text', text: 'box|return', summary: 'Search' },
-    task: { title: 'Check product', summary: 'Check box & return', approach: '', status: 'processing' },
+  const unreadDecision: any = {
+    action: { type: 'read_page', part: 1, summary: 'Read part 1' },
+    task: { title: 'Check item', summary: 'Verify details', approach: '', status: 'processing' },
     task_status: 'processing',
     agent_memory: { entries: [], next_id: 1, failed_routes: [] },
   };
   updateTaskProgressAndCaptureFailedRoutes({
-    decision: hitDecision,
-    active_task: { consecutive_scrolls: 3, stagnant_count: 2 },
-    actionTypeFinal: 'find_text',
+    decision: unreadDecision,
+    active_task: { consecutive_scrolls: 2, stagnant_count: 2 },
+    actionTypeFinal: 'read_page',
     execOutcome: {
       failed: false,
-      executionResult: { success: true, changed: true, matchCount: 2, message: longList },
-      updatedBrowserState: { url: 'https://example.com/product', activeTabId: 'tab-1', accessibilityTree: '- [el-1] button "Buy"' },
+      executionResult: { success: true, changed: true, part: 1, totalParts: 3, isFinalPart: false, message: chunkBody },
+      updatedBrowserState: { url: 'https://example.com/item/1', activeTabId: 'tab-1', accessibilityTree: '- [el-1] button "Buy"' },
     },
-    actionReceipt: hitReceipt,
+    actionReceipt: readReceipt,
     currentLiveState: { accessibilityTree: '- [el-1] button "Buy"' },
-    currentUrl: 'https://example.com/product',
+    currentUrl: 'https://example.com/item/1',
     currentTitle: 'Product',
     activeTabId: 'tab-1',
-    currentPathKey: 'https://example.com/product',
+    currentPathKey: 'https://example.com/item/1',
     aboveCount: 0,
     belowCount: 0,
     visionAvailable: false,
     prevSamePathTurns: 1,
     prevStagnantCount: 2,
-    prevConsecutiveScrolls: 3,
-    prevSingleGridTypes: 0,
-    prevCopyReads: 0,
-  });
-  assert.equal(hitDecision.task.consecutive_scrolls, 0);
-  assert.equal(hitDecision.task.stagnant_count, 0);
-
-  const missDecision: any = {
-    action: { type: 'find_text', text: 'nonexistent', summary: 'Search miss' },
-    task: { title: 'Check product', summary: 'Check box & return', approach: '', status: 'processing' },
-    task_status: 'processing',
-    agent_memory: { entries: [], next_id: 1, failed_routes: [] },
-  };
-  updateTaskProgressAndCaptureFailedRoutes({
-    decision: missDecision,
-    active_task: { consecutive_scrolls: 2, stagnant_count: 0 },
-    actionTypeFinal: 'find_text',
-    execOutcome: {
-      failed: false,
-      executionResult: { success: true, changed: false, matchCount: 0, message: missReceipt.summary },
-      updatedBrowserState: { url: 'https://example.com/product', activeTabId: 'tab-1', accessibilityTree: '- [el-1] button "Buy"' },
-    },
-    actionReceipt: missReceipt,
-    currentLiveState: { accessibilityTree: '- [el-1] button "Buy"' },
-    currentUrl: 'https://example.com/product',
-    currentTitle: 'Product',
-    activeTabId: 'tab-1',
-    currentPathKey: 'https://example.com/product',
-    aboveCount: 0,
-    belowCount: 0,
-    visionAvailable: false,
-    prevSamePathTurns: 1,
-    prevStagnantCount: 0,
     prevConsecutiveScrolls: 2,
     prevSingleGridTypes: 0,
     prevCopyReads: 0,
   });
-  assert.equal(missDecision.task.consecutive_scrolls, 0);
-  assert.equal(missDecision.task.stagnant_count, 1);
+  assert.equal(unreadDecision.task.consecutive_scrolls, 0);
+  assert.equal(unreadDecision.task.stagnant_count, 0);
+  assert.deepEqual(unreadDecision.task.read_page_parts, [1]);
+  assert.equal(unreadDecision.task.read_page_total, 3);
+
+  const dupDecision: any = {
+    action: { type: 'read_page', part: 1, summary: 'Re-read part 1' },
+    task: { ...unreadDecision.task },
+    task_status: 'processing',
+    agent_memory: { entries: [], next_id: 1, failed_routes: [] },
+  };
+  updateTaskProgressAndCaptureFailedRoutes({
+    decision: dupDecision,
+    active_task: unreadDecision.task,
+    actionTypeFinal: 'read_page',
+    execOutcome: {
+      failed: false,
+      executionResult: { success: true, changed: true, part: 1, totalParts: 3, isFinalPart: false, message: chunkBody },
+      updatedBrowserState: { url: 'https://example.com/item/1', activeTabId: 'tab-1', accessibilityTree: '- [el-1] button "Buy"' },
+    },
+    actionReceipt: readReceipt,
+    currentLiveState: { accessibilityTree: '- [el-1] button "Buy"' },
+    currentUrl: 'https://example.com/item/1',
+    currentTitle: 'Product',
+    activeTabId: 'tab-1',
+    currentPathKey: 'https://example.com/item/1',
+    aboveCount: 0,
+    belowCount: 0,
+    visionAvailable: false,
+    prevSamePathTurns: 2,
+    prevStagnantCount: 0,
+    prevConsecutiveScrolls: 0,
+    prevSingleGridTypes: 0,
+    prevCopyReads: 0,
+  });
+  assert.equal(dupDecision.task.stagnant_count, 1);
+  assert.ok(dupDecision.task.attempted_action_keys.includes('read_page:part=1'));
 });

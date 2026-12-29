@@ -2,6 +2,19 @@ export function registerBrowserNamingAndIcons(): void {
   const w = window as any;
   const fn = (w.__aiVtr || (w.__aiVtr = {}));
 
+  fn.getCleanText = (el: HTMLElement | null | undefined): string => {
+    if (!el) return '';
+    if (el.querySelector && el.querySelector('noscript, script, style, template')) {
+      const clone = el.cloneNode(true) as HTMLElement;
+      const junk = clone.querySelectorAll('noscript, script, style, template');
+      for (let ji = 0; ji < junk.length; ji++) {
+        junk[ji].remove();
+      }
+      return clone.textContent || '';
+    }
+    return el.textContent || '';
+  };
+
   fn.getLabelledByText = (el: HTMLElement): string => {
     const ids = (el.getAttribute('aria-labelledby') || '').trim();
     if (!ids) return '';
@@ -13,7 +26,7 @@ export function registerBrowserNamingAndIcons(): void {
           ? (root as ShadowRoot).getElementById(id)
           : null) || document.getElementById(id);
       if (target) {
-        const t = (target.textContent || '').trim();
+        const t = fn.getCleanText(target).trim();
         if (t) parts.push(t);
       }
     }
@@ -43,13 +56,13 @@ export function registerBrowserNamingAndIcons(): void {
           let lt = '';
           if (lEl.contains(el) && lEl.querySelector('select, option')) {
             const lClone = lEl.cloneNode(true) as HTMLElement;
-            const nested = lClone.querySelectorAll('select, option, textarea, input, script, style');
+            const nested = lClone.querySelectorAll('select, option, textarea, input, script, style, noscript, template');
             for (let nc = 0; nc < nested.length; nc++) {
               nested[nc].remove();
             }
             lt = (lClone.textContent || '').trim();
           } else {
-            lt = (lEl.textContent || '').trim();
+            lt = fn.getCleanText(lEl).trim();
           }
           if (lt) lParts.push(lt);
         }
@@ -91,14 +104,14 @@ export function registerBrowserNamingAndIcons(): void {
           const ce = cn as HTMLElement;
           const cRole = (ce.getAttribute('role') || '').toLowerCase();
           if (cRole === 'group' || cRole === 'tree' || cRole === 'treeitem' || ce.querySelector?.('[role="treeitem"], [role="group"]')) continue;
-          const ct = (ce.textContent || '').trim();
+          const ct = fn.getCleanText(ce).trim();
           if (ct) tParts.push(ct);
         }
       }
       txt = tParts.join(' ').trim();
     }
     if (!txt) {
-      txt = el.textContent || '';
+      txt = fn.getCleanText(el);
     }
     if ((!txt || !txt.trim()) && el.childElementCount > 0) {
       const altImg = el.querySelector('img[alt], [aria-label], [title]');
@@ -125,8 +138,9 @@ export function registerBrowserNamingAndIcons(): void {
       const root = el.getRootNode ? (el.getRootNode() as Document | ShadowRoot) : document;
       for (const did of descIds.split(/\s+/)) {
         const dEl = (root && typeof (root as ShadowRoot).getElementById === 'function' ? (root as ShadowRoot).getElementById(did) : null) || document.getElementById(did);
-        if (dEl && dEl.textContent && dEl.textContent.trim()) {
-          return fn.sanitize(dEl.textContent, 100);
+        const dTxt = fn.getCleanText(dEl).trim();
+        if (dTxt) {
+          return fn.sanitize(dTxt, 100);
         }
       }
     }

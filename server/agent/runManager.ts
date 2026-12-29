@@ -6,6 +6,10 @@ import type {
   AgentTask,
   BrowserAction,
   ChatMessage,
+  DirectorMissionReport,
+  DirectorMissionStepSummary,
+  DirectorMissionStopReason,
+  DirectorState,
   ModelInputInspector,
   PlannerTrace,
   RealBrowserStateResponse,
@@ -39,6 +43,7 @@ import {
   syncActiveTaskSubTasks,
   taskDbNeedsInitialPlanning,
 } from './taskDb.ts';
+import { formatPromptUrl } from '../../actionVerification.ts';
 import { selectPromptHistoryWindow } from './promptBuilder.ts';
 import {
   AgentTargetNotConnectedError,
@@ -46,6 +51,16 @@ import {
   executeAgentStep,
   type ExecuteAgentStepInput,
 } from './stepHandler.ts';
+import {
+  buildMissionReport,
+  createEmptyDirectorStats,
+  createInitialDirectorState,
+  DIRECTOR_LIMITS,
+  DirectorAgent,
+  shouldInterruptMissionForDirector,
+  summarizeMissionStep,
+  type DirectorBrowserSnapshot,
+} from './director.ts';
 
 export type {
   AgentRunStreamEvent,
@@ -59,6 +74,8 @@ interface InternalAgentRun {
   status: RunLifecycleStatus;
   taskStatus: TaskStatus;
   isPlanning: boolean;
+  directorEnabled: boolean;
+  directorState: DirectorState;
   target: RunTarget;
   messages: ChatMessage[];
   activeTask: AgentTask | null;
@@ -88,6 +105,9 @@ export interface AgentRunManagerOptions {
   planner?: TaskPlanner;
   plannerStateFetcher?: (target?: RunTarget) => Promise<PlannerBrowserContext>;
   enablePlanner?: boolean;
+  director?: DirectorAgent;
+  directorStateFetcher?: (target?: RunTarget) => Promise<DirectorBrowserSnapshot>;
+  enableDirector?: boolean;
   beginTaskFn?: () => () => void;
   defaultMaxSteps?: number;
   stepDelayMs?: number;
@@ -130,6 +150,7 @@ async function defaultProductionPlannerStateFetcher(target?: RunTarget): Promise
       title: state?.title,
       tabsSummary,
       accessibilityTree: state?.accessibilityTree,
+      searchCatalog: state?.searchCatalog,
     };
   } catch {
     return { url: 'about:blank', title: 'Browser initializing' };
@@ -142,6 +163,9 @@ export class AgentRunManager {
   private readonly planner: TaskPlanner;
   private readonly plannerStateFetcher: (target?: RunTarget) => Promise<PlannerBrowserContext>;
   private readonly plannerEnabled: boolean;
+  private readonly director: DirectorAgent;
+  private readonly directorStateFetcher: (target?: RunTarget) => Promise<DirectorBrowserSnapshot>;
+  private readonly defaultDirectorEnabled: boolean;
   private readonly beginTaskFn: () => () => void;
   private readonly defaultMaxSteps: number;
   private readonly stepDelayMs: number;
@@ -161,6 +185,26 @@ export class AgentRunManager {
       (options.stepExecutor
         ? async () => ({ url: 'about:blank', title: 'Test Browser' })
         : defaultProductionPlannerStateFetcher);
+    this.director = options.director || new DirectorAgent();
+    this.defaultDirectorEnabled =
+      typeof options.enableDirector === 'boolean'
+        ? options.enableDirector
+        : options.director
+          ? true
+          : options.stepExecutor
+            ? false
+            : true;
+    this.directorStateFetcher =
+      options.directorStateFetcher ||
+      (async (target) => {
+        const ctx = await this.plannerStateFetcher(target);
+        return {
+          url: ctx.url || 'about:blank',
+          title: ctx.title || '',
+          tabsSummary: ctx.tabsSummary,
+          ...(ctx.searchCatalog ? { searchCatalog: ctx.searchCatalog } : {}),
+        };
+      });
     this.beginTaskFn = options.beginTaskFn || beginAgentTask;
     this.defaultMaxSteps = Math.max(1, Math.min(250, options.defaultMaxSteps ?? 120));
     this.stepDelayMs = Math.max(0, options.stepDelayMs ?? 30);
@@ -221,11 +265,29 @@ export class AgentRunManager {
 
           const taskDb = normalizeTaskDb(data.taskDb);
           const nowIso = new Date().toISOString();
+          const restoredDirectorState: DirectorState =
+            data.directorState && typeof data.directorState === 'object'
+              ? {
+                  ...createInitialDirectorState(),
+                  ...data.directorState,
+                  todo: Array.isArray(data.directorState.todo) ? data.directorState.todo : [],
+                  missionHistory: Array.isArray(data.directorState.missionHistory)
+                    ? data.directorState.missionHistory
+                    : [],
+                  isDirecting: false,
+                  activeMission: wasRunning ? data.directorState.activeMission || null : null,
+                }
+              : createInitialDirectorState();
           const run: InternalAgentRun = {
             runId: baseId,
             status: restoredStatus,
             taskStatus: restoredTaskStatus,
             isPlanning: false,
+            directorEnabled:
+              typeof data.directorEnabled === 'boolean'
+                ? data.directorEnabled
+                : this.defaultDirectorEnabled,
+            directorState: restoredDirectorState,
             target: data.target === 'cloud' || data.target === 'extension' ? data.target : 'auto',
             messages,
             activeTask: data.activeTask || null,
@@ -283,6 +345,8 @@ export class AgentRunManager {
         runId: run.runId,
         status: run.status,
         taskStatus: run.taskStatus,
+        directorEnabled: run.directorEnabled,
+        directorState: { ...run.directorState, isDirecting: false },
         target: run.target,
         messages: run.messages.slice(-MAX_STORED_MESSAGES),
         activeTask: run.activeTask,
@@ -311,6 +375,8 @@ export class AgentRunManager {
       status: 'idle',
       taskStatus: 'stop',
       isPlanning: false,
+      directorEnabled: this.defaultDirectorEnabled,
+      directorState: createInitialDirectorState(),
       target: 'auto',
       messages: [],
       activeTask: null,
@@ -380,6 +446,13 @@ export class AgentRunManager {
       taskStatus: run.taskStatus,
       isProcessing: run.status === 'running',
       isPlanning: run.isPlanning,
+      directorEnabled: run.directorEnabled,
+      isDirecting: run.directorState.isDirecting,
+      directorState: {
+        ...run.directorState,
+        todo: [...run.directorState.todo],
+        missionHistory: [...run.directorState.missionHistory],
+      },
       target: run.target,
       messages: [...run.messages],
       activeTask: run.activeTask ? { ...run.activeTask } : null,
@@ -557,6 +630,38 @@ export class AgentRunManager {
     }
   }
 
+  public setDirectorMode(rawRunId: string | undefined, enabled: boolean): PublicAgentRunSnapshot {
+    const run = this.getOrCreateRun(rawRunId);
+    run.directorEnabled = Boolean(enabled);
+    if (!run.directorEnabled) {
+      run.directorState.isDirecting = false;
+      run.directorState.activeMission = null;
+    }
+    this.emitReplayable(run, 'status', {
+      status: run.status,
+      taskStatus: run.taskStatus,
+      isProcessing: run.status === 'running',
+      isPlanning: run.isPlanning,
+      directorEnabled: run.directorEnabled,
+      isDirecting: run.directorState.isDirecting,
+      directorState: this.cloneDirectorState(run.directorState),
+      activeTask: run.activeTask,
+      taskDbView: getTaskDbAgentView(run.taskDb),
+    });
+    this.persistRun(run);
+    return this.toPublicSnapshot(run);
+  }
+
+  private cloneDirectorState(state: DirectorState): DirectorState {
+    return {
+      ...state,
+      todo: state.todo.map((t) => ({ ...t })),
+      activeMission: state.activeMission ? { ...state.activeMission } : null,
+      missionHistory: state.missionHistory.map((m) => ({ ...m })),
+      lastReport: state.lastReport ? { ...state.lastReport, stepTrace: [...state.lastReport.stepTrace] } : null,
+    };
+  }
+
   public async startOrSendMessage(params: {
     runId?: string;
     prompt: string;
@@ -565,6 +670,7 @@ export class AgentRunManager {
     activeTask?: AgentTask | null;
     agentMemory?: AgentMemory | null;
     maxSteps?: number;
+    directorEnabled?: boolean;
     isResume?: boolean;
   }): Promise<PublicAgentRunSnapshot> {
     const prompt = String(params.prompt || '').trim();
@@ -573,7 +679,8 @@ export class AgentRunManager {
     }
 
     const run = this.getOrCreateRun(params.runId);
-    const wasPausedBefore = run.status === 'paused' || run.taskStatus === 'pause';
+    const prevRunStatus = run.status;
+    const wasPausedBefore = prevRunStatus === 'paused' || run.taskStatus === 'pause';
     const prevLoop = this.cancelInFlightLoop(run);
     if (prevLoop) {
       await Promise.race([
@@ -596,6 +703,9 @@ export class AgentRunManager {
     }
     if (typeof params.maxSteps === 'number' && Number.isFinite(params.maxSteps)) {
       run.maxSteps = Math.max(1, Math.min(250, Math.round(params.maxSteps)));
+    }
+    if (typeof params.directorEnabled === 'boolean') {
+      run.directorEnabled = params.directorEnabled;
     }
 
     if (this.plannerEnabled) {
@@ -641,6 +751,51 @@ export class AgentRunManager {
     run.streamingTurn = null;
     run.processingRetryStatus = null;
     run.stepCount = 0;
+    if (run.directorEnabled) {
+      const prevStats = run.directorState.stats || createEmptyDirectorStats();
+      if (params.isResume) {
+        run.directorState.isDirecting = false;
+        run.directorState.interventionsUsed = 0;
+        run.directorState.stats = prevStats;
+      } else {
+        const wasMidTask = prevRunStatus === 'running' || prevRunStatus === 'paused';
+        const hadBrowserWork = prevStats.currentTaskBrowserSteps > 0;
+        const preservedStats = {
+          currentTaskBrowserSteps: 0,
+          currentTaskMissions: 0,
+          lastTaskBrowserSteps: hadBrowserWork
+            ? prevStats.currentTaskBrowserSteps
+            : prevStats.lastTaskBrowserSteps,
+          lastTaskMissions: hadBrowserWork
+            ? prevStats.currentTaskMissions
+            : prevStats.lastTaskMissions,
+          lastTaskCheckIns: hadBrowserWork
+            ? run.directorState.interventionsUsed
+            : prevStats.lastTaskCheckIns,
+          lastTaskOutcome: hadBrowserWork
+            ? (prevRunStatus === 'completed' ||
+                prevRunStatus === 'paused' ||
+                prevRunStatus === 'stopped' ||
+                prevRunStatus === 'error'
+                ? prevRunStatus
+                : 'paused')
+            : prevStats.lastTaskOutcome,
+          sessionTotalBrowserSteps: prevStats.sessionTotalBrowserSteps,
+          sessionTotalMissions: prevStats.sessionTotalMissions,
+          sessionTotalCheckIns: prevStats.sessionTotalCheckIns,
+        };
+        const preservedHistory = run.directorState.missionHistory.slice(-DIRECTOR_LIMITS.MAX_MISSION_HISTORY);
+        const preservedReport = wasMidTask ? run.directorState.lastReport || null : null;
+        const preservedTodo = wasMidTask ? run.directorState.todo.map((t) => ({ ...t })) : [];
+        run.directorState = {
+          ...createInitialDirectorState(),
+          todo: preservedTodo,
+          lastReport: preservedReport,
+          missionHistory: preservedHistory,
+          stats: preservedStats,
+        };
+      }
+    }
 
     this.emitReplayable(run, 'message', { message: userMsg });
     this.emitReplayable(run, 'status', {
@@ -648,12 +803,19 @@ export class AgentRunManager {
       taskStatus: run.taskStatus,
       isProcessing: true,
       isPlanning: false,
+      directorEnabled: run.directorEnabled,
+      isDirecting: run.directorState.isDirecting,
+      directorState: this.cloneDirectorState(run.directorState),
       activeTask: run.activeTask,
       taskDbView: getTaskDbAgentView(run.taskDb),
     });
     this.persistRun(run);
 
-    this.launchRunLoop(run, prompt, false);
+    if (run.directorEnabled) {
+      this.launchDirectorLoop(run, prompt, Boolean(params.isResume));
+    } else {
+      this.launchRunLoop(run, prompt, false);
+    }
     return this.toPublicSnapshot(run);
   }
 
@@ -663,6 +825,7 @@ export class AgentRunManager {
     run.status = 'paused';
     run.taskStatus = 'pause';
     run.isPlanning = false;
+    run.directorState.isDirecting = false;
     run.streamingTurn = null;
     run.processingRetryStatus = null;
     if (run.activeTask) {
@@ -673,6 +836,9 @@ export class AgentRunManager {
       taskStatus: run.taskStatus,
       isProcessing: false,
       isPlanning: false,
+      directorEnabled: run.directorEnabled,
+      isDirecting: false,
+      directorState: this.cloneDirectorState(run.directorState),
       activeTask: run.activeTask,
       taskDbView: getTaskDbAgentView(run.taskDb),
     });
@@ -702,6 +868,8 @@ export class AgentRunManager {
     run.status = 'stopped';
     run.taskStatus = 'stop';
     run.isPlanning = false;
+    run.directorState.isDirecting = false;
+    run.directorState.activeMission = null;
     const finalized = finalizeActiveTaskInDb(run.taskDb, 'failed', 'Stopped by user');
     run.taskDb = finalized.taskDb;
     run.activeTask = null;
@@ -712,6 +880,9 @@ export class AgentRunManager {
       taskStatus: run.taskStatus,
       isProcessing: false,
       isPlanning: false,
+      directorEnabled: run.directorEnabled,
+      isDirecting: false,
+      directorState: this.cloneDirectorState(run.directorState),
       activeTask: null,
       taskDbView: getTaskDbAgentView(run.taskDb),
     });
@@ -732,6 +903,7 @@ export class AgentRunManager {
     run.status = 'idle';
     run.taskStatus = 'stop';
     run.isPlanning = false;
+    run.directorState = createInitialDirectorState();
     run.messages = [];
     run.activeTask = null;
     run.taskDb = createEmptyTaskDb();
@@ -1086,6 +1258,690 @@ export class AgentRunManager {
         });
         this.persistRun(run);
       } finally {
+        if (run.abortController === abortController) {
+          run.abortController = null;
+        }
+        if (run.activeLoopPromise === loopPromise) {
+          run.activeLoopPromise = null;
+        }
+        endAgentTask();
+      }
+    })();
+
+    run.activeLoopPromise = loopPromise;
+  }
+
+  private launchDirectorLoop(
+    run: InternalAgentRun,
+    initialUserPrompt: string,
+    initialIsResume: boolean
+  ): void {
+    const myGen = run.generation;
+    const abortController = new AbortController();
+    run.abortController = abortController;
+
+    let loopPromise: Promise<void> | null = null;
+    loopPromise = (async () => {
+      const endAgentTask = this.beginTaskFn();
+      let lastMissionReport: DirectorMissionReport | null = run.directorState.lastReport || null;
+      let isFollowUpCheckIn = false;
+      let isResume = initialIsResume;
+
+      try {
+        while (myGen === run.generation && !abortController.signal.aborted) {
+          if (run.directorState.interventionsUsed >= run.directorState.maxInterventions) {
+            const capMsg: ChatMessage = {
+              id: `dir-cap-${Date.now()}`,
+              sender: 'agent',
+              directorRole: 'director',
+              directorMeta: { decision: 'ask_user' },
+              text: `Paused after ${run.directorState.maxInterventions} Director check-ins for this request. Reply to continue or redirect.`,
+              timestamp: new Date().toISOString(),
+            };
+            run.messages.push(capMsg);
+            run.directorState.isDirecting = false;
+            run.directorState.activeMission = null;
+            run.status = 'paused';
+            run.taskStatus = 'pause';
+            if (run.activeTask) run.activeTask = { ...run.activeTask, status: 'pause' };
+            run.streamingTurn = null;
+            run.processingRetryStatus = null;
+            this.emitReplayable(run, 'message', { message: capMsg });
+            this.emitReplayable(run, 'status', {
+              status: run.status,
+              taskStatus: run.taskStatus,
+              isProcessing: false,
+              isPlanning: false,
+              directorEnabled: run.directorEnabled,
+              isDirecting: false,
+              directorState: this.cloneDirectorState(run.directorState),
+              activeTask: run.activeTask,
+              taskDbView: getTaskDbAgentView(run.taskDb),
+            });
+            this.persistRun(run);
+            break;
+          }
+
+          run.directorState.interventionsUsed += 1;
+          run.directorState.stats = run.directorState.stats || createEmptyDirectorStats();
+          run.directorState.stats.sessionTotalCheckIns += 1;
+          run.directorState.isDirecting = true;
+          run.streamingTurn = null;
+          run.processingRetryStatus = null;
+          this.emitReplayable(run, 'status', {
+            status: run.status,
+            taskStatus: run.taskStatus,
+            isProcessing: true,
+            isPlanning: false,
+            directorEnabled: run.directorEnabled,
+            isDirecting: true,
+            directorState: this.cloneDirectorState(run.directorState),
+            activeTask: run.activeTask,
+            taskDbView: getTaskDbAgentView(run.taskDb),
+          });
+
+          const browserSnapshot = await this.directorStateFetcher(run.target);
+          if (myGen !== run.generation || abortController.signal.aborted) break;
+
+          const checkedOnPage =
+            run.activeTask &&
+            Array.isArray(run.activeTask.read_page_parts) &&
+            run.activeTask.read_page_parts.length > 0
+              ? {
+                  readPageParts: run.activeTask.read_page_parts,
+                  readPageTotal: run.activeTask.read_page_total,
+                }
+              : null;
+
+          const dirOut = await this.director.decide({
+            userPrompt: initialUserPrompt,
+            recentMessages: run.messages,
+            state: run.directorState,
+            agentMemory: run.agentMemory,
+            browserSnapshot,
+            lastMissionReport,
+            checkedOnPage,
+            visitedUrls: run.activeTask?.visited_urls || null,
+            lastSearchUrl: run.activeTask?.last_search_url || null,
+            isFollowUpCheckIn,
+            isResume,
+            signal: abortController.signal,
+          });
+          if (myGen !== run.generation || abortController.signal.aborted) break;
+
+          const { decision } = dirOut;
+          run.directorState.isDirecting = false;
+          run.directorState.lastThought = decision.thought || undefined;
+          if (Array.isArray(decision.todo)) {
+            run.directorState.todo = decision.todo;
+          }
+          const doneTodos = run.directorState.todo.filter((t) => t.status === 'done').length;
+          const totalTodos = run.directorState.todo.length;
+          console.log(
+            `[Director] check-in #${run.directorState.interventionsUsed}/${run.directorState.maxInterventions} decision=${decision.decision} todo=${doneTodos}/${totalTodos} latency=${dirOut.latencyMs}ms${
+              decision.mission
+                ? ` mission="${decision.mission.goal.slice(0, 80)}" max_steps=${decision.mission.max_steps} mode=${decision.mission.mode}`
+                : ''
+            }${lastMissionReport ? ` prevStop=${lastMissionReport.stopReason}(${lastMissionReport.stepsUsed}/${lastMissionReport.maxSteps})` : ''}`
+          );
+
+          // Direct terminal / conversational response from Director (0 browser steps for reply/ask_user/finish)
+          if (
+            decision.decision === 'reply' ||
+            decision.decision === 'ask_user' ||
+            decision.decision === 'finish'
+          ) {
+            run.directorState.activeMission = null;
+            const isPause = decision.decision === 'ask_user';
+            run.status = isPause ? 'paused' : 'completed';
+            run.taskStatus = isPause ? 'pause' : 'stop';
+            if (run.activeTask) {
+              run.activeTask = {
+                ...run.activeTask,
+                status: run.taskStatus,
+              };
+            }
+
+            const dirStats = run.directorState.stats || createEmptyDirectorStats();
+            if (dirStats.currentTaskBrowserSteps > 0) {
+              dirStats.lastTaskBrowserSteps = dirStats.currentTaskBrowserSteps;
+              dirStats.lastTaskMissions = dirStats.currentTaskMissions;
+              dirStats.lastTaskCheckIns = run.directorState.interventionsUsed;
+              dirStats.lastTaskOutcome = run.status === 'paused' ? 'paused' : 'completed';
+            }
+            const dirMsg: ChatMessage = {
+              id: `dir-${Date.now()}-${run.directorState.interventionsUsed}`,
+              sender: 'agent',
+              directorRole: 'director',
+              directorMeta: {
+                decision: decision.decision,
+                ...(dirStats.currentTaskBrowserSteps > 0
+                  ? {
+                      totalSteps: dirStats.currentTaskBrowserSteps,
+                      missionsUsed: dirStats.currentTaskMissions,
+                    }
+                  : {}),
+              },
+              text: decision.message || decision.thought || 'Done.',
+              thought: decision.thought || '',
+              reasoning: dirOut.reasoningText || '',
+              task: run.activeTask || undefined,
+              agent_memory: run.agentMemory || undefined,
+              latencyMs: dirOut.latencyMs,
+              myself: isFollowUpCheckIn,
+              timestamp: new Date().toISOString(),
+            };
+            run.messages.push(dirMsg);
+            if (run.messages.length > MAX_STORED_MESSAGES) {
+              run.messages.splice(0, run.messages.length - MAX_STORED_MESSAGES);
+            }
+
+            this.emitReplayable(run, 'step_result', {
+              message: dirMsg,
+              taskStatus: run.taskStatus,
+              status: run.status,
+              isProcessing: false,
+              isPlanning: false,
+              directorEnabled: run.directorEnabled,
+              isDirecting: false,
+              directorState: this.cloneDirectorState(run.directorState),
+              activeTask: run.activeTask,
+              taskDbView: getTaskDbAgentView(run.taskDb),
+              agentMemory: run.agentMemory,
+              lastAction: run.lastAction,
+              modelInputInspector: this.shouldIncludeInspector() ? run.modelInputInspector : null,
+            });
+            this.persistRun(run);
+            break;
+          }
+
+          // Otherwise: delegate ONE bounded mission to the Browser Agent tool
+          const mission = decision.mission!;
+          run.directorState.activeMission = { ...mission, steps_used: 0 };
+          run.activeTask = {
+            ...(run.activeTask || {}),
+            title: mission.goal.replace(/\s+/g, ' ').trim().slice(0, 80) || 'Browser Mission',
+            summary: mission.goal.slice(0, 240),
+            approach: mission.hints || '',
+            original_prompt: initialUserPrompt,
+            status: 'processing',
+            checkpoint_hits_in_mission: 0,
+            reopened_visited_url: false,
+            ...(mission.mode === 'fresh_mission'
+              ? {
+                  stagnant_count: 0,
+                  consecutive_scrolls: 0,
+                  consecutive_same_action_count: 0,
+                  consecutive_same_action_key: undefined,
+                  repeat_breaker_tripped: false,
+                  url_bounce_level: 'none' as const,
+                  attempted_action_keys: [],
+                }
+              : {}),
+          };
+
+          this.emitReplayable(run, 'status', {
+            status: run.status,
+            taskStatus: run.taskStatus,
+            isProcessing: true,
+            isPlanning: false,
+            directorEnabled: run.directorEnabled,
+            isDirecting: false,
+            directorState: this.cloneDirectorState(run.directorState),
+            activeTask: run.activeTask,
+            taskDbView: getTaskDbAgentView(run.taskDb),
+          });
+          this.persistRun(run);
+
+          // Keep each mission's browser-agent conversation scoped to THIS mission so old macro user prompts
+          // never cause the Operator to run past its single mission goal (agent_memory + visited_urls carry facts across missions).
+          const operatorMessages: ChatMessage[] = [];
+
+          const stepTrace: DirectorMissionStepSummary[] = [];
+          const missionSavedNotes: string[] = [];
+          const missionSavedNotesById = new Map<number, string>();
+          let stepsUsedInMission = 0;
+          let consecutiveFailures = 0;
+          let stopReason: DirectorMissionStopReason = 'budget_exhausted';
+          let stopDetail: string | undefined;
+          let lastNonEmptyAgentText = '';
+          let latestThought = '';
+          let endUrl = browserSnapshot.url;
+          let endTitle = browserSnapshot.title;
+          let missionPrompt = mission.goal;
+          let missionMyself = false;
+
+          while (myGen === run.generation && !abortController.signal.aborted) {
+            if (run.stepCount >= run.maxSteps) {
+              stopReason = 'max_steps_cap';
+              stopDetail = `Reached overall safety cap of ${run.maxSteps} browser steps.`;
+              break;
+            }
+
+            stepsUsedInMission += 1;
+            run.stepCount += 1;
+            run.directorState.stats = run.directorState.stats || createEmptyDirectorStats();
+            run.directorState.stats.currentTaskBrowserSteps += 1;
+            run.directorState.stats.sessionTotalBrowserSteps += 1;
+            run.directorState.activeMission = {
+              ...mission,
+              steps_used: stepsUsedInMission,
+            };
+            run.streamingTurn = null;
+            run.processingRetryStatus = null;
+            const turnStartMs = Date.now();
+            const historyPayload = this.buildHistoryPayload(operatorMessages);
+
+            const data = await this.stepExecutor({
+              user_prompt: missionPrompt,
+              myself: missionMyself,
+              timestamp: new Date().toISOString(),
+              history: historyPayload,
+              active_task: run.activeTask,
+              agent_memory: run.agentMemory,
+              task_db_view: null,
+              planner_trace: null,
+              planner_enabled: false,
+              director_mission: {
+                goal: mission.goal,
+                max_steps: mission.max_steps,
+                steps_used: stepsUsedInMission,
+                hints: mission.hints,
+              },
+              execute_action: true,
+              target: run.target === 'auto' ? undefined : run.target,
+              stream: true,
+              signal: abortController.signal,
+              onRetry: (evt: AgentRetryEvent) => {
+                if (myGen !== run.generation || abortController.signal.aborted) return;
+                run.streamingTurn = null;
+                run.processingRetryStatus = evt;
+                this.emitEphemeral(run, 'retry', evt);
+              },
+              onStreamDelta: (delta) => {
+                if (myGen !== run.generation || abortController.signal.aborted) return;
+                if (delta.kind === 'thinking') {
+                  run.streamingTurn = {
+                    thinking: (run.streamingTurn?.thinking || '') + delta.text,
+                    agentText: run.streamingTurn?.agentText || '',
+                  };
+                  this.emitEphemeral(run, 'thinking', { text: delta.text });
+                } else if (delta.kind === 'agent_text') {
+                  run.streamingTurn = {
+                    thinking: run.streamingTurn?.thinking || '',
+                    agentText: (run.streamingTurn?.agentText || '') + delta.text,
+                  };
+                  this.emitEphemeral(run, 'agent_text', { text: delta.text });
+                }
+              },
+            });
+
+            if (myGen !== run.generation || abortController.signal.aborted) break;
+
+            run.streamingTurn = null;
+            run.processingRetryStatus = null;
+
+            if (data.modelInputInspector) {
+              run.modelInputInspector = data.modelInputInspector;
+            }
+            if (data.task) {
+              const { sub_tasks: _s, plan_revision: _pr, last_replan_reason: _lr, active_sub_task_id: _as, completed_sub_task_ids: _cs, ...cleanIncoming } = data.task;
+              run.activeTask = {
+                ...(run.activeTask || {}),
+                ...cleanIncoming,
+                original_prompt: initialUserPrompt,
+                status: 'processing',
+              };
+            }
+            const prevMemoryEntries = Array.isArray(run.agentMemory?.entries)
+              ? run.agentMemory.entries
+              : null;
+            if (data.agent_memory) {
+              run.agentMemory = data.agent_memory;
+            }
+            if (Array.isArray(data.agent_memory?.entries)) {
+              const prevMap = new Map<number, string>();
+              if (prevMemoryEntries) {
+                for (const entry of prevMemoryEntries) {
+                  if (typeof entry?.id === 'number') {
+                    prevMap.set(entry.id, String(entry.text || '').replace(/\s+/g, ' ').trim());
+                  }
+                }
+              }
+              const nextIds = new Set<number>();
+              for (const entry of data.agent_memory.entries) {
+                if (typeof entry?.id !== 'number') continue;
+                nextIds.add(entry.id);
+                const cleanNote = String(entry.text || '').replace(/\s+/g, ' ').trim();
+                if (cleanNote && (!prevMap.has(entry.id) || prevMap.get(entry.id) !== cleanNote)) {
+                  missionSavedNotesById.set(entry.id, cleanNote);
+                }
+              }
+              for (const trackedId of Array.from(missionSavedNotesById.keys())) {
+                if (!nextIds.has(trackedId)) {
+                  missionSavedNotesById.delete(trackedId);
+                }
+              }
+            } else {
+              if (Array.isArray(data.agent_memory_delta?.add_info)) {
+                for (const added of data.agent_memory_delta.add_info) {
+                  const cleanNote = String(added || '').replace(/\s+/g, ' ').trim();
+                  if (cleanNote && !missionSavedNotes.includes(cleanNote)) {
+                    missionSavedNotes.push(cleanNote);
+                  }
+                }
+              }
+              if (Array.isArray(data.agent_memory_delta?.update_info)) {
+                for (const upd of data.agent_memory_delta.update_info) {
+                  const cleanNote = String(upd?.text || '').replace(/\s+/g, ' ').trim();
+                  if (cleanNote && !missionSavedNotes.includes(cleanNote)) {
+                    missionSavedNotes.push(cleanNote);
+                  }
+                }
+              }
+            }
+            if (data.action) {
+              run.lastAction = data.action;
+            }
+            if (data.browserState?.url) endUrl = data.browserState.url;
+            if (data.browserState?.title !== undefined) endTitle = data.browserState.title;
+
+            const actionFailed =
+              data.action_receipt?.tag === 'FAILED' ||
+              data.executionResult?.success === false ||
+              Boolean(data.task?.last_action_failed);
+            consecutiveFailures = actionFailed ? consecutiveFailures + 1 : 0;
+
+            stepTrace.push(summarizeMissionStep(stepsUsedInMission, data));
+
+            const responseText = data.agent_text || data.thought || '';
+            if (data.agent_text && String(data.agent_text).trim()) {
+              lastNonEmptyAgentText = String(data.agent_text).trim();
+            }
+            if (data.thought && String(data.thought).trim()) {
+              latestThought = String(data.thought).trim();
+            }
+
+            const turnLatencyMs =
+              typeof data.latencyMs === 'number' && Number.isFinite(data.latencyMs)
+                ? data.latencyMs
+                : Math.max(1, Date.now() - turnStartMs);
+
+            const opMsg: ChatMessage = {
+              id: `op-${Date.now()}-${run.stepCount}`,
+              sender: 'agent',
+              directorRole: 'operator',
+              directorMeta: {
+                missionGoal: mission.goal,
+                stepsUsed: stepsUsedInMission,
+                maxSteps: mission.max_steps,
+              },
+              text: responseText,
+              thought: data.thought || '',
+              reasoning: data.reasoning || '',
+              visual_summary: data.visual_summary || '',
+              action: data.action,
+              action_receipt: data.action_receipt,
+              task: run.activeTask || data.task,
+              agent_memory: data.agent_memory,
+              agent_memory_delta: data.agent_memory_delta,
+              decisionGate: data.decisionGate,
+              gear: data.gear,
+              attemptsUsed: data.attemptsUsed,
+              retryEvents: data.retryEvents,
+              latencyMs: turnLatencyMs,
+              myself: missionMyself,
+              timestamp: data.timestamp || new Date().toISOString(),
+            };
+
+            run.messages.push(opMsg);
+            if (run.messages.length > MAX_STORED_MESSAGES) {
+              run.messages.splice(0, run.messages.length - MAX_STORED_MESSAGES);
+            }
+            operatorMessages.push(opMsg);
+
+            const interrupt = shouldInterruptMissionForDirector({
+              stepData: data,
+              stepsUsedInMission,
+              maxStepsForMission: mission.max_steps,
+              consecutiveFailures,
+            });
+
+            this.emitReplayable(run, 'step_result', {
+              message: opMsg,
+              taskStatus: 'processing',
+              status: 'running',
+              isProcessing: true,
+              isPlanning: false,
+              directorEnabled: run.directorEnabled,
+              isDirecting: false,
+              directorState: this.cloneDirectorState(run.directorState),
+              activeTask: run.activeTask,
+              taskDbView: getTaskDbAgentView(run.taskDb),
+              agentMemory: run.agentMemory,
+              lastAction: run.lastAction,
+              modelInputInspector: this.shouldIncludeInspector() ? run.modelInputInspector : null,
+              browserState: data.browserState as RealBrowserStateResponse | undefined,
+              isChromium: Boolean(data.isChromium),
+              isLocalBrowser: Boolean(data.isLocalBrowser),
+            });
+            this.persistRun(run);
+
+            if (interrupt.interrupt) {
+              stopReason = interrupt.reason || 'budget_exhausted';
+              stopDetail = interrupt.detail;
+              break;
+            }
+
+            missionPrompt = '';
+            missionMyself = true;
+
+            if (this.stepDelayMs > 0) {
+              await new Promise<void>((resolve) => {
+                const timer = setTimeout(resolve, this.stepDelayMs);
+                const onAbort = () => {
+                  clearTimeout(timer);
+                  resolve();
+                };
+                abortController.signal.addEventListener('abort', onAbort, { once: true });
+              });
+            }
+          }
+
+          if (myGen !== run.generation || abortController.signal.aborted) break;
+
+          const finalTraceStep = stepTrace[stepTrace.length - 1];
+          const finalStepOutcome = finalTraceStep
+            ? `Last step (#${finalTraceStep.step} ${finalTraceStep.action}${finalTraceStep.receiptTag ? ` [${finalTraceStep.receiptTag}]` : ''}): ${finalTraceStep.note || ''}`
+            : '';
+          const allMissionSavedNotes = Array.from(
+            new Set([...Array.from(missionSavedNotesById.values()), ...missionSavedNotes])
+          );
+          const savedNotesSummary =
+            allMissionSavedNotes.length > 0 ? `Saved in mission: ${allMissionSavedNotes.join(' ; ')}` : '';
+          const operatorReport =
+            lastNonEmptyAgentText ||
+            (stopReason === 'blocked' ||
+            stopReason === 'stalled' ||
+            stopReason === 'budget_exhausted' ||
+            stopReason === 'max_steps_cap'
+              ? [stopDetail, savedNotesSummary, finalStepOutcome, latestThought].filter(Boolean).join(' | ')
+              : [savedNotesSummary, latestThought, finalStepOutcome].filter(Boolean).join(' | '));
+
+          const report = buildMissionReport({
+            mission,
+            stopReason,
+            stepsUsed: stepsUsedInMission,
+            operatorReport,
+            stepTrace,
+            endUrl,
+            endTitle,
+            failedReason: stopDetail,
+          });
+          lastMissionReport = report;
+          run.directorState.stats = run.directorState.stats || createEmptyDirectorStats();
+          run.directorState.stats.currentTaskMissions += 1;
+          run.directorState.stats.sessionTotalMissions += 1;
+          run.directorState.lastReport = report;
+          run.directorState.lastStopReason = stopReason;
+          run.directorState.activeMission = null;
+          const rawMissionSummary = String(operatorReport || stopDetail || stopReason)
+            .replace(/\s+/g, ' ')
+            .trim();
+          const summaryLimit = stopReason === 'mission_done' || stopReason === 'needs_user' ? 700 : 280;
+          const formattedEndUrl = formatPromptUrl(endUrl || 'about:blank', 180);
+          run.directorState.missionHistory = [
+            ...run.directorState.missionHistory,
+            {
+              missionNumber: run.directorState.missionHistory.length + 1,
+              goal: mission.goal,
+              stopReason,
+              stepsUsed: stepsUsedInMission,
+              maxSteps: mission.max_steps,
+              summary: rawMissionSummary.slice(0, summaryLimit),
+              endUrl: formattedEndUrl,
+              endTitle: String(endTitle || '').slice(0, 140),
+              timestamp: new Date().toISOString(),
+            },
+          ].slice(-DIRECTOR_LIMITS.MAX_MISSION_HISTORY);
+
+          if (stopReason === 'max_steps_cap') {
+            const capMsg: ChatMessage = {
+              id: `sys-cap-${Date.now()}`,
+              sender: 'agent',
+              directorRole: 'director',
+              directorMeta: { decision: 'ask_user', stopReason },
+              text: `Paused after reaching the safety cap of ${run.maxSteps} browser steps. Click Resume or send a follow-up message to continue.`,
+              timestamp: new Date().toISOString(),
+            };
+            run.messages.push(capMsg);
+            run.status = 'paused';
+            run.taskStatus = 'pause';
+            if (run.activeTask) run.activeTask = { ...run.activeTask, status: 'pause' };
+            this.emitReplayable(run, 'message', { message: capMsg });
+            this.emitReplayable(run, 'status', {
+              status: run.status,
+              taskStatus: run.taskStatus,
+              isProcessing: false,
+              isPlanning: false,
+              directorEnabled: run.directorEnabled,
+              isDirecting: false,
+              directorState: this.cloneDirectorState(run.directorState),
+              activeTask: run.activeTask,
+              taskDbView: getTaskDbAgentView(run.taskDb),
+            });
+            this.persistRun(run);
+            break;
+          }
+
+          isFollowUpCheckIn = true;
+          isResume = false;
+        }
+      } catch (err: any) {
+        if (myGen !== run.generation || abortController.signal.aborted || err?.name === 'AbortError') {
+          return;
+        }
+        run.directorState.isDirecting = false;
+        run.directorState.activeMission = null;
+
+        if (err instanceof AgentTargetNotConnectedError) {
+          const msgText = err.payload?.agent_text || err.message;
+          const sysMsg: ChatMessage = {
+            id: `sys-err-${Date.now()}`,
+            sender: 'agent',
+            directorRole: 'director',
+            text: msgText,
+            timestamp: new Date().toISOString(),
+          };
+          run.messages.push(sysMsg);
+          run.status = 'error';
+          run.taskStatus = 'stop';
+          run.isPlanning = false;
+          run.lastError = msgText;
+          run.streamingTurn = null;
+          run.processingRetryStatus = null;
+          this.emitReplayable(run, 'error', {
+            message: sysMsg,
+            error: msgText,
+            taskStatus: 'stop',
+            status: 'error',
+            directorEnabled: run.directorEnabled,
+            isDirecting: false,
+            directorState: this.cloneDirectorState(run.directorState),
+            taskDbView: getTaskDbAgentView(run.taskDb),
+          });
+          this.persistRun(run);
+          return;
+        }
+
+        const classified = classifyAgentStepError(err);
+        const isConfigError =
+          classified.errorOrigin === 'code' ||
+          (err instanceof LlmDiagnosticError && err.category === 'AUTH_OR_CONFIG_ERROR');
+        const userErrorText =
+          err instanceof LlmDiagnosticError &&
+          err.category === 'AUTH_OR_CONFIG_ERROR' &&
+          err.message.includes('GEMINI_API_KEY')
+            ? err.message
+            : !isConfigError
+              ? `${classified.friendlyMessage.replace(/\. Check the server terminal for full details\.$/, '')}. Paused here so your progress is kept — reply to retry or toggle Solo mode.`
+              : classified.friendlyMessage;
+        const errMsg: ChatMessage = {
+          id: `sys-err-${Date.now()}`,
+          sender: 'agent',
+          directorRole: 'director',
+          ...(!isConfigError ? { directorMeta: { decision: 'ask_user' as const } } : {}),
+          text: userErrorText,
+          timestamp: new Date().toISOString(),
+        };
+        run.messages.push(errMsg);
+        if (run.messages.length > MAX_STORED_MESSAGES) {
+          run.messages.splice(0, run.messages.length - MAX_STORED_MESSAGES);
+        }
+        run.status = isConfigError ? 'error' : 'paused';
+        run.taskStatus = isConfigError ? 'stop' : 'pause';
+        if (run.activeTask) {
+          run.activeTask = { ...run.activeTask, status: run.taskStatus };
+        }
+        run.isPlanning = false;
+        run.lastError = userErrorText;
+        run.streamingTurn = null;
+        run.processingRetryStatus = null;
+        if (isConfigError) {
+          this.emitReplayable(run, 'error', {
+            message: errMsg,
+            error: userErrorText,
+            errorOrigin: classified.errorOrigin,
+            errorCategory: classified.errorCategory,
+            taskStatus: run.taskStatus,
+            status: run.status,
+            isProcessing: false,
+            isPlanning: false,
+            directorEnabled: run.directorEnabled,
+            isDirecting: false,
+            directorState: this.cloneDirectorState(run.directorState),
+            activeTask: run.activeTask,
+            taskDbView: getTaskDbAgentView(run.taskDb),
+          });
+        } else {
+          this.emitReplayable(run, 'message', { message: errMsg });
+          this.emitReplayable(run, 'status', {
+            errorOrigin: classified.errorOrigin,
+            errorCategory: classified.errorCategory,
+            taskStatus: run.taskStatus,
+            status: run.status,
+            isProcessing: false,
+            isPlanning: false,
+            directorEnabled: run.directorEnabled,
+            isDirecting: false,
+            directorState: this.cloneDirectorState(run.directorState),
+            activeTask: run.activeTask,
+            taskDbView: getTaskDbAgentView(run.taskDb),
+          });
+        }
+        this.persistRun(run);
+      } finally {
+        run.directorState.isDirecting = false;
         if (run.abortController === abortController) {
           run.abortController = null;
         }

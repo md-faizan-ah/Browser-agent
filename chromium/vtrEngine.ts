@@ -21,6 +21,8 @@ import type {
   VtrFrameEvalResult,
   VtrRenderResult,
 } from './vtr/types.ts';
+import type { SearchCatalogItem } from '../src/types/browser.ts';
+import { formatPromptUrl, normalizeUrlForProvenance } from '../actionVerification.ts';
 
 export type { VtrRenderResult, VtrCacheCheckInput, VtrCacheHitResult } from './vtr/types.ts';
 
@@ -435,9 +437,39 @@ async function renderViewportTextImpl(
     firstSidebarElId: treeState.firstSidebarElId,
   });
 
+  let searchCatalog: SearchCatalogItem[] | undefined;
+  if (Array.isArray(mainRes.rawSearchCatalog) && mainRes.rawSearchCatalog.length >= 3) {
+    const linkByNormUrl = new Map<string, string>();
+    for (const [elId, href] of runtime.linkMap.entries()) {
+      const n1 = normalizeUrlForProvenance(href, false);
+      const n2 = normalizeUrlForProvenance(href, true);
+      if (n1 && !linkByNormUrl.has(n1)) linkByNormUrl.set(n1, elId);
+      if (n2 && !linkByNormUrl.has(n2)) linkByNormUrl.set(n2, elId);
+    }
+    searchCatalog = mainRes.rawSearchCatalog.map((item, idx) => {
+      const cleanUrl = formatPromptUrl(item.url, 180);
+      runtime.recordObservedUrl(item.url);
+      if (cleanUrl && cleanUrl !== item.url) runtime.recordObservedUrl(cleanUrl);
+      if (item.rawHref) runtime.recordObservedUrl(item.rawHref);
+      const nUrl = normalizeUrlForProvenance(item.url, true);
+      const nRaw = item.rawHref ? normalizeUrlForProvenance(item.rawHref, true) : null;
+      const matchedElId = (nUrl && linkByNormUrl.get(nUrl)) || (nRaw && linkByNormUrl.get(nRaw)) || undefined;
+      return {
+        index: idx + 1,
+        title: item.title,
+        ...(item.price ? { price: item.price } : {}),
+        ...(item.rating ? { rating: item.rating } : {}),
+        ...(item.sponsored ? { sponsored: true } : {}),
+        url: cleanUrl || item.url,
+        ...(matchedElId ? { elId: matchedElId } : {}),
+      };
+    });
+  }
+
   return {
     title: String(mainRes.title || ''),
     accessibilityTree: treeState.lines.join('\n'),
+    ...(searchCatalog && searchCatalog.length > 0 ? { searchCatalog } : {}),
     elementCount: treeState.interactiveCounter,
     offscreenElements: {
       aboveCount: offscreenAboveCount,

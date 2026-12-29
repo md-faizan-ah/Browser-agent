@@ -31,6 +31,12 @@ export interface ExecuteAgentStepInput {
   task_db_view?: TaskDbAgentView | null;
   planner_trace?: PlannerTrace | null;
   planner_enabled?: boolean;
+  director_mission?: {
+    goal: string;
+    max_steps: number;
+    steps_used: number;
+    hints?: string;
+  } | null;
   execute_action?: boolean;
   target?: 'cloud' | 'extension' | 'auto';
   stream?: boolean;
@@ -68,6 +74,7 @@ export async function executeAgentStep(input: ExecuteAgentStepInput) {
     task_db_view = null,
     planner_trace = null,
     planner_enabled,
+    director_mission = null,
     execute_action = true,
     target: requestedTarget,
     stream = false,
@@ -151,6 +158,7 @@ export async function executeAgentStep(input: ExecuteAgentStepInput) {
     active_task,
     agent_memory,
     task_db_view: effectiveTaskDbView,
+    director_mission,
   });
 
   throwIfAborted(signal);
@@ -264,6 +272,13 @@ export async function executeAgentStep(input: ExecuteAgentStepInput) {
             myself,
             agentMemory: decision.agent_memory || agent_memory,
             history,
+            extraObservedUrls: [
+              active_task?.last_search_url,
+              ...(Array.isArray(active_task?.recent_urls) ? active_task.recent_urls : []),
+              ...(Array.isArray(active_task?.visited_urls)
+                ? active_task.visited_urls.map((v: any) => v?.url).filter(Boolean)
+                : []),
+            ].filter(Boolean),
           })
         )
       : null;
@@ -414,9 +429,27 @@ export function classifyAgentStepError(err: any) {
     );
   }
 
+  const formatSafeInferenceDetail = (): string => {
+    const httpStatus = Number(diagnostics?.httpStatus || 0);
+    if (httpStatus === 429) return 'rate limited (HTTP 429)';
+    if (httpStatus >= 500) return `upstream provider error (HTTP ${httpStatus})`;
+    if (diagnostics?.phase && diagnostics?.elapsedMs && /timeout/i.test(String(diagnostics?.detail || ''))) {
+      return `timed out after ${Math.round(Number(diagnostics.elapsedMs) / 1000)}s`;
+    }
+    if (errorCategory === 'INFERENCE_EMPTY_RESPONSE') return 'empty response from model';
+    if (errorCategory === 'INFERENCE_INVALID_JSON') return 'invalid JSON format from model';
+    if (errorCategory === 'INFERENCE_TRUNCATED_LENGTH') return 'response hit token limit';
+    if (errorCategory === 'INFERENCE_SAFETY_BLOCKED') return 'response blocked by safety filter';
+    if (/network error/i.test(String(err?.message || ''))) return 'network error reaching model endpoint';
+    return '';
+  };
+
+  const safeDetail = errorOrigin === 'inference' ? formatSafeInferenceDetail() : '';
   const friendlyMessage =
     errorOrigin === 'inference'
-      ? "Inference ran into an issue on this turn and couldn't complete. Check the server terminal for full details."
+      ? safeDetail
+        ? `Inference failed on this turn (${safeDetail}). Check the server terminal for full details.`
+        : "Inference ran into an issue on this turn and couldn't complete. Check the server terminal for full details."
       : 'A configuration or application issue prevented this turn from completing. Check the server terminal for full details.';
 
   return {

@@ -6,12 +6,13 @@ import { chromium, type Browser, type BrowserContext, type Page } from 'patchrig
 import { transformSync as esbuildTransformSync } from 'esbuild';
 import { parseAst } from 'vite';
 
-import { parseAxtSnapshot } from '../actionVerification.ts';
+import { parseAxtSnapshot, validateNavigationUrlProvenance } from '../actionVerification.ts';
 import { renderViewportText } from '../chromium/vtrEngine.ts';
 import { classifyUiProfile } from '../chromium/uiClassifier.ts';
 import { runWithExecTiming } from '../chromium/execTiming.ts';
 import { click as chromiumClick } from '../chromium/actions/pointerActions.ts';
 import { type as chromiumType } from '../chromium/actions/inputActions.ts';
+import { readPage } from '../chromium/actions/spatialAndMacroActions.ts';
 import { classifyAxtIcons, clearAxtIconCacheForTests } from '../chromium/axtIcons/index.ts';
 import { readActiveControlSnapshot } from '../chromium/cdpHelpers.ts';
 import { resolveChromiumExecutablePath } from '../chromium/runtimeUtils.ts';
@@ -51,7 +52,9 @@ function createMockRuntime(page?: Page, context?: BrowserContext) {
       if (!cdpSessions.has(p)) cdpSessions.set(p, await context!.newCDPSession(p));
       return cdpSessions.get(p);
     },
-    recordObservedUrl: () => {},
+    recordObservedUrl: (u?: string) => {
+      if (u) runtime.observedUrls.add(u);
+    },
     getStateUnsafe: async () => {
       const vtr = await renderViewportText(runtime, page!);
       return {
@@ -1136,6 +1139,404 @@ test('28. axtIcons rejects false circled/box Stage 1 matches, identifies outline
     assert.ok(tree.includes('button "Sign in" [icon: user account]'), `Expected Sign in with user account icon in:\n${tree}`);
     assert.ok(!tree.includes('icon: help'), `Must not label Sign in as help:\n${tree}`);
     assert.ok(!tree.includes('icon: shopping cart'), `Must not label Subscriptions as shopping cart:\n${tree}`);
+  } finally {
+    await context.close();
+  }
+});
+
+test('29. VTR extracts full-page searchCatalog (sponsored flags, offscreen cards, canonical URLs, provenance) and skips /dp/ pages', async () => {
+  const context = await sharedBrowser!.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    const page = await context.newPage();
+    const searchHtml = `<!doctype html><html><head><title>Amazon.com : hot-swappable wireless mechanical keyboard</title></head><body style="margin:0;font-family:sans-serif;">
+      <div class="s-main-slot">
+        <div data-component-type="s-search-result" data-asin="B0SPONS001" class="AdHolder" style="padding:12px;">
+          <span class="puis-sponsored-label-text">Sponsored</span>
+          <h2><a href="/Sponsored-Keyboard/dp/B0SPONS001/ref=sr_1_1_sspa"><span>Sponsored Ad Keyboard</span></a></h2>
+          <span class="a-price"><span class="a-offscreen">$79.99</span></span>
+          <span aria-label="4.5 out of 5 stars"></span>
+        </div>
+        <div data-component-type="s-search-result" data-asin="B0ORGAN002" style="padding:12px;">
+          <h2><a href="/RK-Wireless-Keyboard/dp/B0ORGAN002/ref=sr_1_2?qid=123"><span>RK Royal Kludge RK61 Wireless 60% Keyboard</span></a></h2>
+          <span class="a-price" data-a-strike="true"><span class="a-offscreen">$69.99</span></span>
+          <span class="a-price"><span class="a-offscreen">$49.99</span></span>
+          <span aria-label="4.4 out of 5 stars"></span>
+          <a href="#customerReviews" aria-label="3,245 ratings">3,245</a>
+        </div>
+        <div style="height:1200px;">Spacer pushing card 3 offscreen below fold</div>
+        <div data-component-type="s-search-result" data-asin="B0OFFSC003" style="padding:12px;">
+          <h2><a href="/Keychron-Wireless/dp/B0OFFSC003/ref=sr_1_8"><span>Keychron K2 Hot-Swappable Wireless Mechanical Keyboard</span></a></h2>
+          <span class="a-price"><span class="a-offscreen">$74.00</span></span>
+          <span aria-label="4.7 out of 5 stars"></span>
+          <a href="#customerReviews" aria-label="1,120 ratings">1,120</a>
+        </div>
+      </div>
+    </body></html>`;
+
+    const detailHtml = `<!doctype html><html><head><title>RK61 Keyboard</title></head><body>
+      <h1>RK Royal Kludge RK61</h1>
+      <div id="ppd">Price $49.99</div>
+    </body></html>`;
+
+    await page.route('https://www.amazon.com/**', async (route) => {
+      const url = route.request().url();
+      if (url.includes('/dp/')) {
+        await route.fulfill({ status: 200, contentType: 'text/html', body: detailHtml });
+      } else {
+        await route.fulfill({ status: 200, contentType: 'text/html', body: searchHtml });
+      }
+    });
+
+    await page.goto('https://www.amazon.com/s?k=wireless+mechanical+keyboard', { waitUntil: 'domcontentloaded' });
+    const runtime = createMockRuntime(page, context);
+    const res = await renderViewportText(runtime, page);
+
+    assert.ok(Array.isArray(res.searchCatalog) && res.searchCatalog.length === 3, `Expected 3 searchCatalog items, got ${JSON.stringify(res.searchCatalog)}`);
+    assert.equal(res.searchCatalog[0].sponsored, true);
+    assert.equal(res.searchCatalog[0].url, 'https://www.amazon.com/dp/B0SPONS001');
+    assert.equal(res.searchCatalog[1].sponsored, undefined);
+    assert.equal(res.searchCatalog[1].price, '$49.99');
+    assert.equal(res.searchCatalog[1].rating, '4.4★ (3,245)');
+    assert.equal(res.searchCatalog[1].url, 'https://www.amazon.com/dp/B0ORGAN002');
+    assert.equal(res.searchCatalog[2].title, 'Keychron K2 Hot-Swappable Wireless Mechanical Keyboard');
+    assert.equal(res.searchCatalog[2].price, '$74.00');
+    assert.equal(res.searchCatalog[2].url, 'https://www.amazon.com/dp/B0OFFSC003');
+
+    const provFromObserved = validateNavigationUrlProvenance('https://www.amazon.com/dp/B0OFFSC003', {
+      observedUrls: Array.from(runtime.observedUrls),
+    });
+    assert.equal(provFromObserved.allowed, true, 'Offscreen canonical catalog URL must be in runtime.observedUrls');
+
+    const provFromCatalog = validateNavigationUrlProvenance('https://www.amazon.com/dp/B0OFFSC003', {
+      preState: { url: page.url(), tabs: [], searchCatalog: res.searchCatalog },
+    });
+    assert.equal(provFromCatalog.allowed, true, 'Offscreen canonical catalog URL must pass via preState.searchCatalog');
+
+    // Detail (/dp/) pages should NOT populate searchCatalog
+    await page.goto('https://www.amazon.com/dp/B0ORGAN002', { waitUntil: 'domcontentloaded' });
+    const detailRes = await renderViewportText(runtime, page);
+    assert.equal(detailRes.searchCatalog?.length || 0, 0);
+  } finally {
+    await context.close();
+  }
+});
+
+test('30. readPage extracts clean ordered text, strips style/script, formats tables with pipes, captures img alt swatches, and splits into chunks', async () => {
+  const context = await sharedBrowser!.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    const page = await context.newPage();
+    const longParagraphs = Array.from(
+      { length: 40 },
+      (_, i) => `<p>Specification section ${i + 1}: Detailed description of item attributes, dimensions, build materials, compatibility notes, and care instructions for reference.</p>`
+    ).join('\n');
+    await page.setContent(`<!doctype html><html><body style="margin:0;font-family:sans-serif;padding:24px;">
+      <header><nav><a>Global Nav Header Link</a></nav></header>
+      <main>
+        <h1>Sample Mechanical Device</h1>
+        <div id="price"><span>$59.99</span></div>
+        <div role="radio" aria-checked="true"><img alt="Midnight Slate" width="40" height="40" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" /></div>
+        <section id="contents">
+          <style>.included-item { word-wrap: break-word; }</style>
+          <script>window.__secret = "script_only_token_xyz";</script>
+          <h2>What's in the box</h2>
+          <ul>
+            <li>1x Main Unit</li>
+            <li>1x USB-C Cable</li>
+            <li>1x User Manual</li>
+          </ul>
+          <table>
+            <tr><th>Weight</th><td>520 g</td></tr>
+            <tr><th>Warranty</th><td>2 Years</td></tr>
+          </table>
+        </section>
+        ${longParagraphs}
+      </main>
+      <footer><p>Site Copyright Footer</p></footer>
+    </body></html>`);
+
+    const runtime = createMockRuntime(page, context);
+    runtime.getStateUnsafe = async () => ({
+      url: page.url(),
+      title: 'Test Product',
+      activeTabId: 'tab-1',
+      tabs: [{ id: 'tab-1', title: 'Test Product', url: page.url() }],
+      accessibilityTree: '',
+      elementCount: 0,
+    });
+
+    const part1 = await readPage(runtime, 1, { skipScreenshot: true, maxChunkChars: 3000 });
+    assert.equal(part1.success, true);
+    assert.equal(part1.part, 1);
+    assert.ok(part1.totalParts >= 2, `Expected multi-part split, got ${part1.totalParts}`);
+    assert.equal(part1.isFinalPart, false);
+    assert.match(part1.text, /## Sample Mechanical Device/);
+    assert.match(part1.text, /\$59\.99/);
+    assert.match(part1.text, /\[img: Midnight Slate\]/);
+    assert.match(part1.text, /## What's in the box/);
+    assert.match(part1.text, /- 1x Main Unit/);
+    assert.match(part1.text, /Weight \| 520 g/);
+    assert.doesNotMatch(part1.text, /word-wrap|included-item|script_only_token_xyz/);
+    assert.doesNotMatch(part1.text, /Global Nav Header Link/);
+    assert.doesNotMatch(part1.text, /Site Copyright Footer/);
+    assert.match(part1.message, /call read_page\(\{ part: 2 \}\)/i);
+
+    const lastPart = await readPage(runtime, 99, { skipScreenshot: true, maxChunkChars: 3000 });
+    assert.equal(lastPart.part, part1.totalParts, 'Out-of-bounds part must clamp to last chunk');
+    assert.equal(lastPart.isFinalPart, true);
+    assert.match(lastPart.message, /END OF PAGE/);
+  } finally {
+    await context.close();
+  }
+});
+
+test('31. VTR strips noscript/script/style/template content when computing accessible names', async () => {
+  const context = await sharedBrowser!.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    const page = await context.newPage();
+    await page.setContent(`<!doctype html><html><body>
+      <main>
+        <a href="https://example.com/item/1" style="display:inline-block;width:260px;height:180px;">
+          <noscript><img src="https://example.com/thmb/abcdef/282x188/filters:no_upscale():max_bytes(150000)/photo.jpg" alt="" /></noscript>
+          <style>.card-badge{color:red;}</style>
+          <script>window.__ignoredCardScript = 1;</script>
+          <template>HIDDEN TEMPLATE TEXT</template>
+          <div class="card-title">Easy Sample Dish</div>
+          <span class="card-meta">117 Ratings</span>
+        </a>
+        <div id="lbl-1"><noscript><img src="https://example.com/x.png" /></noscript> Filter by rating</div>
+        <button aria-labelledby="lbl-1" style="width:160px;height:40px;"></button>
+      </main>
+    </body></html>`);
+
+    const runtime = createMockRuntime(page, context);
+    const { accessibilityTree } = await renderViewportText(runtime, page);
+    assert.doesNotMatch(accessibilityTree, /<img\s+src=/i);
+    assert.doesNotMatch(accessibilityTree, /card-badge|__ignoredCardScript|HIDDEN TEMPLATE TEXT/);
+    assert.match(accessibilityTree, /link "Easy Sample Dish 117 Ratings"/);
+    assert.match(accessibilityTree, /button "Filter by rating"/);
+  } finally {
+    await context.close();
+  }
+});
+
+test('32. VTR keeps non-modal in-flow role="dialog" sidebars and toolbars in-place without [modal] or inOverlay', async () => {
+  const context = await sharedBrowser!.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    const page = await context.newPage();
+    await page.setContent(`<!doctype html><html><body style="margin:0;font-family:sans-serif;">
+      <header style="height:64px;display:flex;align-items:center;padding:0 16px;">
+        <a href="https://example.com/">Home</a>
+        <input type="search" placeholder="Search items" />
+      </header>
+      <div style="display:flex;padding:16px;gap:24px;">
+        <aside style="width:220px;">
+          <div role="dialog" aria-label="Filters" style="position:relative;">
+            <h2>Popular Brands</h2>
+            <a href="https://example.com/brand-a">Brand A</a>
+            <label><input type="checkbox" /> Free Shipping</label>
+          </div>
+        </aside>
+        <main style="flex:1;">
+          <div role="dialog" style="position:relative;">
+            <button>Sort by Featured</button>
+          </div>
+          <article><h3>Sample Laptop</h3><a href="https://example.com/laptop">View laptop</a></article>
+        </main>
+      </div>
+    </body></html>`);
+
+    const runtime = createMockRuntime(page, context);
+    const { accessibilityTree } = await renderViewportText(runtime, page);
+    const headerIdx = accessibilityTree.indexOf('header');
+    const filtersIdx = accessibilityTree.indexOf('dialog "Filters"');
+    assert.ok(headerIdx >= 0 && filtersIdx > headerIdx, `Expected dialog "Filters" after header, not hoisted:\n${accessibilityTree}`);
+    assert.ok(!accessibilityTree.includes('[modal]'), `Did not expect [modal] for non-modal in-flow role="dialog":\n${accessibilityTree}`);
+    assert.ok(accessibilityTree.includes('link "Brand A"'), accessibilityTree);
+    assert.ok(accessibilityTree.includes('button "Sort by Featured"'), accessibilityTree);
+
+    const targets = Array.from(runtime.axTargetMap.values()) as Array<{ name: string; inOverlay?: boolean }>;
+    const brandTarget = targets.find((t) => t.name === 'Brand A');
+    const sortTarget = targets.find((t) => t.name === 'Sort by Featured');
+    assert.equal(brandTarget?.inOverlay, false, 'Sidebar filter link should not be flagged inOverlay');
+    assert.equal(sortTarget?.inOverlay, false, 'Results toolbar button should not be flagged inOverlay');
+  } finally {
+    await context.close();
+  }
+});
+
+test('33. Pass 2 paint-visibility gap check recovers split aria-hidden prices and hidden-select dropdowns without Pass 1 patches or doubling', async () => {
+  const context = await sharedBrowser!.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    const page = await context.newPage();
+    await page.setContent(`<!doctype html><html><body style="margin:0;font-family:sans-serif;padding:24px;">
+      <style>
+        .sr-only {
+          position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+          overflow: hidden; clip: rect(0px, 0px, 0px, 0px); white-space: nowrap; border: 0;
+        }
+      </style>
+      <main>
+        <h1>Acer Test Laptop</h1>
+        <p>Limited Time Deal</p>
+        <!-- Split price with clip sr-only sibling (Pass 1 skips BOTH in this snapshot) -->
+        <div>
+          <span class="sr-only">S$649.00</span>
+          <span aria-hidden="true" style="display:inline-block;font-size:20px;">
+            <span>S$</span><span>649<span>.</span></span><span>00</span>
+          </span>
+        </div>
+        <!-- Split price with NO sr-only sibling AND visually collapsed decimal dot -->
+        <div>
+          <span style="display:inline-block;font-size:0;">
+            <span aria-hidden="true" style="display:inline-block;font-size:0;">
+              <span style="font-size:13px;">S$</span><span style="font-size:28px;">803<span style="opacity:0;font-size:0;">.</span></span><span style="font-size:13px;">64</span>
+            </span>
+          </span>
+        </div>
+        <!-- European split price with visually collapsed decimal comma -->
+        <div>
+          <span aria-hidden="true" style="display:inline-block;">
+            <span style="font-size:13px;">€</span><span style="font-size:28px;">49<span style="opacity:0;font-size:0;">,</span></span><span style="font-size:13px;">99</span>
+          </span>
+        </div>
+        <!-- Struck-through list price -->
+        <div>
+          <span aria-hidden="true" data-a-strike="true" style="display:inline-block;text-decoration:line-through;font-size:14px;">
+            <span>S$</span><span>999.00</span>
+          </span>
+        </div>
+        <!-- Multi-level aria-hidden label backed by expanded opacity:0 sr-only sibling -->
+        <div style="position:relative;margin:8px 0;">
+          <span style="position:absolute;opacity:0;font-size:14px;">0% was claimed</span>
+          <div>
+            <div aria-hidden="true" style="display:flex;">
+              <div>
+                <span style="font-size:12px;">0% claimed</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <a href="https://example.com/learn">Learn More.</a>
+        <div style="margin:12px 0;">
+          <span class="dd-wrap">
+            <label for="deep-qty" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);">Quantity:</label>
+            <select id="deep-qty" name="quantity" style="position:absolute;width:1px;height:1px;opacity:0;visibility:hidden;">
+              <option value="1" selected>1</option>
+              <option value="2">2</option>
+            </select>
+            <span aria-hidden="true" style="display:inline-flex;align-items:center;width:140px;height:30px;border:1px solid #999;background:#eee;padding:0 8px;">
+              <span><span>Quantity:</span> <span>1</span></span>
+            </span>
+          </span>
+        </div>
+        <div style="margin:12px 0;">
+          <a href="https://example.com/login" aria-label="You must be signed in to fork a repository" style="display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border:1px solid #ccc;">
+            <span>Fork <span aria-hidden="true"><span>14k</span></span><span class="sr-only"> (<span>14k</span>)</span></span>
+          </a>
+          <a href="https://example.com/star" style="display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border:1px solid #ccc;">
+            <span>Star<span aria-hidden="true">125k</span><span class="sr-only"> (125k)</span></span>
+          </a>
+        </div>
+        <button type="button">Add to cart</button>
+        <span aria-hidden="true" style="display:inline-block;font-size:16px;">DECORATIVE_HIDDEN_BADGE</span>
+        <span class="sr-only">SCREEN_READER_ONLY_SKIP</span>
+      </main>
+    </body></html>`);
+
+    const runtime = createMockRuntime(page, context);
+    const { accessibilityTree } = await renderViewportText(runtime, page);
+
+    assert.equal((accessibilityTree.match(/S\$649\.00/g) || []).length, 1, `Expected S$649.00 once in:\n${accessibilityTree}`);
+    assert.equal((accessibilityTree.match(/S\$803\.64/g) || []).length, 1, `Expected S$803.64 once in:\n${accessibilityTree}`);
+    assert.equal((accessibilityTree.match(/€49,99/g) || []).length, 1, `Expected €49,99 once in:\n${accessibilityTree}`);
+    assert.ok(accessibilityTree.includes('S$999.00 [strikethrough]'), `Expected struck-through S$999.00 in:\n${accessibilityTree}`);
+    assert.equal((accessibilityTree.match(/0% claimed/g) || []).length, 1, `Expected 0% claimed once in:\n${accessibilityTree}`);
+    assert.ok(!accessibilityTree.includes('0% was claimed'), `Did not expect sr-only 0% was claimed in:\n${accessibilityTree}`);
+    assert.equal((accessibilityTree.match(/combobox "Quantity:"/g) || []).length, 1, `Expected Quantity combobox once in:\n${accessibilityTree}`);
+    assert.ok(accessibilityTree.includes('combobox "Quantity:" (value: "1")'), `Expected Quantity value 1 in:\n${accessibilityTree}`);
+    assert.ok(
+      accessibilityTree.includes('link "You must be signed in to fork a repository (14k)"'),
+      `Expected Pass 2 to recover omitted counter badge 14k on aria-label link:\n${accessibilityTree}`
+    );
+    assert.ok(!accessibilityTree.includes('(Star)'), `Did not expect redundant (Star) suffix on Star125k:\n${accessibilityTree}`);
+    assert.ok(!accessibilityTree.includes('text "14k"'), `Did not expect standalone text "14k" line:\n${accessibilityTree}`);
+    assert.ok(!accessibilityTree.includes('DECORATIVE_HIDDEN_BADGE'), `Did not expect decorative aria-hidden text:\n${accessibilityTree}`);
+    assert.ok(!accessibilityTree.includes('SCREEN_READER_ONLY_SKIP'), `Did not expect sr-only text:\n${accessibilityTree}`);
+
+    const price803Idx = accessibilityTree.indexOf('S$803.64');
+    const claimedIdx = accessibilityTree.indexOf('0% claimed');
+    const learnIdx = accessibilityTree.indexOf('Learn More.');
+    const qtyIdx = accessibilityTree.indexOf('combobox "Quantity:"');
+    const addIdx = accessibilityTree.indexOf('Add to cart');
+    assert.ok(price803Idx >= 0 && claimedIdx > price803Idx, `Expected S$803.64 before 0% claimed:\n${accessibilityTree}`);
+    assert.ok(learnIdx >= 0 && qtyIdx > learnIdx && addIdx > qtyIdx, `Expected Quantity between Learn More. and Add to cart:\n${accessibilityTree}`);
+
+    const qtyTarget = Array.from(runtime.axTargetMap.values()).find((v: any) => v && v.role === 'combobox' && v.name === 'Quantity:') as any;
+    assert.ok(qtyTarget, 'Expected Quantity target in axTargetMap');
+    const qtyTag = await page.evaluate((rk: string) => (window as any).__aiRefs?.get(rk)?.tagName, qtyTarget.refKey);
+    assert.equal(qtyTag, 'SELECT', `Expected Quantity ref to target SELECT, got ${qtyTag}`);
+  } finally {
+    await context.close();
+  }
+});
+
+test('34. Pass 2 recovers prices beneath transparent stretched-link overlays and header aria-hidden counts paired with sr-only labels', async () => {
+  const context = await sharedBrowser!.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    const page = await context.newPage();
+    await page.setContent(`<!doctype html><html><body style="margin:0;font-family:sans-serif;">
+      <style>
+        .u-a11y-h {
+          position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+          overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+        }
+        .product-card__body { position: relative; width: 280px; height: 360px; border: 1px solid #eee; }
+        .product-card__link-overlay {
+          font-size: 0; display: block;
+          position: absolute; top: 0; left: 0; bottom: 0; right: 0; z-index: 1;
+        }
+        .product-card__info { position: relative; padding: 12px; }
+      </style>
+      <header style="padding:16px 24px;">
+        <div style="display:flex;align-items:baseline;gap:8px;">
+          <h1 style="margin:0;">Air Max</h1>
+          <span>
+            <span aria-hidden="true">(311)</span>
+            <span class="u-a11y-h">311 Results</span>
+          </span>
+        </div>
+        <div>
+          <span aria-hidden="true">1</span>
+          <span class="u-a11y-h">Step 10</span>
+        </div>
+      </header>
+      <main style="padding:24px;">
+        <div class="product-card__body" data-testid="product-card">
+          <a class="product-card__link-overlay" href="https://example.com/shoe">Nike SB Air Max 95</a>
+          <div class="product-card__info">
+            <div class="product-card__title">Nike SB Air Max 95</div>
+            <div class="product-card__subtitle">Skate Shoes</div>
+            <div role="link" data-testid="product-card__price" style="margin-top:8px;">
+              <div data-testid="product-price">S$269</div>
+              <div data-testid="product-price-reduced" style="text-decoration:line-through;">S$329</div>
+            </div>
+            <div>Available in SNKRS</div>
+          </div>
+        </div>
+      </main>
+    </body></html>`);
+
+    const runtime = createMockRuntime(page, context);
+    const { accessibilityTree } = await renderViewportText(runtime, page);
+
+    assert.equal((accessibilityTree.match(/\(311\)/g) || []).length, 1, `Expected (311) result count once in:\n${accessibilityTree}`);
+    assert.ok(!accessibilityTree.includes('311 Results'), `Did not expect sr-only 311 Results in:\n${accessibilityTree}`);
+    assert.ok(!accessibilityTree.includes('text "1"'), `Did not expect decorative aria-hidden "1" matching "Step 10" in:\n${accessibilityTree}`);
+    assert.equal((accessibilityTree.match(/card "Nike SB Air Max 95"/g) || []).length, 1, `Expected Nike card group not to split:\n${accessibilityTree}`);
+    assert.ok(accessibilityTree.includes('  text "(311)"'), `Expected (311) indented inside header:\n${accessibilityTree}`);
+    assert.equal((accessibilityTree.match(/S\$269/g) || []).length, 1, `Expected S$269 price once in:\n${accessibilityTree}`);
+    assert.ok(accessibilityTree.includes('S$329 [strikethrough]'), `Expected struck-through S$329 in:\n${accessibilityTree}`);
+    assert.ok(!accessibilityTree.includes('text "Nike SB Air Max 95"'), `Did not expect duplicate standalone title text:\n${accessibilityTree}`);
   } finally {
     await context.close();
   }

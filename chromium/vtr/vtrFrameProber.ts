@@ -4,6 +4,7 @@ import { registerBrowserContainerGrouping } from './browserContainerGrouping.ts'
 import { registerBrowserDomObserver } from './browserDomObserver.ts';
 import { runBrowserVtrRender } from './browserDomWalker.ts';
 import { registerBrowserNamingAndIcons } from './browserNamingAndIcons.ts';
+import { registerBrowserPaintGapPass } from './browserPaintGapPass.ts';
 import { registerBrowserPortalDiscovery } from './browserPortalDiscovery.ts';
 import { registerBrowserRoleResolver } from './browserRoleResolver.ts';
 import { registerBrowserTableHeaders } from './browserTableHeaders.ts';
@@ -16,7 +17,7 @@ import type {
   VtrFrameEvalResult,
 } from './types.ts';
 
-const VTR_HELPERS_VERSION = 11;
+const VTR_HELPERS_VERSION = 23;
 
 const readyVtrFrames = new WeakSet<Frame>();
 
@@ -28,6 +29,7 @@ const VTR_HELPERS_INSTALL_SRC = [
   `(${registerBrowserVisibility.toString()})();`,
   `(${registerBrowserTableHeaders.toString()})();`,
   `(${registerBrowserRoleResolver.toString()})();`,
+  `(${registerBrowserPaintGapPass.toString()})();`,
   `window.__aiVtrRun = ${runBrowserVtrRender.toString()};`,
   `window.__aiVtrReady = ${VTR_HELPERS_VERSION};`,
 ].join('\n');

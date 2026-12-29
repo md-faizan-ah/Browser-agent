@@ -10,14 +10,15 @@ export function createBrowserRouter(): Router {
   const router = Router();
 
   // 1. Get Live Browser State (from active manager: Local Firefox or Cloud Chromium)
-  router.get('/api/firefox/state', async (_req: Request, res: Response) => {
+  router.get('/api/firefox/state', async (req: Request, res: Response) => {
     try {
+      const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
       const manager = getActiveBrowserManager();
       const state =
         manager === chromiumManager
           ? await chromiumManager.getState({
-              allowReuse: true,
-              maxAgeMs: 2500,
+              allowReuse: !forceFresh,
+              maxAgeMs: forceFresh ? 0 : 2500,
               skipScreenshot: chromiumManager.hasScreencastSubscribers(),
             })
           : await manager.getState();
@@ -430,32 +431,15 @@ export function createBrowserRouter(): Router {
         return res.status(400).json({ success: false, error: 'select_option is not supported by the active browser manager.' });
       }
 
-      if (action === 'find_text') {
-        const rawQueries = Array.isArray(params.queries)
-          ? params.queries.map((q: any) => String(q || '').trim()).filter(Boolean).join('|')
-          : '';
-        const query = String(rawQueries || params.text || params.value || params.target || '').trim();
-        if (!query) {
-          return res.status(400).json({ success: false, error: 'find_text requires non-empty text.' });
-        }
-        if ('findText' in mgr) {
-          const result = await (mgr as any).findText(query, actionOpts);
+      if (action === 'read_page') {
+        const partNum = Math.max(1, Math.round(coerceFiniteNumber(params.part ?? params.chunk ?? params.value ?? params.text) ?? 1));
+        if ('readPage' in mgr) {
+          const result = isChromium
+            ? await (mgr as any).readPage(partNum, actionOpts)
+            : await (mgr as any).readPage(partNum);
           return res.json(result);
         }
-        return res.status(400).json({ success: false, error: 'find_text is not supported by the active browser manager.' });
-      }
-
-      if (action === 'scroll_to_text') {
-        const query = String(params.text || params.value || params.target || '').trim();
-        if (!query) {
-          return res.status(400).json({ success: false, error: 'scroll_to_text requires non-empty text.' });
-        }
-        if ('scrollToText' in mgr) {
-          const result = await mgr.scrollToText(query, actionOpts);
-          return res.json(result);
-        }
-        const state = await mgr.scroll('down', 500);
-        return res.json({ success: true, state });
+        return res.status(400).json({ success: false, error: 'read_page is not supported by the active browser manager.' });
       }
 
       if (action === 'zoom_inspect') {

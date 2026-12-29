@@ -163,6 +163,28 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
     customThoughtActive: boolean
   ): string {
     if (!schema) return '';
+    if (!schema?.properties?.action) {
+      if (schema?.properties?.decision && schema?.properties?.todo) {
+        return [
+          '',
+          '### REQUIRED STRICT DIRECTOR JSON FORMAT:',
+          'Respond with ONLY a single valid JSON object (no markdown fences, no prose outside JSON).',
+          'REQUIRED top-level keys:',
+          '- "thought" (string): Brief 1-3 sentence reasoning.',
+          '- "decision" (string — ALWAYS REQUIRED): MUST be one of "reply" | "run_browser" | "ask_user" | "finish".',
+          '- "todo" (array): [{ "id": string, "title": string, "status": "pending"|"in_progress"|"done"|"blocked", "evidence"?: string }].',
+          '- "mission" (REQUIRED object when decision="run_browser"): { "goal": string, "max_steps": number (1-20), "mode": "continue"|"fresh_mission", "hints"?: string }.',
+          '- "message" (REQUIRED non-empty string when decision is "reply" | "ask_user" | "finish"): Final grounded user message.',
+          'Example run_browser: {"thought":"Search catalog shows an unvisited candidate matching constraints.","decision":"run_browser","todo":[{"id":"1","title":"Inspect Candidate 1","status":"in_progress"}],"mission":{"goal":"Open the selected candidate URL, verify all requested details on its page, save them to agent_memory, and call finish.","max_steps":6,"mode":"continue","hints":"Call open_tab with the exact URL then read_page({ part: 1 }) -> part 2 if needed."}}',
+        ].join('\n');
+      }
+      return [
+        '',
+        '### REQUIRED STRICT JSON OUTPUT FORMAT:',
+        'Respond with ONLY a single valid JSON object (no markdown fences, no commentary outside JSON) strictly matching this JSON Schema:',
+        JSON.stringify(schema),
+      ].join('\n');
+    }
     const includeThought =
       customThoughtActive && !nativeReasoningActive && Boolean(schema?.properties?.thought);
     const includePlannerFields = Boolean(
@@ -181,8 +203,8 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
             '- thought (string): STRICTLY 1-2 short sentences (under 35 words / <= 250 chars max). State ONLY the immediate gap + next move; NEVER enumerate elements or ramble. Example: "Menu opened; clicking [el-12] Blank page."',
           ]
         : []),
-      `- action (object): { "type": string, "summary": string (REQUIRED concise action summary), plus action-specific fields: "target" ("el-X" for primary click/double_click/type/select_option/hover/right_click/drag_and_drop; OMIT target on type to type directly into currently focused cell/editor), "text" (query text for find_text [PREFERRED on long pages; supports "|" multi-term like "term1|term2"], visible label for secondary click_visual NEVER "el-X", OR exact phrase for scroll_to_text), "x"/"y" (for double_click coords, secondary click_at, click_visual disambiguation, pane scroll, OR drag_and_drop end coords), "from_x"/"from_y" (drag_and_drop start coords on <canvas>/sliders), "path" (array of {x,y} waypoints for drawing continuous strokes/shapes on <canvas>), "value" (text for type — supports "\\t" for Tab/next column and "\\n" for Enter/next row — or option for select_option), "submit", "clear" (for type, default true when target given, false when target omitted), "url", "direction", "amount", "key" (supports combos like "Control+a", "Shift+Enter"), "source" ("el-X" for drag_and_drop start), "tab_id" (exact tab_id like "tab-2" without brackets for switch_tab/close_tab)${includePlannerFields ? ', "why_failed" (REQUIRED when action.type="request_replan": explain why the current sub-task plan failed so the Planner can revise it)' : ''} }`,
-      '- agent_memory (object — REQUIRED on EVERY turn; pass {} to keep unchanged): { "add_info"?: string[], "update_info"?: [{"id": number, "text": string}], "del_info"?: number[], "failed_routes"?: [{"route": string, "reason": string}] }. Save literally ANYTHING and lots of details (up to 50 items / 8,000 chars: prices, ratings, options, specs, box contents, return policies, candidates, URLs, notes, drafts). All sub-keys are optional — e.g. {} or {"add_info":["YUNZII C75 | S$64.95 | 4.8 stars"]}.',
+      `- action (object): { "type": string, "summary": string (REQUIRED concise action summary), plus action-specific fields: "target" ("el-X" for primary click/double_click/type/select_option/hover/right_click/drag_and_drop; OMIT target on type to type directly into currently focused cell/editor), "text" (visible label for secondary click_visual NEVER "el-X"), "part" (1-indexed integer for read_page, e.g. 1 then 2 then 3 — reads full clean page text in sequential chunks without click IDs), "x"/"y" (for double_click coords, secondary click_at, click_visual disambiguation, pane scroll, OR drag_and_drop end coords), "from_x"/"from_y" (drag_and_drop start coords on <canvas>/sliders), "path" (array of {x,y} waypoints for drawing continuous strokes/shapes on <canvas>), "value" (text for type — supports "\\t" for Tab/next column and "\\n" for Enter/next row — or option for select_option), "submit", "clear" (for type, default true when target given, false when target omitted), "url", "direction", "amount", "key" (supports combos like "Control+a", "Shift+Enter"), "source" ("el-X" for drag_and_drop start), "tab_id" (exact tab_id like "tab-2" without brackets for switch_tab/close_tab)${includePlannerFields ? ', "why_failed" (REQUIRED when action.type="request_replan": explain why the current sub-task plan failed so the Planner can revise it)' : ''} }`,
+      '- agent_memory (object — REQUIRED on EVERY turn; pass {} on routine clicks/navigation/UI steps): { "add_info"?: string[], "update_info"?: [{"id": number, "text": string}], "del_info"?: number[], "failed_routes"?: [{"route": string, "reason": string}] }. Your 50-slot / 12,000-char durable fact sheet once old turns drop off history: save ONLY concrete verified facts/specs/prices/URLs/disqualifications (1 entry per item; extend via update_info), NEVER temporary UI states ("menu open"), step plans, or duplicates. Example: {} or {"add_info":["Candidate A | $49 | confirmed option X & Y"]}.',
       `- should_call_myself (boolean): Autonomous loop flag. Set TRUE on every mid-task browser action (click, type, navigate, scroll, open_tab, switch_tab, request_screenshot${includePlannerFields ? ', request_replan' : ''}, etc.) whenever more steps remain. Set FALSE ONLY when finished (action.type="finish", task_status="stop") OR pausing to wait for user reply, choice, confirmation, or login (action.type="wait", task_status="pause").`,
       '- task_status ("processing"|"pause"|"stop"): "processing" whenever should_call_myself=true; "pause" when waiting for human input/reply/login; "stop" when finished',
       ...(requireAgentText
@@ -200,7 +222,7 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
       includePlannerFields
         ? '- task (object, optional): OMIT on normal steps (harness preserves [ACTIVE TASK STATE]); include ONLY to update { "completed_sub_task_ids"?: string[], "active_sub_task_id"?: string, "title"?: string, "summary"?: string, "approach"?: string, "status"?: string }.'
         : '- task (object, optional): OMIT on normal steps (harness preserves [ACTIVE TASK STATE]); include ONLY to update { "title"?: string, "summary"?: string, "approach"?: string, "status"?: string }.',
-      'Close "action" with "}" BEFORE top-level "agent_memory", "agent_text", "should_call_myself", and "task_status". Mid-task example: {"action":{"type":"find_text","text":"box|return|warranty","summary":"Search page for box contents and return policy"},"agent_memory":{"add_info":["YUNZII C75 | S$64.95 | 4.8 stars"]},"should_call_myself":true,"task_status":"processing"} | Finish example: {"action":{"type":"finish","summary":"..."},"agent_memory":{},"agent_text":"Complete grounded answer here.","should_call_myself":false,"task_status":"stop"}',
+      'Close "action" with "}" BEFORE top-level "agent_memory", "agent_text", "should_call_myself", and "task_status". Mid-task example: {"action":{"type":"read_page","part":1,"summary":"Read part 1 of page content for details and policies"},"agent_memory":{"add_info":["Candidate A | $49 | confirmed option X & Y"]},"should_call_myself":true,"task_status":"processing"} | Finish example: {"action":{"type":"finish","summary":"..."},"agent_memory":{},"agent_text":"Complete grounded answer here.","should_call_myself":false,"task_status":"stop"}',
     ].join('\n');
   }
 
@@ -467,12 +489,35 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
       if (!res.ok) {
         const bodyText = await res.text().catch(() => '');
         const isConfigOrAuth = res.status === 401 || res.status === 403 || res.status === 404 || res.status === 400;
+        const isTransientUpstream =
+          res.status === 429 ||
+          res.status === 500 ||
+          res.status === 502 ||
+          res.status === 503 ||
+          res.status === 504 ||
+          res.status === 520 ||
+          res.status === 522 ||
+          res.status === 524;
+        const retryAfterRaw = res.headers.get('retry-after');
+        let retryAfterMs: number | undefined;
+        if (res.status === 429 && retryAfterRaw) {
+          const asNum = Number(retryAfterRaw);
+          if (Number.isFinite(asNum) && asNum > 0) {
+            retryAfterMs = Math.min(15_000, Math.round(asNum * 1000));
+          } else {
+            const parsedDate = Date.parse(retryAfterRaw);
+            if (Number.isFinite(parsedDate)) {
+              const delta = parsedDate - Date.now();
+              if (delta > 0) retryAfterMs = Math.min(15_000, delta);
+            }
+          }
+        }
         throw new LlmDiagnosticError(
           `Custom LLM HTTP ${res.status} (${targetUrl}): ${bodyText.slice(0, 320)}`,
           {
             origin: isConfigOrAuth ? 'code' : 'inference',
             category: isConfigOrAuth ? 'AUTH_OR_CONFIG_ERROR' : 'INFERENCE_UPSTREAM_HTTP_ERROR',
-            retryable: false,
+            retryable: isTransientUpstream,
             diagnostics: {
               provider: 'custom',
               model: modelName,
@@ -484,6 +529,7 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
               usedResponseFormat: includeResponseFormat,
               rawSnippet: bodyText.slice(0, 260),
               detail: `Upstream HTTP ${res.status}`,
+              ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
             },
           }
         );
@@ -827,7 +873,14 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
           retryEvents.push(evt);
           request.onRetry?.(evt);
           await new Promise<void>((resolve) => {
-            const t = setTimeout(resolve, Math.min(400, 150 * (retryIndex + 1)));
+            const delayMs =
+              diagErr.diagnostics?.httpStatus === 429
+                ? Math.min(
+                    15_000,
+                    Math.max(2500 * (retryIndex + 1), diagErr.diagnostics.retryAfterMs || 0)
+                  )
+                : Math.min(400, 150 * (retryIndex + 1));
+            const t = setTimeout(resolve, delayMs);
             if (request.signal) {
               request.signal.addEventListener('abort', () => {
                 clearTimeout(t);
@@ -855,11 +908,7 @@ export class OpenAiCompatibleAdapter implements LlmProviderAdapter {
         const parsed = parseModelJsonResponse(rawText, {
           requireActionObject,
           requireAgentTextOnFinish: requireActionObject && retryIndex < maxRetries,
-          requireAgentMemory:
-            requireActionObject &&
-            Array.isArray(request.responseSchema?.required) &&
-            request.responseSchema.required.includes('agent_memory') &&
-            retryIndex < maxRetries,
+          requireAgentMemory: false,
           provider: 'custom',
           model: responseModel,
           attempt,

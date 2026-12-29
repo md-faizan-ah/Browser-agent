@@ -271,6 +271,33 @@ export function registerBrowserPortalDiscovery(): void {
         inlinePopupHints++;
         return;
       }
+      const pelRole = (pel.getAttribute('role') || '').toLowerCase();
+      if (
+        pelRole === 'dialog' &&
+        pel.tagName !== 'DIALOG' &&
+        pel.getAttribute('aria-modal') !== 'true'
+      ) {
+        const ownZ = parseInt(pcs.zIndex || '0', 10);
+        let isFloatingDialogLayer =
+          pcs.position === 'fixed' ||
+          (pcs.position === 'absolute' && (pel.parentElement === body || (Number.isFinite(ownZ) && ownZ >= 10)));
+        if (!isFloatingDialogLayer) {
+          let pAnc = pel.parentElement;
+          for (let up = 0; up < 3 && pAnc && pAnc !== body && pAnc !== document.documentElement; up++, pAnc = pAnc.parentElement) {
+            const pAncCs = window.getComputedStyle(pAnc);
+            if (!pAncCs) continue;
+            const pAncZ = parseInt(pAncCs.zIndex || '0', 10);
+            if (
+              pAncCs.position === 'fixed' ||
+              (pAncCs.position === 'absolute' && Number.isFinite(pAncZ) && pAncZ >= 10)
+            ) {
+              isFloatingDialogLayer = true;
+              break;
+            }
+          }
+        }
+        if (!isFloatingDialogLayer) return;
+      }
       const parsedZ = parseInt(pcs.zIndex || '0', 10);
       seenPortalCandidate.add(pel);
       candidatePortalEls.push({ el: pel, z: Number.isFinite(parsedZ) ? parsedZ : 0 });

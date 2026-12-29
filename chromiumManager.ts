@@ -688,6 +688,7 @@ class ChromiumManager {
       hasCanvas,
       hasWorkspaceCanvas,
       uiProfile,
+      searchCatalog,
       focusedElement,
       quickDomSig,
       pageScrollYVal,
@@ -799,6 +800,7 @@ class ChromiumManager {
       hasCanvas,
       hasWorkspaceCanvas,
       uiProfile,
+      ...(Array.isArray(searchCatalog) && searchCatalog.length > 0 ? { searchCatalog } : {}),
       elementLinks,
       elementCount,
       focusedElement,
@@ -1130,15 +1132,11 @@ class ChromiumManager {
     return inputActions.selectOption(this.runtime, target, optionValue, options);
   }
 
-  public findText(
-    query: string | string[],
-    options?: { skipScreenshot?: boolean; maxMatches?: number }
+  public readPage(
+    part: number = 1,
+    options?: { skipScreenshot?: boolean; maxChunkChars?: number }
   ) {
-    return spatialAndMacroActions.findText(this.runtime, query, options);
-  }
-
-  public scrollToText(query: string, options?: { skipScreenshot?: boolean }) {
-    return spatialAndMacroActions.scrollToText(this.runtime, query, options);
+    return spatialAndMacroActions.readPage(this.runtime, part, options);
   }
 
   public smartWait(options?: { skipScreenshot?: boolean }) {

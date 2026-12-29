@@ -24,9 +24,10 @@ function ViewportOnlyBrowser() {
 
   const isScreencastConnectedRef = useRef<boolean>(false);
 
-  const fetchBrowserState = async () => {
+  const fetchBrowserState = async (forceFresh: boolean = false) => {
     try {
-      const res = await fetch('/api/firefox/state');
+      const url = forceFresh === true ? '/api/firefox/state?fresh=1' : '/api/firefox/state';
+      const res = await fetch(url, { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
         if (data.success) {

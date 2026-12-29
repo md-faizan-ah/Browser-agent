@@ -13,6 +13,7 @@ import {
   RealBrowserStateResponse,
   ModelInputInspector,
   AgentMemory,
+  DirectorState,
   LlmPublicConfig,
   StreamingTurnState,
 } from '../types/browser';
@@ -22,7 +23,7 @@ import { ModelInputWindow } from './browser/ModelInputWindow';
 import { LocalBrowserModal } from './browser/LocalBrowserModal';
 import { ProxyTunnelModal } from './browser/ProxyTunnelModal';
 import { ModelSettingsModal } from './browser/ModelSettingsModal';
-import { BenchmarkModal } from './benchmark/BenchmarkModal';
+import { BenchmarkPanel } from './benchmark/BenchmarkPanel';
 
 export default function StudioWorkbench() {
   const isSidebarView =
@@ -38,7 +39,12 @@ export default function StudioWorkbench() {
   const [showExtensionModal, setShowExtensionModal] = useState<boolean>(false);
   const [showProxyModal, setShowProxyModal] = useState<boolean>(false);
   const [showModelModal, setShowModelModal] = useState<boolean>(false);
-  const [showBenchmarkModal, setShowBenchmarkModal] = useState<boolean>(false);
+  const [showBenchmarkPanel, setShowBenchmarkPanel] = useState<boolean>(false);
+  const [benchmarkRunProgress, setBenchmarkRunProgress] = useState<{
+    running: boolean;
+    finished: number;
+    total: number;
+  }>({ running: false, finished: 0, total: 0 });
   const [llmConfig, setLlmConfig] = useState<LlmPublicConfig | null>(null);
   const isModelConfigured = Boolean(llmConfig?.custom?.baseUrl && llmConfig?.custom?.model);
   const [activeTarget, setActiveTarget] = useState<'cloud' | 'extension'>(
@@ -54,6 +60,9 @@ export default function StudioWorkbench() {
   const [taskStatus, setTaskStatus] = useState<TaskStatus>('stop');
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [isPlanning, setIsPlanning] = useState<boolean>(false);
+  const [directorEnabled, setDirectorEnabled] = useState<boolean>(true);
+  const [isDirecting, setIsDirecting] = useState<boolean>(false);
+  const [directorState, setDirectorState] = useState<DirectorState | null>(null);
   const [processingRetryStatus, setProcessingRetryStatus] = useState<{
     retryNumber: number;
     maxRetries: number;
@@ -90,9 +99,10 @@ export default function StudioWorkbench() {
   const isScreencastConnectedRef = useRef<boolean>(false);
 
   // Fetch real Chromium or Firefox browser state from server
-  const fetchBrowserState = async () => {
+  const fetchBrowserState = async (forceFresh: boolean = false) => {
     try {
-      const res = await fetch('/api/firefox/state');
+      const url = forceFresh === true ? '/api/firefox/state?fresh=1' : '/api/firefox/state';
+      const res = await fetch(url, { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
         if (data.success) {
@@ -184,6 +194,13 @@ export default function StudioWorkbench() {
     setIsProcessing(running);
     isProcessingRef.current = running;
     setIsPlanning(Boolean(run.isPlanning));
+    if (typeof run.directorEnabled === 'boolean') {
+      setDirectorEnabled(run.directorEnabled);
+    }
+    setIsDirecting(Boolean(run.isDirecting || run.directorState?.isDirecting));
+    if (run.directorState !== undefined) {
+      setDirectorState(run.directorState || null);
+    }
     setLastAction(run.lastAction || null);
     setModelInputInspector(run.modelInputInspector || null);
     setStreamingTurn(run.streamingTurn || null);
@@ -321,11 +338,21 @@ export default function StudioWorkbench() {
           if (d.isPlanning !== undefined) {
             setIsPlanning(Boolean(d.isPlanning));
           }
+          if (typeof d.directorEnabled === 'boolean') {
+            setDirectorEnabled(d.directorEnabled);
+          }
+          if (d.isDirecting !== undefined) {
+            setIsDirecting(Boolean(d.isDirecting));
+          }
+          if (d.directorState !== undefined) {
+            setDirectorState(d.directorState || null);
+          }
           if (d.activeTask !== undefined) {
             setActiveTask(d.activeTask);
           }
           if (!running) {
             setIsPlanning(false);
+            setIsDirecting(false);
             setStreamingTurn(null);
             setProcessingRetryStatus(null);
           }
@@ -386,6 +413,9 @@ export default function StudioWorkbench() {
           setIsProcessing(running);
           isProcessingRef.current = running;
           if (d.isPlanning !== undefined) setIsPlanning(Boolean(d.isPlanning));
+          if (typeof d.directorEnabled === 'boolean') setDirectorEnabled(d.directorEnabled);
+          if (d.isDirecting !== undefined) setIsDirecting(Boolean(d.isDirecting));
+          if (d.directorState !== undefined) setDirectorState(d.directorState || null);
           appendUniqueMessage(d.message);
 
           if (d.browserState) {
@@ -623,6 +653,7 @@ export default function StudioWorkbench() {
         runId: runIdRef.current,
         prompt: trimmed,
         target: activeTargetRef.current,
+        directorEnabled,
       });
       if (run) {
         applyRunSnapshot(run);
@@ -672,6 +703,20 @@ export default function StudioWorkbench() {
       if (run) applyRunSnapshot(run);
     } catch (err) {
       console.error('Failed to resume run:', err);
+    }
+  };
+
+  const handleToggleDirector = async (enabled: boolean) => {
+    setDirectorEnabled(enabled);
+    try {
+      const run = await sendAgentWsCommand({
+        type: 'set_director_mode',
+        runId: runIdRef.current,
+        enabled,
+      });
+      if (run) applyRunSnapshot(run);
+    } catch (err) {
+      console.error('Failed to switch Director mode:', err);
     }
   };
 
@@ -751,6 +796,10 @@ export default function StudioWorkbench() {
             taskStatus={taskStatus}
             isProcessing={isProcessing}
             isPlanning={isPlanning}
+            directorEnabled={directorEnabled}
+            isDirecting={isDirecting}
+            directorState={directorState}
+            onToggleDirector={handleToggleDirector}
             processingRetryStatus={processingRetryStatus}
             streamingTurn={streamingTurn}
             onSendMessage={(prompt) => handleSendMessage(prompt)}
@@ -845,10 +894,21 @@ export default function StudioWorkbench() {
           </button>
 
           <button
-            onClick={() => setShowBenchmarkModal(true)}
-            className="px-2.5 py-1.5 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05] transition-colors whitespace-nowrap"
+            onClick={() => setShowBenchmarkPanel((prev) => !prev)}
+            className={`px-2.5 py-1.5 rounded-md transition-colors whitespace-nowrap flex items-center gap-1.5 ${
+              showBenchmarkPanel
+                ? 'bg-zinc-200 text-zinc-950 font-medium'
+                : benchmarkRunProgress.running
+                  ? 'text-sky-300 bg-sky-500/10 hover:bg-sky-500/20'
+                  : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05]'
+            }`}
           >
-            Benchmark
+            <span>Benchmark</span>
+            {benchmarkRunProgress.running && benchmarkRunProgress.total > 0 && (
+              <span className="font-mono tabular-nums text-[11px]">
+                {benchmarkRunProgress.finished}/{benchmarkRunProgress.total}
+              </span>
+            )}
           </button>
 
           <a
@@ -906,20 +966,31 @@ export default function StudioWorkbench() {
           />
         </div>
 
-        <AgentChatWidget
-          messages={messages}
-          activeTask={activeTask}
-          taskStatus={taskStatus}
-          isProcessing={isProcessing}
-          isPlanning={isPlanning}
-          processingRetryStatus={processingRetryStatus}
-          streamingTurn={streamingTurn}
-          onSendMessage={(prompt) => handleSendMessage(prompt)}
-          onStopTask={handleStopTask}
-          onPauseTask={handlePauseTask}
-          onResumeTask={handleResumeTask}
-          currentDomTokens={realBrowserState?.accessibilityTree?.length || 0}
-        />
+        {showBenchmarkPanel ? (
+          <BenchmarkPanel
+            onClose={() => setShowBenchmarkPanel(false)}
+            onStatusChange={setBenchmarkRunProgress}
+          />
+        ) : (
+          <AgentChatWidget
+            messages={messages}
+            activeTask={activeTask}
+            taskStatus={taskStatus}
+            isProcessing={isProcessing}
+            isPlanning={isPlanning}
+            directorEnabled={directorEnabled}
+            isDirecting={isDirecting}
+            directorState={directorState}
+            onToggleDirector={handleToggleDirector}
+            processingRetryStatus={processingRetryStatus}
+            streamingTurn={streamingTurn}
+            onSendMessage={(prompt) => handleSendMessage(prompt)}
+            onStopTask={handleStopTask}
+            onPauseTask={handlePauseTask}
+            onResumeTask={handleResumeTask}
+            currentDomTokens={realBrowserState?.accessibilityTree?.length || 0}
+          />
+        )}
       </div>
 
       {/* Bottom Model Payload Inspector */}
@@ -954,12 +1025,6 @@ export default function StudioWorkbench() {
           onConfigUpdated={(cfg) => setLlmConfig(cfg)}
         />
       )}
-
-      {/* Isolated WebVoyager Benchmark Modal */}
-      <BenchmarkModal
-        isOpen={showBenchmarkModal}
-        onClose={() => setShowBenchmarkModal(false)}
-      />
     </div>
   );
 }

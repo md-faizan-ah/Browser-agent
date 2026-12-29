@@ -36,10 +36,11 @@ const ACTION_TYPE_ALIASES: Record<string, string> = {
   macro: 'run_macro',
   scroll_page: 'scroll',
   scroll_view: 'scroll',
-  search_text: 'find_text',
-  search_page: 'find_text',
-  ctrl_f: 'find_text',
-  scroll_text: 'scroll_to_text',
+  read: 'read_page',
+  read_chunk: 'read_page',
+  read_full_page: 'read_page',
+  page_text: 'read_page',
+  next_part: 'read_page',
   back: 'go_back',
   navigate_back: 'go_back',
   history_back: 'go_back',
@@ -303,8 +304,8 @@ export function normalizeUrlForProvenance(rawUrl: string, stripTracking: boolean
 
 export function extractUrlsFromText(text: string): string[] {
   if (!text) return [];
-  const matches = String(text).match(/https?:\/\/[^\s"'<>)\]]+/gi);
-  return matches ? matches.map((m) => m.replace(/[.,;:!?]+$/, '')) : [];
+  const matches = String(text).match(/https?:\/\/[^\s"'<>()[\]{}]+/gi);
+  return matches ? matches.map((m) => m.replace(/[.,;:!?}]+$/, '')) : [];
 }
 
 export function validateNavigationUrlProvenance(
@@ -386,6 +387,11 @@ export function validateNavigationUrlProvenance(
     if (context.preState.accessibilityTree) {
       for (const u of extractUrlsFromText(context.preState.accessibilityTree)) addTrusted(u);
     }
+    if (Array.isArray(context.preState.searchCatalog)) {
+      for (const item of context.preState.searchCatalog) {
+        if (item?.url) addTrusted(item.url);
+      }
+    }
   }
   if (context.agentMemory) {
     const memJson = JSON.stringify(context.agentMemory);
@@ -398,6 +404,9 @@ export function validateNavigationUrlProvenance(
     for (const h of context.history) {
       if (h?.role === 'user' && h?.text) {
         for (const u of extractUrlsFromText(h.text)) addTrusted(u);
+      }
+      if (h?.action_receipt?.tag && h.action_receipt.tag !== 'FAILED' && h?.action_receipt?.summary) {
+        for (const u of extractUrlsFromText(h.action_receipt.summary)) addTrusted(u);
       }
     }
   }
@@ -528,7 +537,7 @@ export function buildActionReceipt(
     };
   }
 
-  if (type === 'navigate' || type === 'open_tab' || type === 'go_back' || urlChanged || tabChanged) {
+  if (type !== 'read_page' && (type === 'navigate' || type === 'open_tab' || type === 'go_back' || urlChanged || tabChanged)) {
     const httpErr = isHttpOrNotFoundErrorState(postState);
     if (httpErr) {
       return {
@@ -851,34 +860,28 @@ export function buildActionReceipt(
     };
   }
 
-  if (type === 'find_text') {
-    const matchCount = Number(res.matchCount || (Array.isArray(res.matches) ? res.matches.length : 0));
+  if (type === 'read_page') {
+    const ok = Boolean(res.success !== false);
+    const partNum = Number(res.part || 1);
+    const totalNum = Number(res.totalParts || 1);
     return {
-      tag: matchCount > 0 ? 'CONFIRMED_UPDATE' : 'NO_EFFECT',
+      tag: ok ? 'CONFIRMED_UPDATE' : 'FAILED',
       summary: String(
         res.message ||
-          (matchCount > 0
-            ? `find_text found ${matchCount} match(es).`
-            : `find_text found 0 matches.`)
-      ).slice(0, 2200),
+          (ok ? `read_page returned part ${partNum}/${totalNum}.` : 'read_page failed to extract page content.')
+      ).slice(0, 7200),
     };
   }
 
-  if (type === 'scroll' || type === 'scroll_to_text') {
-    const moved = type === 'scroll_to_text' ? res.moved !== false : Boolean(postState?.lastScrollResult?.moved);
+  if (type === 'scroll') {
+    const moved = Boolean(postState?.lastScrollResult?.moved);
     const treeChanged = postTree !== preTree;
-    if (type === 'scroll_to_text' && !moved && res.message) {
-      return {
-        tag: 'NO_EFFECT',
-        summary: String(res.message).slice(0, 450),
-      };
-    }
     return {
       tag: moved && treeChanged ? 'EXECUTED' : 'NO_EFFECT',
       summary:
         moved && treeChanged
-          ? `${type} revealed updated viewport content`
-          : `${type} completed with no new controls/content`,
+          ? `scroll revealed updated viewport content`
+          : `scroll completed with no new controls/content`,
     };
   }
 

@@ -96,6 +96,7 @@ export interface BenchmarkSession {
   taskTimeoutSec: number;
   autoJudge: boolean;
   resetBetweenTasks: boolean;
+  directorEnabled?: boolean;
   siteFilter: string[];
   currentTaskId: string | null;
   createdAt: string;
@@ -137,6 +138,41 @@ export interface StartBenchmarkRequest {
   autoJudge?: boolean;
   resetBetweenTasks?: boolean;
   resetSessionBeforeStart?: boolean;
+  directorEnabled?: boolean;
+}
+
+export interface BenchmarkLiveMessage {
+  id: string;
+  sender: 'user' | 'agent' | 'system';
+  directorRole?: 'director' | 'operator';
+  text: string;
+  thought?: string;
+  actionType?: string;
+  actionSummary?: string;
+  receiptTag?: string;
+  receiptSummary?: string;
+  timestamp: string;
+}
+
+export interface BenchmarkLiveTaskState {
+  sessionId: string;
+  taskId: string;
+  site: string;
+  prompt: string;
+  status: BenchmarkTaskStatus;
+  steps: number;
+  maxSteps: number;
+  directorEnabled: boolean;
+  isDirecting: boolean;
+  activeMissionGoal?: string;
+  currentUrl?: string;
+  currentTitle?: string;
+  cooldownRemainingMs?: number;
+  cooldownReason?: string;
+  streamingThought?: string;
+  streamingText?: string;
+  retryStatus?: { retryNumber: number; maxRetries: number; category: string } | null;
+  recentMessages: BenchmarkLiveMessage[];
 }
 
 export interface BenchmarkStateResponse {
@@ -154,4 +190,5 @@ export interface BenchmarkStateResponse {
   }>;
   remoteDatasets: BenchmarkRemoteDatasetInfo[];
   sessions: BenchmarkSession[];
+  liveTask?: BenchmarkLiveTaskState | null;
 }

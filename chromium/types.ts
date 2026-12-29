@@ -1,5 +1,5 @@
 import type { BrowserContext, Page } from 'patchright';
-import type { UiProfile } from '../src/types/browser.ts';
+import type { SearchCatalogItem, UiProfile } from '../src/types/browser.ts';
 
 export interface RealTabInfo {
   id: string;
@@ -79,6 +79,7 @@ export interface RealBrowserState {
   hasCanvas?: boolean;
   hasWorkspaceCanvas?: boolean;
   uiProfile?: UiProfile;
+  searchCatalog?: SearchCatalogItem[];
   elementLinks?: Record<string, string>;
   elementCount: number;
   rawHtmlLength?: number;

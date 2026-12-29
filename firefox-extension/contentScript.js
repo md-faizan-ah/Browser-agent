@@ -617,37 +617,72 @@
       return true;
     }
 
-    if (action === 'scroll_to_text') {
-      const query = String(params.text || '').trim().toLowerCase();
-      if (!query) {
-        sendResponse({ success: false, message: 'scroll_to_text requires a non-empty text query.' });
-        return true;
+    if (action === 'read_page') {
+      const requestedPart = Math.max(1, Math.round(Number(params.part) || 1));
+      const maxChunkChars = 5500;
+      const lines = [];
+      const seen = new Set();
+      let lastNorm = '';
+      const blocks = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,tr,dt,dd,blockquote,pre'));
+      const docH = Math.max(document.documentElement.scrollHeight || 0, document.body.scrollHeight || 0, window.innerHeight || 800, 1);
+      for (const el of blocks) {
+        if (!(el instanceof Element)) continue;
+        if (el.closest('header, nav, footer, [role="banner"], [role="navigation"], [role="contentinfo"], [aria-hidden="true"], [hidden]')) continue;
+        const cs = window.getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0) continue;
+        const tag = el.tagName.toUpperCase();
+        if (tag !== 'TR' && el.querySelector('h1,h2,h3,h4,h5,h6,p,li,tr,table,ul,ol')) continue;
+        const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt.length < 2 || !/[a-z0-9]/i.test(txt)) continue;
+        const norm = txt.toLowerCase();
+        if (norm === lastNorm || (norm.length > 24 && seen.has(norm))) continue;
+        lastNorm = norm;
+        if (norm.length > 24) seen.add(norm);
+        const pct = Math.max(0, Math.min(100, Math.round(((el.getBoundingClientRect().top + (window.scrollY || 0)) / docH) * 100)));
+        const prefix = /^H[1-6]$/.test(tag) ? '## ' : tag === 'LI' ? '- ' : '';
+        lines.push({ text: `${prefix}${txt.slice(0, 600)}`, pct });
       }
-      const candidates = Array.from(document.querySelectorAll('h1,h2,h3,h4,p,li,a,button,span,div,td,th,label'));
-      let best = null;
-      let bestLen = Infinity;
-      for (const node of candidates) {
-        if (!(node instanceof Element)) continue;
-        const txt = String(node.textContent || '').trim();
-        if (!txt || txt.length > bestLen) continue;
-        if (txt.toLowerCase().includes(query)) {
-          const rect = node.getBoundingClientRect();
-          if (rect.width > 0 || rect.height > 0) {
-            best = node;
-            bestLen = txt.length;
+      const totalChars = lines.reduce((a, b) => a + b.text.length + 1, 0);
+      const chunks = [];
+      if (lines.length === 0) {
+        chunks.push({ text: '(No readable main content found on this page.)', startPct: 0, endPct: 100 });
+      } else {
+        const target = totalChars <= maxChunkChars ? totalChars : totalChars <= maxChunkChars * 3 ? Math.ceil(totalChars / Math.ceil(totalChars / maxChunkChars)) : maxChunkChars;
+        let cur = [];
+        let curLen = 0;
+        let startPct = lines[0].pct;
+        let endPct = lines[0].pct;
+        for (const item of lines) {
+          const addLen = item.text.length + 1;
+          if (cur.length > 0 && curLen + addLen > target && chunks.length < 5) {
+            chunks.push({ text: cur.join('\n'), startPct, endPct });
+            cur = [];
+            curLen = 0;
+            startPct = item.pct;
           }
+          cur.push(item.text);
+          curLen += addLen;
+          endPct = item.pct;
         }
+        if (cur.length > 0) chunks.push({ text: cur.join('\n'), startPct, endPct });
       }
-      if (!best) {
-        sendResponse({ success: false, message: `Text "${params.text}" not found on page.` });
-        return true;
-      }
-      if (typeof best.scrollIntoView === 'function') {
-        best.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-      }
-      setTimeout(() => {
-        sendResponse({ success: true, message: `Scrolled to text "${params.text}"` });
-      }, 200);
+      const totalParts = chunks.length;
+      const actualPart = Math.min(requestedPart, totalParts);
+      const chosen = chunks[actualPart - 1];
+      const percentRange = `${chosen.startPct}%-${Math.max(chosen.startPct, chosen.endPct)}%`;
+      const footer = actualPart >= totalParts
+        ? `\n\n[END OF PAGE — PART ${actualPart}/${totalParts} COMPLETE (~${percentRange} down). You have now read the full page.]`
+        : `\n\n[PART ${actualPart}/${totalParts} COMPLETE (~${percentRange} down). Call read_page({ part: ${actualPart + 1} }) next if needed.]`;
+      sendResponse({
+        success: true,
+        changed: true,
+        part: actualPart,
+        totalParts,
+        percentRange,
+        totalChars,
+        text: chosen.text,
+        message: `read_page(part=${actualPart}/${totalParts}, ~${percentRange} down, ${totalChars} total chars):\n${chosen.text}${footer}`,
+      });
       return true;
     }
 

@@ -6,6 +6,7 @@ import type {
   AgentMemory,
   PersistentTaskRecord,
   PlannerTrace,
+  SearchCatalogItem,
   TaskDbAgentView,
 } from '../../src/types/browser.ts';
 
@@ -23,6 +24,7 @@ export interface PlannerBrowserContext {
   title?: string;
   tabsSummary?: string;
   accessibilityTree?: string;
+  searchCatalog?: SearchCatalogItem[];
 }
 
 export interface PlannedSubTaskDraft {

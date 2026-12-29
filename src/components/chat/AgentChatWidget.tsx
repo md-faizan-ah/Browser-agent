@@ -10,7 +10,13 @@ import {
   CheckCircle2,
   Eye,
 } from 'lucide-react';
-import { AgentTask, ChatMessage, StreamingTurnState, TaskStatus } from '../../types/browser';
+import {
+  AgentTask,
+  ChatMessage,
+  DirectorState,
+  StreamingTurnState,
+  TaskStatus,
+} from '../../types/browser';
 
 interface Props {
   messages: ChatMessage[];
@@ -18,6 +24,10 @@ interface Props {
   taskStatus: TaskStatus;
   isProcessing: boolean;
   isPlanning?: boolean;
+  directorEnabled?: boolean;
+  isDirecting?: boolean;
+  directorState?: DirectorState | null;
+  onToggleDirector?: (enabled: boolean) => void;
   processingRetryStatus?: {
     retryNumber: number;
     maxRetries: number;
@@ -75,6 +85,10 @@ export const AgentChatWidget: React.FC<Props> = ({
   taskStatus,
   isProcessing,
   isPlanning = false,
+  directorEnabled = true,
+  isDirecting = false,
+  directorState = null,
+  onToggleDirector,
   processingRetryStatus,
   streamingTurn,
   onSendMessage,
@@ -121,13 +135,18 @@ export const AgentChatWidget: React.FC<Props> = ({
     setExpandedReasoningIds((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
-  const statusLabel = isProcessing
-    ? 'Working'
-    : taskStatus === 'processing'
-    ? 'Running'
-    : taskStatus === 'pause'
-    ? 'Paused'
-    : 'Ready';
+  const statusLabel = isDirecting
+    ? 'Directing'
+    : isProcessing
+      ? 'Working'
+      : taskStatus === 'processing'
+        ? 'Running'
+        : taskStatus === 'pause'
+          ? 'Paused'
+          : 'Ready';
+
+  const directorTodos = Array.isArray(directorState?.todo) ? directorState!.todo : [];
+  const activeMission = directorState?.activeMission || null;
 
   return (
     <aside
@@ -136,13 +155,19 @@ export const AgentChatWidget: React.FC<Props> = ({
       }`}
     >
       {/* Quiet Header */}
-      <div className="h-11 px-4 border-b border-white/[0.08] flex items-center justify-between shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <h2 className="text-xs font-semibold text-zinc-100 whitespace-nowrap">Agent</h2>
+      <div className="h-11 px-4 border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <h2 className="text-xs font-semibold text-zinc-100 whitespace-nowrap">
+            {directorEnabled ? 'Director' : 'Agent'}
+          </h2>
           <span className="text-zinc-600" aria-hidden="true">·</span>
           <span className="text-xs text-zinc-400 flex items-center gap-1.5 whitespace-nowrap">
-            {(isProcessing || taskStatus === 'processing') && (
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+            {(isProcessing || isDirecting || taskStatus === 'processing') && (
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  isDirecting ? 'bg-sky-400 animate-pulse' : 'bg-emerald-500'
+                }`}
+              />
             )}
             {taskStatus === 'pause' && (
               <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
@@ -152,6 +177,26 @@ export const AgentChatWidget: React.FC<Props> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {onToggleDirector && (
+            <button
+              type="button"
+              onClick={() => onToggleDirector(!directorEnabled)}
+              className={`px-2 py-1 rounded-md text-[11px] font-medium border transition-colors whitespace-nowrap ${
+                directorEnabled
+                  ? 'bg-white/[0.08] text-zinc-100 border-white/[0.14] hover:bg-white/[0.12]'
+                  : 'bg-transparent text-zinc-500 border-white/[0.07] hover:text-zinc-300 hover:bg-white/[0.04]'
+              }`}
+              title={
+                directorEnabled
+                  ? 'Director mode ON (supervisor manages tasks & Browser Agent tool). Click to switch to Solo mode.'
+                  : 'Solo mode ON (standalone Browser Agent). Click to enable Director mode.'
+              }
+              aria-pressed={directorEnabled}
+            >
+              {directorEnabled ? 'Director' : 'Solo'}
+            </button>
+          )}
+
           {taskStatus === 'processing' && onPauseTask && (
             <button
               onClick={onPauseTask}
@@ -187,39 +232,57 @@ export const AgentChatWidget: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Active Task Bar (Minimalist, live Sub-Tasks To-Do) */}
-      {activeTask && (taskStatus === 'processing' || taskStatus === 'pause') && (() => {
-        const subTasks = Array.isArray(activeTask.sub_tasks) ? activeTask.sub_tasks : [];
-        const hasSubTasks = subTasks.length > 0;
-        const completedCount = subTasks.filter((st) => st.status === 'completed').length;
-        const currentSubTask =
-          subTasks.find((st) => st.status === 'active') ||
-          subTasks.find((st) => st.status === 'pending') ||
-          null;
-        const hasExpandablePlan = hasSubTasks || Boolean(activeTask.approach);
+      {/* Active Task Bar (Minimalist, live Director Todo or Sub-Tasks To-Do) */}
+      {(activeTask || (directorEnabled && directorTodos.length > 0)) && (taskStatus === 'processing' || taskStatus === 'pause') && (() => {
+        const subTasks = Array.isArray(activeTask?.sub_tasks) ? activeTask!.sub_tasks : [];
+        const hasDirectorTodos = directorEnabled && directorTodos.length > 0;
+        const hasSubTasks = !hasDirectorTodos && subTasks.length > 0;
+        const completedCount = hasDirectorTodos
+          ? directorTodos.filter((t) => t.status === 'done').length
+          : subTasks.filter((st) => st.status === 'completed').length;
+        const totalCount = hasDirectorTodos ? directorTodos.length : subTasks.length;
+        const currentDirectorTodo = hasDirectorTodos
+          ? directorTodos.find((t) => t.status === 'in_progress') ||
+            directorTodos.find((t) => t.status === 'pending') ||
+            null
+          : null;
+        const currentSubTask = hasSubTasks
+          ? subTasks.find((st) => st.status === 'active') ||
+            subTasks.find((st) => st.status === 'pending') ||
+            null
+          : null;
+        const hasExpandablePlan = hasDirectorTodos || hasSubTasks || Boolean(activeTask?.approach);
 
         return (
           <div className="px-4 py-2.5 border-b border-white/[0.08] bg-[#161619]">
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0 flex-1">
-                <p className="text-xs font-medium text-zinc-100 truncate">{activeTask.title}</p>
-                {isPlanning ? (
+                <p className="text-xs font-medium text-zinc-100 truncate">
+                  {activeMission?.goal || activeTask?.title || 'Active task'}
+                </p>
+                {isDirecting ? (
+                  <p className="text-[11px] text-sky-400/90 truncate mt-0.5">
+                    Director reviewing progress...
+                  </p>
+                ) : isPlanning ? (
                   <p className="text-[11px] text-zinc-400 truncate mt-0.5">
                     Planning sub-tasks...
                   </p>
-                ) : (
-                  !showApproach &&
-                  currentSubTask && (
-                    <p className="text-[11px] text-zinc-400 truncate mt-0.5">
-                      Now: {currentSubTask.title}
-                    </p>
-                  )
-                )}
+                ) : !showApproach && activeMission ? (
+                  <p className="text-[11px] text-zinc-400 truncate mt-0.5">
+                    Mission step {activeMission.steps_used || 0}/{activeMission.max_steps}
+                    {currentDirectorTodo ? ` · ${currentDirectorTodo.title}` : ''}
+                  </p>
+                ) : !showApproach && (currentDirectorTodo || currentSubTask) ? (
+                  <p className="text-[11px] text-zinc-400 truncate mt-0.5">
+                    Now: {currentDirectorTodo ? currentDirectorTodo.title : currentSubTask!.title}
+                  </p>
+                ) : null}
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                {hasSubTasks && (
+                {(hasDirectorTodos || hasSubTasks) && (
                   <span className="text-[11px] font-mono tabular-nums text-zinc-400">
-                    {completedCount}/{subTasks.length}
+                    {completedCount}/{totalCount}
                   </span>
                 )}
                 {hasExpandablePlan && (
@@ -240,13 +303,62 @@ export const AgentChatWidget: React.FC<Props> = ({
 
             {showApproach && hasExpandablePlan && (
               <div className="mt-2 pt-2 border-t border-white/[0.06] space-y-2">
-                {activeTask.last_replan_reason && (
+                {activeTask?.last_replan_reason && (
                   <p className="text-[11px] text-amber-300/90 leading-relaxed">
                     Replanned (rev {activeTask.plan_revision || 1}): {activeTask.last_replan_reason}
                   </p>
                 )}
 
-                {hasSubTasks ? (
+                {hasDirectorTodos ? (
+                  <ul className="space-y-1.5">
+                    {directorTodos.map((item) => {
+                      const marker =
+                        item.status === 'done'
+                          ? '[x]'
+                          : item.status === 'in_progress'
+                            ? '[>]'
+                            : item.status === 'blocked'
+                              ? '[!]'
+                              : '[ ]';
+                      const textClass =
+                        item.status === 'done'
+                          ? 'text-zinc-500 line-through'
+                          : item.status === 'in_progress'
+                            ? 'text-zinc-100 font-medium'
+                            : item.status === 'blocked'
+                              ? 'text-rose-300'
+                              : 'text-zinc-400';
+
+                      return (
+                        <li key={item.id} className="text-xs leading-snug">
+                          <div className="flex items-start gap-2">
+                            <span
+                              className={`font-mono text-[11px] shrink-0 ${
+                                item.status === 'in_progress'
+                                  ? 'text-emerald-400'
+                                  : item.status === 'done'
+                                    ? 'text-zinc-500'
+                                    : item.status === 'blocked'
+                                      ? 'text-rose-400'
+                                      : 'text-zinc-600'
+                              }`}
+                            >
+                              {marker}
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <span className={textClass}>{item.title}</span>
+                              {item.evidence && (
+                                <p className="text-[11px] text-zinc-500 mt-0.5 leading-relaxed">
+                                  {item.evidence}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : hasSubTasks ? (
                   <ul className="space-y-1.5">
                     {subTasks.map((st) => {
                       const marker =
@@ -296,7 +408,7 @@ export const AgentChatWidget: React.FC<Props> = ({
                     })}
                   </ul>
                 ) : (
-                  activeTask.approach && (
+                  activeTask?.approach && (
                     <p className="text-xs text-zinc-400 leading-relaxed whitespace-pre-wrap">
                       {activeTask.approach}
                     </p>
@@ -366,8 +478,13 @@ export const AgentChatWidget: React.FC<Props> = ({
             const jsonThought = (msg.thought || '').trim();
             const hasReasoning = Boolean(isAgent && (nativeReasoning || jsonThought));
             const isReasoningExpanded = Boolean(expandedReasoningIds[msg.id]);
+            const isOperatorInternalHandoff = msg.directorRole === 'operator';
+            const operatorReportNote = isOperatorInternalHandoff ? (msg.text || '').trim() : '';
             const hasDetails = Boolean(
-              isAgent && (msg.visual_summary || (msg.retryEvents && msg.retryEvents.length > 0))
+              isAgent &&
+                (msg.visual_summary ||
+                  operatorReportNote ||
+                  (msg.retryEvents && msg.retryEvents.length > 0))
             );
             const isExpanded = Boolean(expandedMsgIds[msg.id]);
 
@@ -395,7 +512,27 @@ export const AgentChatWidget: React.FC<Props> = ({
               <div key={msg.id} className="space-y-1.5">
                 {/* Quiet Metadata Line */}
                 <div className="flex items-center gap-2 text-[11px] text-zinc-500 font-mono tabular-nums">
-                  <span className="font-sans font-medium text-zinc-300">Agent</span>
+                  <span
+                    className={`font-sans font-medium ${
+                      msg.directorRole === 'director' ? 'text-sky-300' : 'text-zinc-300'
+                    }`}
+                  >
+                    {msg.directorRole === 'director' ? 'Director' : 'Agent'}
+                  </span>
+                  {typeof msg.directorMeta?.totalSteps === 'number' &&
+                    msg.directorMeta.totalSteps > 0 && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-zinc-400">
+                          {msg.directorMeta.totalSteps} step
+                          {msg.directorMeta.totalSteps === 1 ? '' : 's'}
+                          {typeof msg.directorMeta.missionsUsed === 'number' &&
+                          msg.directorMeta.missionsUsed > 1
+                            ? ` (${msg.directorMeta.missionsUsed} missions)`
+                            : ''}
+                        </span>
+                      </>
+                    )}
                   {formattedTime && (
                     <>
                       <span aria-hidden="true">·</span>
@@ -495,8 +632,8 @@ export const AgentChatWidget: React.FC<Props> = ({
                   </div>
                 )}
 
-                {/* Primary Agent Message */}
-                {msg.text && (
+                {/* Primary Agent Message (omit internal Operator -> Director handoff text so user only sees one final reply) */}
+                {msg.text && !isOperatorInternalHandoff && (
                   <div className="text-[13px] text-zinc-100 leading-relaxed whitespace-pre-wrap">
                     {msg.text}
                   </div>
@@ -535,6 +672,12 @@ export const AgentChatWidget: React.FC<Props> = ({
                 {/* Optional Collapsible Notes (Visual Summary / Retry Events) */}
                 {hasDetails && isExpanded && (
                   <div className="p-3 rounded-lg bg-[#0a0a0b] border border-white/[0.06] space-y-2 text-[11px] text-zinc-400 leading-relaxed">
+                    {operatorReportNote && (
+                      <div>
+                        <div className="text-zinc-300 font-medium mb-0.5">Mission report to Director</div>
+                        <p className="whitespace-pre-wrap">{operatorReportNote}</p>
+                      </div>
+                    )}
                     {msg.visual_summary && (
                       <div>
                         <div className="text-zinc-300 font-medium mb-0.5">Page observation</div>
@@ -559,7 +702,7 @@ export const AgentChatWidget: React.FC<Props> = ({
         )}
 
         {isProcessing && (
-          streamingTurn && (streamingTurn.thinking || streamingTurn.agentText) ? (
+          streamingTurn && (streamingTurn.thinking || (!directorEnabled && streamingTurn.agentText)) ? (
             <div className="space-y-1.5">
               <div className="flex items-center gap-2 text-[11px] text-zinc-500 font-mono">
                 <span className="font-sans font-medium text-zinc-300">Agent</span>
@@ -589,7 +732,7 @@ export const AgentChatWidget: React.FC<Props> = ({
                 </div>
               )}
 
-              {streamingTurn.agentText && (
+              {!directorEnabled && streamingTurn.agentText && (
                 <div className="text-[13px] text-zinc-100 leading-relaxed whitespace-pre-wrap">
                   {streamingTurn.agentText}
                 </div>
@@ -599,19 +742,33 @@ export const AgentChatWidget: React.FC<Props> = ({
             <div className="flex items-center gap-2 text-xs text-zinc-400 py-1">
               <span
                 className={`w-1.5 h-1.5 rounded-full animate-pulse ${
-                  processingRetryStatus ? 'bg-amber-400' : 'bg-zinc-300'
+                  processingRetryStatus
+                    ? 'bg-amber-400'
+                    : isDirecting
+                      ? 'bg-sky-400'
+                      : 'bg-zinc-300'
                 }`}
               />
-              <span className={processingRetryStatus ? 'text-amber-300/90' : undefined}>
+              <span
+                className={
+                  processingRetryStatus
+                    ? 'text-amber-300/90'
+                    : isDirecting
+                      ? 'text-sky-300/90'
+                      : undefined
+                }
+              >
                 {processingRetryStatus
                   ? `This turn returned an error (${formatRetryCategoryShort(
                       processingRetryStatus.category
                     )}), trying again (${processingRetryStatus.retryNumber}/${
                       processingRetryStatus.maxRetries
                     })...`
-                  : messages.length > 0 && messages[messages.length - 1]?.action?.type === 'request_screenshot'
-                    ? 'Requesting visual & analyzing next step...'
-                    : 'Working on next step...'}
+                  : isDirecting
+                    ? 'Director is deciding the next move...'
+                    : messages.length > 0 && messages[messages.length - 1]?.action?.type === 'request_screenshot'
+                      ? 'Requesting visual & analyzing next step...'
+                      : 'Working on next step...'}
               </span>
             </div>
           )

@@ -23,6 +23,33 @@ export async function fastGotoAndReady(
   await waitForDomReady(page, readyWaitCapMs);
 }
 
+export function isCheckpointBounceUrl(rawUrl: string): boolean {
+  return /\/checkpoint\b|\/errors\/validateCaptcha|\/ap\/cvf\b|\/challenge-platform\b/i.test(String(rawUrl || ''));
+}
+
+export async function performGoBackWithCheckpointSkip(
+  page: {
+    url: () => string;
+    goBack: (opts?: { waitUntil?: 'commit' | 'domcontentloaded' | 'load' | 'networkidle'; timeout?: number }) => Promise<any>;
+  },
+  waitAfterHop: () => Promise<void> = async () => {}
+): Promise<void> {
+  const startUrl = page.url();
+  const firstResp = await page.goBack({ waitUntil: 'commit', timeout: 12000 });
+  await waitAfterHop();
+  let currentUrl = page.url();
+  if (!firstResp && currentUrl === startUrl) return;
+
+  for (let hop = 0; hop < 2 && isCheckpointBounceUrl(currentUrl); hop++) {
+    const stuckUrl = currentUrl;
+    const nextResp = await page.goBack({ waitUntil: 'commit', timeout: 10000 }).catch(() => null);
+    await waitAfterHop();
+    const afterHopUrl = page.url();
+    if (!nextResp && afterHopUrl === stuckUrl) break;
+    currentUrl = afterHopUrl;
+  }
+}
+
 export function goBack(
   runtime: ChromiumRuntime,
   options?: { skipScreenshot?: boolean }
@@ -31,8 +58,7 @@ export function goBack(
     await runtime.init();
     const page = await runtime.getActivePage();
     try {
-      await page.goBack({ waitUntil: 'commit', timeout: 12000 });
-      await waitForDomReady(page, 600);
+      await performGoBackWithCheckpointSkip(page, () => waitForDomReady(page, 600));
     } catch (err: any) {
       console.warn('GoBack notice:', err?.message || err);
     }
@@ -74,6 +100,8 @@ export function navigate(
     const resolvedFromMap = resolveUrlFromRef(runtime.linkMap, formatted);
     if (resolvedFromMap) {
       formatted = resolvedFromMap;
+    } else if (/^#?(?:L|el-)\d+$/i.test(formatted.replace(/^\[+|\]+$/g, ''))) {
+      throw new Error(`Element ref "${formatted}" has no navigable href URL in the current viewport. Use click("${formatted.replace(/^\[+|\]+$/g, '')}") instead.`);
     }
 
     if (!formatted.startsWith('http://') && !formatted.startsWith('https://')) {
@@ -105,6 +133,14 @@ export function openTab(
     await runtime.init();
     if (!runtime.context) throw new Error('Context not initialized');
 
+    let formatted = (url || 'https://www.google.com').trim();
+    const resolvedFromMap = resolveUrlFromRef(runtime.linkMap, formatted);
+    if (resolvedFromMap) {
+      formatted = resolvedFromMap;
+    } else if (/^#?(?:L|el-)\d+$/i.test(formatted.replace(/^\[+|\]+$/g, ''))) {
+      throw new Error(`Element ref "${formatted}" has no navigable href URL in the current viewport. Use click("${formatted.replace(/^\[+|\]+$/g, '')}") instead.`);
+    }
+
     const newPage = await runtime.context.newPage();
     const assignedId = runtime.registerPage(newPage);
     runtime.activePageId = assignedId;
@@ -113,12 +149,6 @@ export function openTab(
     await runtime.ensurePageStealth(newPage);
     await newPage.bringToFront().catch(() => {});
     await runtime.syncScreencastTarget();
-
-    let formatted = (url || 'https://www.google.com').trim();
-    const resolvedFromMap = resolveUrlFromRef(runtime.linkMap, formatted);
-    if (resolvedFromMap) {
-      formatted = resolvedFromMap;
-    }
 
     if (!formatted.startsWith('http://') && !formatted.startsWith('https://')) {
       if (formatted.includes('.') && !formatted.includes(' ')) {

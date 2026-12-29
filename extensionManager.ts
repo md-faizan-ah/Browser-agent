@@ -243,8 +243,8 @@ export class ExtensionManager {
     return state;
   }
 
-  public async scrollToText(text: string): Promise<{ success: boolean; message: string; state: RealBrowserState }> {
-    const res = await this.dispatchCommand<{ success: boolean; message: string; state: RealBrowserState }>('scroll_to_text', { text }, 25000);
+  public async readPage(part: number = 1): Promise<{ success: boolean; changed: boolean; part: number; totalParts: number; percentRange: string; totalChars: number; text: string; message: string; state: RealBrowserState }> {
+    const res = await this.dispatchCommand<any>('read_page', { part }, 25000);
     if (res.state) this.latestState = res.state;
     return res;
   }

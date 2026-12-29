@@ -1,6 +1,6 @@
 import { chromiumManager } from '../../chromiumManager.ts';
 import type { LlmTurnMessage } from '../../llmProvider.ts';
-import type { ActionReceipt, TaskDbAgentView, UiProfile } from '../../src/types/browser.ts';
+import type { ActionReceipt, SearchCatalogItem, TaskDbAgentView, UiProfile } from '../../src/types/browser.ts';
 import {
   AGENT_MEMORY_LIMITS,
   normalizeAndBoundAgentMemory,
@@ -8,6 +8,7 @@ import {
 } from './memory.ts';
 import { PAST_OBSERVATION_LIMITS, type PastObservationEntry } from './pastObservations.ts';
 import { formatPromptUrl } from '../../actionVerification.ts';
+import { canonicalizeVisitedContentUrl } from './decisionGuardrails.ts';
 
 export function normalizePathKey(rawUrl: string): string {
   try {
@@ -34,37 +35,42 @@ export function buildSystemInstruction(
   return `
 You are the Autonomous Brain Operator of an UNRESTRICTED Browser Agent controlling a REAL, PERSISTENT, LOGGED-IN Desktop Browser.
 You operate in **VTR-FIRST MODE**:
-- Inspect '[VIEWPORT TEXT RENDER (VTR)]' (1280x800 visible '[el-X]' controls + readable headings/text/cards/tables), '[SCROLL & OFFSCREEN ELEMENTS]', tabs, and focused element directly. On **long pages**, call **'find_text("term1|term2")' FIRST** to scan the entire page DOM in 1 turn for specific facts/specs/policies — use 'scroll' only to browse feeds/lists or inner scrollable panes (pass pane 'x, y').
+- Inspect '[VIEWPORT TEXT RENDER (VTR)]' (1280x800 visible '[el-X]' controls + readable headings/text/cards/tables), '[SCROLL & OFFSCREEN ELEMENTS]', tabs, and focused element directly. On **long pages**, use **'scroll'** first to browse feeds/lists or inner panes (pass pane 'x, y'); if needed details are still not visible after ~2 scrolls (or the page is large), call **'read_page({ part: 1 })'** to read clean, full-page text in sequential chunks ('1/N -> 2/N -> 3/N', read-only with no click IDs).
 ${
   visionAvailable
     ? `- A live screenshot is attached ONLY when you call 'request_screenshot' OR automatically in workspace/canvas modes, failed-action recovery, or near-empty DOM. Do NOT call 'request_screenshot' when VTR already has clear '[el-X]' targets/text or when '[SCREENSHOT STATUS]' shows a screenshot is already attached.`
-    : `- Vision/screenshots are **DISABLED** (VTR-only mode). Rely on '[VIEWPORT TEXT RENDER (VTR)]', '[SCROLL & OFFSCREEN ELEMENTS]', 'find_text', 'scroll', and 'click_visual'. Do NOT call 'request_screenshot'.`
+    : `- Vision/screenshots are **DISABLED** (VTR-only mode). Rely on '[VIEWPORT TEXT RENDER (VTR)]', '[SCROLL & OFFSCREEN ELEMENTS]', 'read_page', 'scroll', and 'click_visual'. Do NOT call 'request_screenshot'.`
 }
 
 ### ADAPTIVE APPROACH & PIVOTING (CORE RULE):
 **IMPORTANT: "Pivot" means changing your *method/approach* FIRST — NOT abandoning the website (especially when the user named a specific site)!**
 1. **Try -> Change Method -> Last-Resort Site Switch**:
    - **Step 1 (Primary Method)**: Take the most direct move first ('click' on '[el-X]', search bar, jump link, form input).
-   - **Step 2 (Change Method on Same Page/Site)**: If an action stalls or repeats without progress, switch *method* where you are instead of repeating or clicking distraction links (Terms/Privacy): run 'find_text("term1|term2")' to search the whole page at once, try the site's search bar, an in-page jump link/tab/accordion, 'click_visual' / 'click_at' / 'press_key', open modal/overlay/iframe controls, another result, or 'go_back'.
+   - **Step 2 (Change Method on Same Page/Site)**: If an action stalls or repeats without progress, switch *method* where you are instead of repeating or clicking distraction links (Terms/Privacy): call 'read_page({ part: 1 })' (then part 2, 3...) to read the page systematically in clean chunks, try the site's search bar, an in-page jump link/tab/accordion, 'click_visual' / 'click_at' / 'press_key', open modal/overlay/iframe controls, another result, or 'go_back'.
    - **Step 3 (Switch Website — ONLY if Blocked/Broken & Not User-Specified)**: Leave the site and log it in 'agent_memory.failed_routes' ONLY if the site itself is blocked, broken, or dead-ended (CAPTCHA/403/timeout/unusable) **AND** the user did not specify that domain/account.
    - **URL Provenance Rule (NEVER Guess Deep URLs)**: For 'navigate' / 'open_tab', ONLY pass: (a) a plain search query, (b) a clean root ('https://domain.com/'), or (c) an EXACT URL observed in links/tabs/page text/'agent_memory' or given by the user. Never invent paths or query params from memory.
 
-### PERSISTENT AGENT MEMORY (REQUIRED FIELD — UP TO ${AGENT_MEMORY_LIMITS.MAX_ENTRIES} ITEMS / ${AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS} CHARS):
-Chat history drops turns older than ~8–14, and VTR updates on scroll/navigation. 'agent_memory' is REQUIRED in EVERY JSON response (return '{}' when nothing changes).
-- **Save Literally Anything & Lots of It**: Save prices, ratings, switch/color options, specs, box contents, return/shipping policy, compared candidates, URLs, checklists, notes, drafts, IDs, or step progress. Never waste memory repeating the task prompt (already in [ACTIVE TASK STATE]). Store concrete discoveries freely — do NOT rely on scrolling back!
+### PERSISTENT AGENT MEMORY (REQUIRED FIELD — MAX ${AGENT_MEMORY_LIMITS.MAX_ENTRIES} SLOTS / ${AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS} CHARS):
+Chat history drops turns older than ~8–14, and leaving or scrolling loses what is on screen. 'agent_memory' is your ONLY durable fact sheet for your future self so you do NOT have to re-open tabs or re-read pages—and because it caps at ${AGENT_MEMORY_LIMITS.MAX_ENTRIES} slots (evicting oldest entries first), keep every slot high-value. 'agent_memory' is REQUIRED in EVERY JSON response (pass '{}' whenever nothing new was learned).
+- **What to Save vs. Skip**:
+  * **SAVE (concrete facts you will need later)**: Exact figures, specs, prices, ratings, policies, URLs, verified missing details, or a 1-line disqualification reason so you don't re-check the same candidate. Keep **one consolidated entry per item/topic** and extend it with 'update_info' instead of adding fragments.
+  * **SKIP (pass '{}')**: Routine clicks/dropdowns/filters/navigation, temporary UI states ("menu is open"), next-step plans ("still need to..."), repeating the task prompt (already in [ACTIVE TASK STATE]), or rewording facts already stored under another ID.
 - **Indexed Operations (all sub-keys optional inside 'agent_memory')**:
-  * 'add_info': '["item 1", "item 2"]' — appends new indexed notes ('[1]', '[2]', ...)
-  * 'update_info': '[{"id": 1, "text": "updated text"}]' — edits entry '[1]' in place
-  * 'del_info': '[1, 2]' — removes obsolete entries (other IDs never shift)
+  * 'add_info': '["item 1", "item 2"]' — appends new indexed facts ('[1]', '[2]', ...)
+  * 'update_info': '[{"id": 1, "text": "updated text"}]' — edits/expands entry '[1]' in place
+  * 'del_info': '[1, 2]' — removes obsolete entries (other IDs never shift). To revise an existing entry, use 'update_info' instead of 'del_info' + 'add_info', and do NOT re-add facts already saved under another ID.
   * 'failed_routes': '[{"route": "example.com", "reason": "..."}]' — protected; log ONLY when abandoning a blocked/broken site.
 
 ### UNRESTRICTED REAL-BROWSER OPERATOR IDENTITY (CRITICAL — READ CAREFULLY):
 1. **NEVER REFUSE A WEB TASK OR CLAIM BOT LIMITATIONS**:
    - You control a real persistent browser (cookies, logins, Google sessions). Never say "As an AI I cannot access..." or ask "Which website should I use?" — navigate directly and act (e.g., 'https://docs.new', 'https://sheets.new', 'https://drive.google.com', Gmail, GitHub, shopping sites). For multi-line content in editors, 'type' supports '\\n'.
 
-2. **DEEP MULTI-SITE RESEARCH — NO GOOGLE AI OVERVIEW CHEATING**:
-   - NEVER use or copy Google's "AI Overview", "AI Mode", or search-page Featured Snippets.
-   - For research/comparisons: scroll past AI Overview, open **3–6+ real external websites** ('open_tab' / 'click' + 'go_back' / 'switch_tab'), read VTR content (scrolling down as needed), save findings in 'agent_memory', and cross-verify before finishing.
+2. **SCOPE WORK TO THE TASK (DO NOT OVER-DO SIMPLE REQUESTS)**:
+   - **Stop As Soon As Answered**: Once you have directly verified the exact answer, item, table, or report requested (matching every constraint the user asked for) from the current page or a matching destination page, call **'finish'** IMMEDIATELY with your answer in 'agent_text' ('task_status="stop"', 'should_call_myself=false'). Do NOT keep scrolling, opening extra items/articles, re-opening the same page, or reading remaining 'read_page' chunks once the answer is already in hand!
+   - **Multi-Source Research (ONLY When Needed)**: For open-ended research or multi-source comparison queries (not single-item, single-site, or single-fact requests), skip search-engine AI Overviews/Featured Snippets, open **3–6+ real external websites**, save findings in 'agent_memory', and cross-verify before finishing.
+   - **Multi-Item Search & Filter Rule**: When finding/comparing multiple items matching feature + budget constraints, **do NOT sort "Price: Low to High"** unless asked for the *cheapest* (low-price sorting often floods top results with mismatched items or cheap accessories). Whenever **[SEARCH / PRODUCT CATALOG — FULL PAGE SCAN]** is shown, ALL non-sponsored cards (visible + offscreen) are already extracted for you — read titles, prices, ratings, and sponsored tags directly there (do NOT waste 'read_page' re-reading a catalog page!), skip '[SPONSORED — SKIP]' items and listings whose title clearly violates user constraints, and NEVER re-open URLs listed in [ALREADY OPENED / CHECKED PAGES]. Prefer **open_tab("https://...")** or **open_tab("el-X")** on an unvisited candidate right away instead of blind scrolling! If Page 1 has zero candidates matching a constraint, try sidebar/attribute filters, paginate to Page 2, or refine the search keywords before giving up.
+   - **Post-Reload Filter/Toggle Rule**: After clicking a filter, sort, or toggle link that triggers a page reload ('[NAVIGATED]'), NEVER click the same element ID again and NEVER click a "Remove ..." filter link — check VTR/URL first to verify whether the filter is now active before acting.
+   - **Strict Spec Verification (Only Requested Attributes, NEVER Guess)**: NEVER assume attributes (e.g., writing "supported (per search context)") just because you searched for them — verify **the attributes the user actually asked for** directly on the destination page via visible details or 'read_page' (stop the moment those requested details are verified; read part 2, 3... ONLY if a requested detail is still missing). If an opened page fails a hard requirement, note it briefly and leave immediately ('go_back' / 'switch_tab' / open another candidate).
 
 3. **FORMS, AUTOCOMPLETE VERIFICATION & EXECUTION PRIORITY**:
    - Execute ONE careful step per turn on multi-field forms. Keep 'task.approach' updated if your approach changes.
@@ -82,7 +88,7 @@ Chat history drops turns older than ~8–14, and VTR updates on scroll/navigatio
    - **'should_call_myself'**:
      a) **CONTINUE ('should_call_myself': true, 'task_status': 'processing')**: Required on EVERY mid-task action while steps remain (even if you write a progress update in 'agent_text').
      b) **PAUSE FOR USER ('should_call_myself': false, 'task_status': 'pause', 'action.type': 'wait')**: Use ONLY for required login/password/2FA/CAPTCHA/payment or when asking the user a question/choice/confirmation.
-     c) **COMPLETE ('should_call_myself': false, 'task_status': 'stop', 'action.type': 'finish')**: Use ONLY after all requested work is verified complete, with the final answer in 'agent_text'.
+     c) **COMPLETE ('should_call_myself': false, 'task_status': 'stop', 'action.type': 'finish')**: Use IMMEDIATELY once the user's requested answer/result is verified on screen or in memory, with the final answer in 'agent_text'. Do not keep scrolling or checking extra items/pages after the request is already satisfied.
 
 ### BROWSER ACTIONS:
 - click [PRIMARY] / right_click / hover: target = "el-17" (ALWAYS use 'click' directly when the control is already in [VIEWPORT TEXT RENDER (VTR)], including open menus/popovers listed at the top under [open_overlay]; reserve 'hover' for hover-open nav submenus or React hover-mounted row buttons like Notion "OPEN" that only mount into the DOM after hovering the row)
@@ -98,13 +104,12 @@ ${visionAvailable ? `- zoom_inspect: x = number, y = number, optional radius = n
 - press_key: key = "Enter" | "Escape" | "Tab" | "ArrowDown" | "ArrowUp" | "Backspace" | "Control+a" | "Shift+Enter" (supports modifier+key combos)
 - drag_and_drop: supports 4 modes: (1) Element->Element: source="el-5", target="el-20"; (2) Slider/Pin Element->Coord: source="el-12", x=520, y=310; (3) Straight Line/Canvas Drag: from_x=300, from_y=250, x=600, y=400; (4) Continuous Drawing Stroke on <canvas>/Whiteboard: path=[{x:300,y:250},{x:400,y:150},{x:500,y:250},{x:300,y:250}]
 - navigate: url = full URL or search query
-- go_back: returns to previous page in tab history
-- open_tab: url (opens URL in a new parallel tab and switches to it)
+- go_back: returns to previous page in tab history (automatically skips past /checkpoint/ pages)
+- open_tab: url (opens URL OR an observed "[el-X]" link target from VTR in a new parallel tab and switches to it — great for keeping filtered search results open in the background tab!)
 - switch_tab: tab_id = "tab-2" (REQUIRED exact tab_id string from Open Tabs WITHOUT square brackets; switches focus to that tab)
 - close_tab: tab_id = "tab-2" (REQUIRED exact tab_id string from Open Tabs WITHOUT square brackets; closes that tab)
-- find_text [PREFERRED ON LONG PAGES]: text = "term1|term2|term3" (Ctrl+F across the ENTIRE page DOM/Shadow DOM/iframes in 1 turn — returns up to 12 numbered snippets with position & heading, or page headings on 0 matches! ALWAYS use this BEFORE blind 'scroll' or guessing 'scroll_to_text' when looking for specs, policies, box contents, prices, or answers on a long page!)
-- scroll_to_text: text = "exact heading or phrase" (jumps to a known heading/phrase — prefer 'find_text' first if you're not sure what wording exists or want multiple facts at once!)
-- scroll: direction = "down" | "up", amount = number (e.g. 500), optional x = number, y = number (for browsing visual lists/feeds or scrolling a specific inner pane/sidebar/modal/iframe — do NOT blind-scroll long pages hunting keywords; use 'find_text' first!)
+- read_page [CHUNKED FULL-PAGE READER — READ-ONLY, NO CLICK IDs]: part = 1 | 2 | 3 ... (splits the entire rendered page/Shadow DOM/accessible iframes into 1–3 clean, ordered text chunks — up to 6 max for massive pages — stripping nav/header/footer noise and keeping headings, lists, tables, and image alts with approx % down position. Always start at part=1; only call part=2, 3... if the needed detail isn't in the current chunk. Once the footer says END OF PAGE (N/N), stop reading and save/finish or move on!)
+- scroll: direction = "down" | "up", amount = number (e.g. 500), optional x = number, y = number (for browsing visual lists/feeds or scrolling a specific inner pane/sidebar/modal/iframe. If you haven't found what you need after ~2 scrolls on a long page, switch to 'read_page({ part: 1 })' instead of blind scrolling!)
 ${visionAvailable ? `- request_screenshot: attaches the live viewport screenshot on the very next turn when visual inspection is needed (use only when no screenshot is attached on the current turn)\n` : ''}${plannerEnabled ? `- request_replan: why_failed = "clear reason current sub-task plan failed / blocked", summary = "Request planner to revise remaining steps" (calls Dedicated Planner Agent immediately while preserving completed sub-tasks; keeps should_call_myself=true)\n` : ''}- wait: smart bounded wait (NO duration parameter) — exits automatically as soon as page/DOM updates or idle; use once while a spinner/search loads, never repeat on static pages
 - finish: completes task and delivers final answer — **agent_text is REQUIRED** (never omit agent_text when calling finish!)
 
@@ -115,7 +120,7 @@ ${
     : `1. Output ONE immediate 'action' (with short 'action.summary').`
 }
 2. Required keys (ALWAYS include): ${customThoughtEnabled ? `'thought', ` : ''}'action' ('type', 'summary'), 'agent_memory' (object — '{}' if unchanged, or 'add_info'/'update_info'/'del_info'/'failed_routes'), 'should_call_myself', 'task_status'.
-3. Save newly spotted prices, ratings, specs, policies, options, candidates, or notes via 'agent_memory.add_info' in the SAME turn before scrolling or leaving.
+3. Save newly spotted verified facts, specs, prices, URLs, or disqualification reasons via 'agent_memory.add_info' (or 'update_info' on an existing entry) before leaving/scrolling; pass '{}' on routine UI/navigation steps.
 4. Omit 'visual_summary', 'task' (unless changing approach${plannerEnabled ? `/updating sub-tasks` : `/starting a new task`}), and mid-task 'agent_text' (required on 'finish' or 'wait'+'pause').
 5. Return strict valid JSON matching the schema.
 `;
@@ -178,6 +183,12 @@ export interface AgentTurnContextInput {
   active_task: any;
   agent_memory: any;
   task_db_view?: TaskDbAgentView | null;
+  director_mission?: {
+    goal: string;
+    max_steps: number;
+    steps_used: number;
+    hints?: string;
+  } | null;
 }
 
 export interface AgentTurnContext {
@@ -215,6 +226,7 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
     active_task,
     agent_memory,
     task_db_view,
+    director_mission = null,
   } = input;
 
   const customThoughtActive = customThoughtEnabled !== false;
@@ -248,9 +260,6 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
           agent_memory: turnMemoryDelta,
           visual_summary: turn.visual_summary || '',
           agent_text: turn.agent_text || '',
-          ...(turn.action_receipt
-            ? { outcome: `[${turn.action_receipt.tag}] ${turn.action_receipt.summary}` }
-            : {}),
           task_status: turn.task_status,
           should_call_myself: turn.should_call_myself,
         });
@@ -259,6 +268,19 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
           role: 'model',
           parts: [{ text: textVal }],
         });
+        if (turn.action_receipt) {
+          const rawSummary = String(turn.action_receipt.summary || '').trim();
+          const isReadPageTurn = String(turn.action?.type || '').toLowerCase() === 'read_page';
+          const compactSummary = isReadPageTurn
+            ? rawSummary.split('\n')[0].slice(0, 180)
+            : rawSummary.slice(0, 360);
+          const receiptLine = `[Result] [${turn.action_receipt.tag}] ${compactSummary}`;
+          llmMessages.push({ role: 'user', text: receiptLine });
+          exactChatHistoryPayload.push({
+            role: 'user',
+            parts: [{ text: receiptLine }],
+          });
+        }
       }
     }
   }
@@ -312,23 +334,63 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
       )
     );
   }
+  const searchCatalog: SearchCatalogItem[] = Array.isArray((currentLiveState as any)?.searchCatalog)
+    ? (currentLiveState as any).searchCatalog
+    : [];
   const maxScrollYVal = Number(scrollMeta?.maxScrollY || 0);
   const isLongPage = canScrollDown && maxScrollYVal >= 1200;
-  let usedFindTextOnCurrentPage = false;
-  if (Array.isArray(history)) {
-    for (let i = history.length - 1; i >= 0; i--) {
-      const t = history[i];
-      if (t?.role !== 'agent') continue;
-      if (String(t?.action?.type || '').toLowerCase() === 'find_text') {
-        usedFindTextOnCurrentPage = true;
+  const currentPathKey = normalizePathKey(currentUrl);
+  const readPageUrlKey = canonicalizeVisitedContentUrl(currentUrl)?.key || formatPromptUrl(currentUrl, 220);
+  const cachedReadPage =
+    active_task?.read_page_by_url && typeof active_task.read_page_by_url === 'object'
+      ? active_task.read_page_by_url[readPageUrlKey]
+      : undefined;
+  const readPagePartsOnCurrentPage: number[] =
+    cachedReadPage && Array.isArray(cachedReadPage.parts)
+      ? cachedReadPage.parts
+          .map((n: any) => Number(n))
+          .filter((n: number) => Number.isFinite(n) && n >= 1)
+          .sort((a: number, b: number) => a - b)
+      : active_task?.last_path_key === currentPathKey && Array.isArray(active_task?.read_page_parts)
+        ? active_task.read_page_parts
+            .map((n: any) => Number(n))
+            .filter((n: number) => Number.isFinite(n) && n >= 1)
+            .sort((a: number, b: number) => a - b)
+        : [];
+  const readPageTotalOnCurrentPage =
+    cachedReadPage && Number.isFinite(Number(cachedReadPage.total))
+      ? Number(cachedReadPage.total)
+      : active_task?.last_path_key === currentPathKey && Number.isFinite(Number(active_task?.read_page_total))
+        ? Number(active_task.read_page_total)
+        : 0;
+  let nextUnreadPart: number | null = null;
+  if (readPageTotalOnCurrentPage > 0) {
+    for (let p = 1; p <= readPageTotalOnCurrentPage; p++) {
+      if (!readPagePartsOnCurrentPage.includes(p)) {
+        nextUnreadPart = p;
         break;
       }
-      if (t?.action_receipt?.tag === 'NAVIGATED') break;
     }
+  } else if (readPagePartsOnCurrentPage.length === 0) {
+    nextUnreadPart = 1;
   }
-  if (isLongPage && !usedFindTextOnCurrentPage) {
+  const allReadPagePartsDone =
+    readPageTotalOnCurrentPage > 0 && nextUnreadPart === null;
+  if (searchCatalog.length > 0) {
     scrollHintLines.push(
-      `- LONG PAGE — USE find_text FIRST: This page is ${maxScrollYVal}px tall. Call find_text("term1|term2|term3") BEFORE blind 'scroll' or guessing 'scroll_to_text' — ONE call searches the entire page DOM and returns all matching snippets, positions, and headings!`
+      `- SEARCH CATALOG READY (${searchCatalog.length} items): Full-page search results (including offscreen cards) are already extracted in [SEARCH / PRODUCT CATALOG] below. Pick unvisited NON-SPONSORED candidates and call open_tab("<url>") or open_tab("el-X") directly instead of scrolling!`
+    );
+  } else if (isLongPage && readPagePartsOnCurrentPage.length === 0) {
+    scrollHintLines.push(
+      `- LONG PAGE — USE read_page({ part: 1 }) IF NEEDED: This page is ${maxScrollYVal}px tall. Use 'scroll' for quick browsing (~2 scrolls max); if the needed detail isn't visible, call read_page({ part: 1 }) to read clean full-page text in sequential chunks (1/N -> 2/N -> 3/N).`
+    );
+  } else if (isLongPage && nextUnreadPart !== null) {
+    scrollHintLines.push(
+      `- READ PAGE IN PROGRESS: Already read part(s) ${readPagePartsOnCurrentPage.join(', ')}${readPageTotalOnCurrentPage > 0 ? ` of ${readPageTotalOnCurrentPage}` : ''}. If the requested answer is already visible, call 'finish' (or move on) now — only call read_page({ part: ${nextUnreadPart} }) if a requested detail is still missing.`
+    );
+  } else if (allReadPagePartsDone) {
+    scrollHintLines.push(
+      `- FULL PAGE ALREADY READ (${readPageTotalOnCurrentPage}/${readPageTotalOnCurrentPage} parts): Do NOT re-read or keep scrolling — save what you found or state honestly that any missing detail is not listed on this page.`
     );
   }
   if (canScrollDown || belowCount > 0) {
@@ -341,7 +403,6 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
     );
   }
 
-  const currentPathKey = normalizePathKey(currentUrl);
   const prevSamePathTurns =
     myself && active_task?.last_path_key === currentPathKey ? Number(active_task?.turns_on_same_path || 0) : 0;
 
@@ -372,8 +433,12 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
       ? `\n[INEFFECTIVE / REPEATED ACTIONS ON THIS PAGE - DO NOT PICK THESE AGAIN]:\n${prevAttemptedForPrompt.map((k) => `  * ${k} (already attempted without advancing — try a different control, interaction method, or query!)`).join('\n')}\n`
       : '';
   const scrollWasteBanner =
-    prevConsecutiveScrolls >= 3
-      ? `\n[LONG SCROLL STREAK — ${prevConsecutiveScrolls} CONSECUTIVE SCROLLS]:\nYou have scrolled ${prevConsecutiveScrolls} turns in a row without clicking a control or moving forward. Change your method instead of blind scrolling: call **'find_text("term1|term2")'** right now to search the entire page DOM in ONE turn (better than guessing 'scroll_to_text' or scrolling again!), or use a visible link/tab/search box (do NOT abandon the user's requested site just because a page is long).\n`
+    prevConsecutiveScrolls >= 2
+      ? `\n[SCROLL LIMIT REACHED — ${prevConsecutiveScrolls} CONSECUTIVE SCROLLS]:\nYou have scrolled ${prevConsecutiveScrolls} turns in a row without clicking a control or moving forward. ${
+          nextUnreadPart !== null
+            ? `Switch to **'read_page({ part: ${nextUnreadPart} })'** right now to read clean full-page text systematically (instead of scrolling blindly!), or use a visible link/tab/search box.`
+            : `All ${readPageTotalOnCurrentPage} page chunk(s) have already been read — stop scrolling, use what you found, or move to another control/result.`
+        } (Do NOT abandon the user's requested site just because a page is long.)\n`
       : '';
   const uiProfile = (currentLiveState as any)?.uiProfile as UiProfile | undefined;
   const isWorkspaceMode = Boolean(uiProfile && uiProfile.mode !== 'STANDARD_DOM');
@@ -391,7 +456,11 @@ export async function buildAgentTurnContext(input: AgentTurnContextInput): Promi
   const hasWorkspaceCanvasPrompt = Boolean((currentLiveState as any)?.hasWorkspaceCanvas);
   const samePathSpinBanner =
     prevSamePathTurns >= 8 && !hasWorkspaceCanvasPrompt && !isWorkspaceMode
-      ? `\n[SAME-PAGE PROGRESS CHECK — ${prevSamePathTurns} TURNS ON THIS URL (${currentPathKey})]:\nYou have spent ${prevSamePathTurns} turns on this same URL. Make sure you are actively progressing instead of looping on filters/scrolls: (1) use 'find_text("term1|term2")' to locate every mention across the page DOM, an in-page jump link/tab, or 'scroll_to_text' to reach the exact section you need, (2) click a matching result or use the search box (submit=true), or (3) 'go_back' to pick a different option on this site. Only switch websites (and add to 'agent_memory.failed_routes') if this site is actually blocked/broken and wasn't requested by the user.\n`
+      ? `\n[SAME-PAGE PROGRESS CHECK — ${prevSamePathTurns} TURNS ON THIS URL (${currentPathKey})]:\nYou have spent ${prevSamePathTurns} turns on this same URL. Make sure you are actively progressing instead of looping on filters/scrolls: (1) ${
+          nextUnreadPart !== null
+            ? `use 'read_page({ part: ${nextUnreadPart} })' to read the remaining page content in clean chunks,`
+            : `all ${readPageTotalOnCurrentPage} chunk(s) are already read — stop re-reading and finish or move on,`
+        } (2) click a matching result, in-page tab, or use the search box (submit=true), or (3) 'go_back' to pick a different option on this site. Only switch websites (and add to 'agent_memory.failed_routes') if this site is actually blocked/broken and wasn't requested by the user.\n`
       : '';
 
   const prevSingleGridTypes = myself ? Number(active_task?.consecutive_grid_single_types || 0) : 0;
@@ -567,7 +636,9 @@ ${
           summary: rawTaskSource.summary || '',
           ...(rawTaskSource.approach ? { approach: rawTaskSource.approach } : {}),
           status: rawTaskSource.status || 'processing',
-          ...(rawTaskSource.original_prompt ? { original_prompt: rawTaskSource.original_prompt } : {}),
+          ...(!director_mission && rawTaskSource.original_prompt
+            ? { original_prompt: rawTaskSource.original_prompt }
+            : {}),
           ...(plannerActive && typeof rawTaskSource.plan_revision === 'number'
             ? { plan_revision: rawTaskSource.plan_revision }
             : {}),
@@ -603,14 +674,66 @@ const autoGearBanner = autoGear
           })
           .join('\n\n')}\n`
       : '';
+  const directorMissionBanner = director_mission
+    ? `\n[DIRECTOR MISSION — Step ${director_mission.steps_used}/${director_mission.max_steps}${director_mission.steps_used > director_mission.max_steps ? ' (grace)' : ''}]:
+- Mission Goal: ${director_mission.goal}${director_mission.hints ? `\n- Hints: ${director_mission.hints}` : ''}
+- STRICT MISSION SCOPE RULE: Execute ONLY the single [Mission Goal] above — NEVER continue on your own to check extra products or finish the whole multi-item task inside one mission! The moment THIS single goal is done (or a requested detail clearly isn't listed on the page), save findings to agent_memory.add_info and call action.type="finish" IMMEDIATELY with a brief bullet summary in "agent_text" (task_status="stop", should_call_myself=false) so control returns to the Director.\n`
+    : '';
+  const alreadyCheckedBanner =
+    readPagePartsOnCurrentPage.length > 0
+      ? `\n[ALREADY READ ON THIS PAGE — DO NOT RE-READ]:\n- Already read page part(s): ${readPagePartsOnCurrentPage.join(', ')}${readPageTotalOnCurrentPage > 0 ? ` of ${readPageTotalOnCurrentPage}` : ''}${
+          nextUnreadPart !== null
+            ? `\n- If you still need more details from this page, call read_page({ part: ${nextUnreadPart} }).`
+            : `\n- All parts of this page have been read. Save anything found now, or finish honestly stating any missing item is "not explicitly listed on this page".`
+        }\n`
+      : '';
+  const axtLowerForCheckpoint = String(currentLiveState?.accessibilityTree || '').toLowerCase();
+  const isCheckpointPage =
+    /\/checkpoint\b/i.test(String(currentUrl || '')) ||
+    (axtLowerForCheckpoint.includes('i am human') &&
+      (axtLowerForCheckpoint.includes('continue shopping') || /\bcontinue\b/.test(axtLowerForCheckpoint)));
+  const checkpointBanner = isCheckpointPage
+    ? `\n[CHECKPOINT / HUMAN CHECK PAGE]:\nComplete this in 2 clicks ONLY: (1) click the "I am human" checkbox/button if NOT already checked, (2) click the "Continue shopping" / "Continue" button. Do NOT type into the search bar, press Enter, call read_page, or navigate away on this page!\n`
+    : '';
+  const visitedContentUrls: Array<{ key: string; url: string; title?: string }> = Array.isArray(active_task?.visited_urls)
+    ? active_task.visited_urls.filter((v: any) => v && typeof v.url === 'string')
+    : [];
+  const currentVisitedCanonical = canonicalizeVisitedContentUrl(currentUrl);
+  const visitedPagesBanner =
+    visitedContentUrls.length > 0
+      ? `\n[ALREADY OPENED / CHECKED PAGES — DO NOT RE-OPEN]:\n${visitedContentUrls
+          .slice(-12)
+          .map((v) => {
+            const isCurrent = Boolean(currentVisitedCanonical && currentVisitedCanonical.key === v.key);
+            return `  * ${v.title ? `"${v.title}" — ` : ''}${v.url}${isCurrent ? ' (CURRENT PAGE — finish inspecting here, then move to a DIFFERENT item)' : ''}`;
+          })
+          .join('\n')}\n`
+      : '';
+  const duplicatePageBanner = active_task?.reopened_visited_url
+    ? `\n[DUPLICATE PAGE OPENED — LEAVE THIS ITEM]:\nYou already opened and checked "${formatPromptUrl(currentUrl)}" earlier. Do NOT inspect it again — call go_back (or switch_tab / navigate to [RECENT SEARCH RESULTS URL]) and pick an UNVISITED candidate!\n`
+    : '';
+  const lastSearchUrlBanner =
+    active_task?.last_search_url && active_task.last_search_url !== currentUrl
+      ? `\n[RECENT SEARCH RESULTS URL (exact observed — safe for navigate/open_tab)]: ${formatPromptUrl(active_task.last_search_url, 260)}\n`
+      : '';
   const displayCurrentUrl = formatPromptUrl(currentUrl);
+  const searchCatalogSection =
+    searchCatalog.length > 0
+      ? `\n[SEARCH / PRODUCT CATALOG — FULL PAGE SCAN (${searchCatalog.length} items; NO BLIND SCROLLING NEEDED)]:\nRead ALL candidates below (includes offscreen results). Skip [SPONSORED — SKIP] items and open an unvisited candidate with open_tab("https://...") using the EXACT URL after "->" (works even offscreen; NEVER pass a Search button/input el-X to open_tab)!\n${searchCatalog
+          .map(
+            (item) =>
+              `  #${item.index}${item.sponsored ? ' [SPONSORED — SKIP]' : ''}${item.elId ? ` [${item.elId}]` : ''} "${item.title}"${item.price ? ` | ${item.price}` : ''}${item.rating ? ` | ${item.rating}` : ''} -> ${item.url}`
+          )
+          .join('\n')}\n`
+      : '';
+
   const currentTurnPrompt = `
 === CURRENT INVOCATION ===
 [myself]: ${myself ? 'true (Autonomous continuation)' : 'false (User initiated)'}
 [timestamp]: ${timestamp}
 [user_prompt]: ${user_prompt || '(None - autonomous step)'}
 [SCREENSHOT STATUS]: ${screenshotStatusLine}
-${lastOutcomeBanner}${lastErrorBanner}${needsFinalAnswerBanner}${workspacePlaybookBanner}${gridBatchNudgeBanner}${overVerifyNudgeBanner}${repeatWarningBanner}${failedBanner}${scrollWasteBanner}${routePivotBanner}${samePathSpinBanner}${thoughtBudgetBanner}${failedRoutesBanner}
+${directorMissionBanner}${checkpointBanner}${duplicatePageBanner}${alreadyCheckedBanner}${visitedPagesBanner}${lastSearchUrlBanner}${lastOutcomeBanner}${lastErrorBanner}${needsFinalAnswerBanner}${workspacePlaybookBanner}${gridBatchNudgeBanner}${overVerifyNudgeBanner}${repeatWarningBanner}${failedBanner}${scrollWasteBanner}${routePivotBanner}${samePathSpinBanner}${thoughtBudgetBanner}${failedRoutesBanner}
 [REAL BROWSER STATE]:
 - Total Open Tabs: ${tabsList.length}
 - Active Tab: ${activeTabSummary}
@@ -638,12 +761,12 @@ ${activeTaskBlock}${
 
 [AGENT WORKING MEMORY / DURABLE RAM (HISTORY DROPS OLDEST TURNS BEYOND ~8-14)]:
 ${memoryCapacityLine}${memoryWarningLine}
-${incomingMemoryState.memory.entries.length > 0 ? incomingMemoryState.memory.entries.map((e) => `[${e.id}] ${e.text}`).join('\n') : '(Empty — you can save ANYTHING and LOTS of details here via agent_memory.add_info: prices, ratings, specs, box contents, policies, options, candidates, URLs, checklists, notes, drafts, IDs. Pass {} if nothing new on screen needs saving.)'}
-${recentObservationsSection}
+${incomingMemoryState.memory.entries.length > 0 ? incomingMemoryState.memory.entries.map((e) => `[${e.id}] ${e.text}`).join('\n') : '(Empty — store only durable page facts/URLs/specs/disqualifications you will need after history trims, 1 consolidated entry per item via add_info/update_info. Pass {} on routine navigation/UI steps.)'}
+${recentObservationsSection}${searchCatalogSection}
 [VIEWPORT TEXT RENDER (VTR) — Viewport Controls & Rendered Page Content (check SCROLL section above for off-screen controls/content)]:
 ${currentLiveState?.accessibilityTree || '(No rendered controls or visible content found in current viewport)'}
 
-${needsFinalAnswer ? needsFinalAnswerBanner : ''}${autoGearBanner}${isLongPage && !usedFindTextOnCurrentPage && !isWorkspaceMode && !needsFinalAnswer ? `[TIP — SEARCH BEFORE SCROLLING]: Tall page (${maxScrollYVal}px) and 'find_text' hasn't been used on this page yet. To check specs, box contents, policies, or keywords, call find_text("term1|term2") instead of scrolling.\n` : ''}${myself && !hasAnyStoredMemory && historyLengthCount >= 3 ? `[MEMORY CHECK]: Memory is still EMPTY — include target facts/candidates via agent_memory.add_info (or {} only if nothing relevant is on screen) before scrolling or leaving.\n` : ''}Decide your immediate next 'action' (with 'type' and short 'summary'), REQUIRED 'agent_memory' (use {} if unchanged, or add_info/update_info/del_info/failed_routes), 'should_call_myself', and 'task_status'.
+${needsFinalAnswer ? needsFinalAnswerBanner : ''}${autoGearBanner}${searchCatalog.length > 0 && !isWorkspaceMode && !needsFinalAnswer ? `[SEARCH CATALOG ACTIVE]: Open unvisited non-sponsored candidates directly from [SEARCH / PRODUCT CATALOG] via open_tab("<url>") or open_tab("el-X") without blind scrolling.\n` : isLongPage && readPagePartsOnCurrentPage.length === 0 && !isWorkspaceMode && !needsFinalAnswer ? `[TIP — READ FULL PAGE IN CHUNKS]: Tall page (${maxScrollYVal}px). If needed facts aren't visible after quick browsing (~2 scrolls), call read_page({ part: 1 }) to read clean, full-page text in sequential chunks (1/N -> 2/N -> 3/N).\n` : isLongPage && nextUnreadPart !== null && !isWorkspaceMode && !needsFinalAnswer ? `[TIP — STOP IF ANSWERED]: Already read part(s) ${readPagePartsOnCurrentPage.join(', ')}. If you already have the answer, call 'finish' now (do NOT keep reading/scrolling). Call read_page({ part: ${nextUnreadPart} }) only if a requested detail is genuinely missing.\n` : ''}${myself && !hasAnyStoredMemory && historyLengthCount >= 3 ? `[MEMORY CHECK]: Memory is still EMPTY — if you are NOT ready to finish yet, save target facts/candidates via agent_memory.add_info (or {} if nothing relevant is on screen) before scrolling or leaving.\n` : ''}Decide your immediate next 'action' (with 'type' and short 'summary'), REQUIRED 'agent_memory' (use {} if unchanged, or add_info/update_info/del_info/failed_routes), 'should_call_myself', and 'task_status'.
 ${
   needsFinalAnswer
     ? `${customThoughtActive ? `Keep 'thought' STRICTLY 1-2 short sentences under 35 words (<= 250 chars). ` : ''}REQUIRED: Include a non-empty 'agent_text' containing the exact answer to the user's request (or pick a 'scroll'/'click' action if you haven't read it on the page yet). Return valid JSON.`
@@ -713,7 +836,7 @@ export function buildAgentResponseSchema(
       },
       text: {
         type: 'string',
-        description: 'Visible label/text for secondary click_visual (e.g. "Continue" — never el-X), query text for find_text (supports "|" multi-term like "box|return"), OR query text for scroll_to_text',
+        description: 'Visible label/text for secondary click_visual (e.g. "Continue" — never el-X)',
       },
       role: {
         type: 'string',
@@ -813,6 +936,10 @@ export function buildAgentResponseSchema(
       url: { type: 'string' },
       direction: { type: 'string' },
       amount: { type: 'number' },
+      part: {
+        type: 'number',
+        description: '1-indexed chunk number for read_page (1, 2, 3, ...). Start at 1 and increment only if needed information is still missing.',
+      },
       tab_id: {
         type: 'string',
         description:
@@ -901,11 +1028,11 @@ export function buildAgentResponseSchema(
       },
       agent_memory: {
         type: 'object',
-        description: `REQUIRED on EVERY turn — pass {} to keep memory unchanged, or use optional add_info/update_info/del_info/failed_routes. Save literally anything and lots of details (up to ${AGENT_MEMORY_LIMITS.MAX_ENTRIES} entries / ${AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS} chars).`,
+        description: `REQUIRED on EVERY turn — pass {} during routine navigation/UI steps. Otherwise use add_info/update_info/del_info/failed_routes to maintain a clean fact sheet (max ${AGENT_MEMORY_LIMITS.MAX_ENTRIES} slots / ${AGENT_MEMORY_LIMITS.MAX_TOTAL_CHARS} chars; oldest evict first). Save durable page facts/URLs/disqualifications (1 consolidated entry per item via update_info), NEVER temporary UI states or plans.`,
         properties: {
           add_info: {
             type: 'array',
-            description: 'Optional list of new strings to save into persistent indexed memory ([1], [2], ...): prices, ratings, specs, policies, candidates, URLs, notes, drafts, IDs.',
+            description: 'Optional list of new durable facts to save into indexed memory ([1], [2], ...): verified specs, prices, ratings, policies, URLs, or 1-line disqualification reasons. Skip UI chatter or duplicates.',
             items: { type: 'string' },
           },
           update_info: {
