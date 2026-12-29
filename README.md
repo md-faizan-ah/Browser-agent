@@ -64,7 +64,26 @@ Every detail above was recovered deterministically:
 
 ## Quick Start
 
-### Option A: Docker (Recommended)
+### Use VTR Standalone (npm)
+
+Just want the Two-Pass VTR engine inside an existing Playwright, Patchright, or Puppeteer agent? Zero runtime dependencies (`packages/vtr/`):
+
+```bash
+npm install vtr-engine
+```
+
+```ts
+import { chromium } from 'playwright';
+import { renderVtr } from 'vtr-engine';
+
+const browser = await chromium.launch();
+const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+await page.goto('https://example.com');
+const vtr = await renderVtr(page);
+console.log(vtr.accessibilityTree);
+```
+
+### Option A: Docker (Full Agent)
 
 Runs Node 22 + Patchright Chromium + Linux browser libraries with a persistent `.chrome-profile` volume:
 

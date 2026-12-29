@@ -1,0 +1,55 @@
+{
+  "name": "vtr-engine",
+  "version": "0.1.0",
+  "description": "Two-pass Viewport Text Renderer (VTR) engine for browser agents. Turns live web viewports into compact, structured text with stable [el-X] handles. Zero runtime dependencies.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./browser": {
+      "types": "./dist/browser.d.ts",
+      "import": "./dist/browser.js"
+    },
+    "./browser-runtime.js": "./dist/browser-runtime.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "vtr",
+    "viewport",
+    "browser-agent",
+    "ai-agent",
+    "accessibility-tree",
+    "playwright",
+    "patchright",
+    "puppeteer",
+    "dom",
+    "llm"
+  ],
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "tsx --test test/*.test.ts",
+    "prepublishOnly": "npm run build"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/md-faizan-ah/Browser-agent.git",
+    "directory": "packages/vtr"
+  },
+  "homepage": "https://github.com/md-faizan-ah/Browser-agent#readme",
+  "bugs": {
+    "url": "https://github.com/md-faizan-ah/Browser-agent/issues"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
