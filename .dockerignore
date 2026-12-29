@@ -11,3 +11,7 @@ build
 .chrome-profile
 .agent-runs
 .core-logs
+.benchmark-runs
+reports
+repo.md
+BETA.md

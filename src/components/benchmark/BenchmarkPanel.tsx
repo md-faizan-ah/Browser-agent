@@ -85,7 +85,7 @@ export function BenchmarkPanel({ onClose, onStatusChange }: BenchmarkPanelProps)
   const [taskTimeoutSec, setTaskTimeoutSec] = useState<number>(120);
   const [autoJudge, setAutoJudge] = useState<boolean>(false);
   const [resetBetweenTasks, setResetBetweenTasks] = useState<boolean>(false);
-  const [directorEnabled, setDirectorEnabled] = useState<boolean>(true);
+  const [directorEnabled, setDirectorEnabled] = useState<boolean>(false);
   const [customJsonl, setCustomJsonl] = useState<string>('');
 
   // Session & detail view
@@ -471,8 +471,8 @@ export function BenchmarkPanel({ onClose, onStatusChange }: BenchmarkPanelProps)
                       {liveTask.steps}/{liveTask.maxSteps} steps ·{' '}
                       {liveTask.directorEnabled
                         ? liveTask.isDirecting
-                          ? 'Director thinking'
-                          : 'Director'
+                          ? 'Director (Beta) thinking'
+                          : 'Director (Beta)'
                         : 'Solo'}
                     </span>
                     <button
@@ -896,7 +896,7 @@ export function BenchmarkPanel({ onClose, onStatusChange }: BenchmarkPanelProps)
                         : 'text-zinc-400 hover:text-zinc-100'
                     }`}
                   >
-                    Director
+                    Director (Beta)
                   </button>
                 </div>
               </div>

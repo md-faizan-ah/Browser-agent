@@ -189,11 +189,7 @@ export class AgentRunManager {
     this.defaultDirectorEnabled =
       typeof options.enableDirector === 'boolean'
         ? options.enableDirector
-        : options.director
-          ? true
-          : options.stepExecutor
-            ? false
-            : true;
+        : Boolean(options.director);
     this.directorStateFetcher =
       options.directorStateFetcher ||
       (async (target) => {

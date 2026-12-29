@@ -309,7 +309,7 @@ export class BenchmarkRunner {
       status: result.status,
       steps: result.steps,
       maxSteps: session.maxSteps,
-      directorEnabled: session.directorEnabled !== false,
+      directorEnabled: session.directorEnabled === true,
       isDirecting: Boolean(snap?.isDirecting),
       activeMissionGoal: snap?.directorState?.activeMission?.goal,
       currentUrl: result.finalUrl || undefined,
@@ -442,7 +442,7 @@ export class BenchmarkRunner {
     const taskTimeoutSec = Math.max(20, Math.min(600, Math.round(Number(req.taskTimeoutSec || 120))));
     const autoJudge = Boolean(req.autoJudge);
     const resetBetweenTasks = Boolean(req.resetBetweenTasks);
-    const directorEnabled = req.directorEnabled !== false;
+    const directorEnabled = req.directorEnabled === true;
     const nowIso = new Date().toISOString();
     const sessionId = `bench-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
@@ -705,7 +705,7 @@ export class BenchmarkRunner {
               prompt: result.prompt,
               target: 'cloud',
               maxSteps: session.maxSteps,
-              directorEnabled: session.directorEnabled !== false,
+              directorEnabled: session.directorEnabled === true,
             });
 
             const attemptStartAt = Date.now();

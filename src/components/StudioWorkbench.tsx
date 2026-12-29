@@ -60,7 +60,7 @@ export default function StudioWorkbench() {
   const [taskStatus, setTaskStatus] = useState<TaskStatus>('stop');
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [isPlanning, setIsPlanning] = useState<boolean>(false);
-  const [directorEnabled, setDirectorEnabled] = useState<boolean>(true);
+  const [directorEnabled, setDirectorEnabled] = useState<boolean>(false);
   const [isDirecting, setIsDirecting] = useState<boolean>(false);
   const [directorState, setDirectorState] = useState<DirectorState | null>(null);
   const [processingRetryStatus, setProcessingRetryStatus] = useState<{
@@ -857,7 +857,7 @@ export default function StudioWorkbench() {
               {isExtensionConnected && (
                 <span
                   className={`w-1.5 h-1.5 rounded-full ${
-                    activeTarget === 'extension' ? 'bg-emerald-600' : 'bg-emerald-500'
+                    activeTarget === 'extension' ? 'bg-zinc-900' : 'bg-zinc-400'
                   }`}
                 />
               )}
@@ -872,11 +872,9 @@ export default function StudioWorkbench() {
             className="px-2.5 py-1.5 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05] transition-colors flex items-center gap-1.5 whitespace-nowrap"
           >
             <span>Model</span>
-            <span
-              className={`w-1.5 h-1.5 rounded-full ${
-                isModelConfigured ? 'bg-emerald-500' : 'bg-amber-500'
-              }`}
-            />
+            {!isModelConfigured && (
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+            )}
           </button>
 
           <button

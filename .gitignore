@@ -10,4 +10,12 @@ coverage/
 .llm-config.json
 .agent-runs/
 .core-logs/
-
+.benchmark-runs/
+reports/
+.aistudio/
+.cache/
+tmp/
+.tmp/
+repo.md
+BETA.md
+*.local

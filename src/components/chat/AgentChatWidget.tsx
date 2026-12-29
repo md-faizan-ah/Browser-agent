@@ -85,7 +85,7 @@ export const AgentChatWidget: React.FC<Props> = ({
   taskStatus,
   isProcessing,
   isPlanning = false,
-  directorEnabled = true,
+  directorEnabled = false,
   isDirecting = false,
   directorState = null,
   onToggleDirector,
@@ -143,7 +143,7 @@ export const AgentChatWidget: React.FC<Props> = ({
         ? 'Running'
         : taskStatus === 'pause'
           ? 'Paused'
-          : 'Ready';
+          : '';
 
   const directorTodos = Array.isArray(directorState?.todo) ? directorState!.todo : [];
   const activeMission = directorState?.activeMission || null;
@@ -158,22 +158,26 @@ export const AgentChatWidget: React.FC<Props> = ({
       <div className="h-11 px-4 border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <h2 className="text-xs font-semibold text-zinc-100 whitespace-nowrap">
-            {directorEnabled ? 'Director' : 'Agent'}
+            {directorEnabled ? 'Director (Beta)' : 'Agent'}
           </h2>
-          <span className="text-zinc-600" aria-hidden="true">·</span>
-          <span className="text-xs text-zinc-400 flex items-center gap-1.5 whitespace-nowrap">
-            {(isProcessing || isDirecting || taskStatus === 'processing') && (
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  isDirecting ? 'bg-sky-400 animate-pulse' : 'bg-emerald-500'
-                }`}
-              />
-            )}
-            {taskStatus === 'pause' && (
-              <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
-            )}
-            {statusLabel}
-          </span>
+          {statusLabel && (
+            <>
+              <span className="text-zinc-600" aria-hidden="true">·</span>
+              <span className="text-xs text-zinc-400 flex items-center gap-1.5 whitespace-nowrap">
+                {(isProcessing || isDirecting || taskStatus === 'processing') && (
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      isDirecting ? 'bg-sky-400 animate-pulse' : 'bg-zinc-200 animate-pulse'
+                    }`}
+                  />
+                )}
+                {taskStatus === 'pause' && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                )}
+                {statusLabel}
+              </span>
+            </>
+          )}
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
@@ -188,12 +192,12 @@ export const AgentChatWidget: React.FC<Props> = ({
               }`}
               title={
                 directorEnabled
-                  ? 'Director mode ON (supervisor manages tasks & Browser Agent tool). Click to switch to Solo mode.'
-                  : 'Solo mode ON (standalone Browser Agent). Click to enable Director mode.'
+                  ? 'Director mode (Beta) ON (supervisor manages tasks & Browser Agent tool). Click to switch to Solo mode.'
+                  : 'Solo mode ON (default standalone Browser Agent). Click to try Director mode (Beta).'
               }
               aria-pressed={directorEnabled}
             >
-              {directorEnabled ? 'Director' : 'Solo'}
+              {directorEnabled ? 'Director (Beta)' : 'Solo'}
             </button>
           )}
 
@@ -420,23 +424,23 @@ export const AgentChatWidget: React.FC<Props> = ({
         );
       })()}
 
-      {/* Paused for Human Action Banner */}
+      {/* Paused Banner */}
       {taskStatus === 'pause' && (
-        <div className="px-4 py-3 border-b border-amber-500/20 bg-amber-500/[0.06] space-y-2">
-          <div className="flex items-center gap-2 text-amber-300 text-xs font-medium">
-            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-            <span>Action required in browser</span>
+        <div className="px-4 py-3 border-b border-white/[0.08] bg-white/[0.03] space-y-2">
+          <div className="flex items-center gap-2 text-zinc-200 text-xs font-medium">
+            <Pause className="w-3.5 h-3.5 shrink-0 text-zinc-400" />
+            <span>Task paused</span>
           </div>
-          <p className="text-xs text-zinc-300 leading-relaxed">
-            Complete sign-in or verification directly in the viewport, then resume.
+          <p className="text-xs text-zinc-400 leading-relaxed">
+            Interact with the browser or reply below if needed, then resume.
           </p>
           {onResumeTask && (
             <button
               onClick={() => onResumeTask()}
               className="flex items-center justify-center gap-1.5 w-full py-1.5 px-3 rounded-lg bg-zinc-100 hover:bg-white text-zinc-950 font-medium text-xs transition-colors"
             >
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              <span>Resume task</span>
+              <Play className="w-3 h-3 fill-current" />
+              <span>Resume</span>
             </button>
           )}
         </div>
@@ -708,7 +712,7 @@ export const AgentChatWidget: React.FC<Props> = ({
                 <span className="font-sans font-medium text-zinc-300">Agent</span>
                 <span aria-hidden="true">·</span>
                 <span className="inline-flex items-center gap-1.5 text-zinc-400 font-sans">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-zinc-400 animate-pulse" />
                   <span>Streaming</span>
                 </span>
               </div>
