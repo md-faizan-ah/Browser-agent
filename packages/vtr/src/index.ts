@@ -86,7 +86,7 @@ async function renderVtrImpl(
   const iconResolver = options?.iconResolver;
   const iconOpts = {
     ...(typeof iconResolver?.getCacheEpoch === 'function' ? { iconCacheEpoch: iconResolver.getCacheEpoch() } : {}),
-    ...(options?.waitForIconClip ? { includeAllIconSvgs: true } : {}),
+    ...(options?.includeAllIcons ? { includeAllIconSvgs: true } : {}),
   };
 
   const mainFrame = page.mainFrame();
@@ -127,7 +127,7 @@ async function renderVtrImpl(
   if (!mainRes) {
     return {
       title: '',
-      accessibilityTree: '',
+      text: '',
       targets: new Map(),
       links: new Map(),
       observedUrls: [],
@@ -144,7 +144,7 @@ async function renderVtrImpl(
       },
       focusedElement: null,
       quickDomSig: '',
-      pageScrollYVal: 0,
+      scrollY: 0,
       scrollProgress: {
         scrollY: 0,
         maxScrollY: 0,
@@ -238,7 +238,7 @@ async function renderVtrImpl(
     }
     if (allIconSvgs.length > 0) {
       const freshMatches = await iconResolver.resolveIcons(allIconSvgs, {
-        waitForIconClip: Boolean(options?.waitForIconClip),
+        includeAllIcons: Boolean(options?.includeAllIcons),
       });
       for (const [k, v] of freshMatches.entries()) {
         iconMatches.set(k, v);
@@ -522,7 +522,7 @@ async function renderVtrImpl(
 
   return {
     title: String(mainRes.title || ''),
-    accessibilityTree: treeState.lines.join('\n'),
+    text: treeState.lines.join('\n'),
     targets: treeState.targets,
     links: treeState.links,
     observedUrls: Array.from(treeState.observedUrlSet),
@@ -539,7 +539,7 @@ async function renderVtrImpl(
     uiProfile,
     focusedElement: mainRes.focusedElement || null,
     quickDomSig: mainRes.quickDomSig || '',
-    pageScrollYVal: Number(mainRes.pageScrollY || 0),
+    scrollY: Number(mainRes.pageScrollY || 0),
     scrollProgress,
     scrollablePanes,
     suspectedClosedShadow,

@@ -107,13 +107,14 @@ test('renderVtr works end-to-end on Patchright with Pass 1 + Pass 2 recovery and
     assert.ok(vtr.elementCount >= 3, `Expected >= 3 interactive elements, got ${vtr.elementCount}`);
 
     // Pass 2 recovers numeric header count and stretched-link overlay prices
-    assert.match(vtr.accessibilityTree, /\(311\)/, 'Expected Pass 2 to recover (311) header count');
-    assert.match(vtr.accessibilityTree, /S\$269/, 'Expected Pass 2 to recover S$269 under stretched link');
-    assert.match(vtr.accessibilityTree, /S\$229/, 'Expected Pass 2 to recover S$229 under stretched link');
+    assert.match(vtr.text, /\(311\)/, 'Expected Pass 2 to recover (311) header count');
+    assert.match(vtr.text, /S\$269/, 'Expected Pass 2 to recover S$269 under stretched link');
+    assert.match(vtr.text, /S\$229/, 'Expected Pass 2 to recover S$229 under stretched link');
 
     // Pass 1 keeps opacity:0 native select and iconResolver labels unlabeled SVG button
-    assert.match(vtr.accessibilityTree, /combobox "Sort products"/, 'Expected hidden native select');
-    assert.match(vtr.accessibilityTree, /button "search"/, 'Expected iconResolver hook to label icon button');
+    assert.match(vtr.text, /combobox "Sort products"/, 'Expected hidden native select');
+    assert.match(vtr.text, /button "search"/, 'Expected iconResolver hook to label icon button');
+    assert.equal(vtr.scrollY, 0);
 
     // Links and observedUrls populated purely on return object
     const linkUrls = Array.from(vtr.links.values());
@@ -130,6 +131,9 @@ test('renderVtr works end-to-end on Patchright with Pass 1 + Pass 2 recovery and
     }));
     const hitRes = await renderVtrOrCacheHit(page, { cacheCheck: warmSig });
     assert.equal('cacheHit' in hitRes && hitRes.cacheHit, true, 'Expected incremental cache hit');
+    if ('cacheHit' in hitRes) {
+      assert.equal(typeof hitRes.checkMs, 'number');
+    }
 
     // Cold reset works cleanly
     markVtrFrameCold(page.mainFrame());

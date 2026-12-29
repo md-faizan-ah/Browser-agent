@@ -143,7 +143,7 @@ async function evalVtrFrameImpl(
       const postMs = Math.max(0, Math.min(callMs - preMs, tRecvWall - warmRes.__aiJsEndWall));
       return {
         cacheHit: true,
-        chkMs: callMs,
+        checkMs: callMs,
         jsMs: warmRes.__aiJsMs,
         preMs,
         postMs,

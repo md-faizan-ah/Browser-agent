@@ -21,7 +21,7 @@ const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
 await page.goto('https://example.com');
 
 const vtr = await renderVtr(page);
-console.log(vtr.accessibilityTree);
+console.log(vtr.text);
 console.log(vtr.targets.get('el-1'));
 ```
 
@@ -31,7 +31,7 @@ Works the same way with Patchright and Puppeteer. Pass `{ viewport: { width, hei
 
 `renderVtr(page, options?)` returns a pure result object with no shared runtime mutation:
 
-- `accessibilityTree`: Compact text view of visible content and `[el-X]` interactive targets.
+- `text`: Rendered viewport representation as compact indented text with `[el-X]` interactive targets.
 - `targets`: `Map<string, VtrTarget>` mapping each `el-X` handle to `{ frame, refKey, role, name, value, url, frameOffX, frameOffY, inOverlay, fallbackPoint, treePath }`.
 - `links`: `Map<string, string>` mapping `el-X` handles to absolute HTTP(S) URLs.
 - `observedUrls`: Deduplicated normalized URLs discovered in the current viewport.
@@ -59,7 +59,7 @@ const res = await renderVtrOrCacheHit(page, {
 });
 
 if ('cacheHit' in res) {
-  console.log('Viewport unchanged in', res.chkMs, 'ms');
+  console.log('Viewport unchanged in', res.checkMs, 'ms');
 }
 ```
 

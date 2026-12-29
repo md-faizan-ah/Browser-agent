@@ -140,7 +140,7 @@ export interface VtrIconClassification {
 export interface VtrIconResolver {
   resolveIcons: (
     svgs: VtrIconInput[],
-    options?: { waitForIconClip?: boolean }
+    options?: { includeAllIcons?: boolean }
   ) => Promise<ReadonlyMap<string, VtrIconClassification>>;
   getCachedIcons?: (hashes: ReadonlySet<string>) => ReadonlyMap<string, VtrIconClassification>;
   getCacheEpoch?: () => number;
@@ -173,16 +173,16 @@ export interface VtrRenderOptions {
   cacheCheck?: VtrCacheCheckInput;
   /** Optional SVG icon resolver plugin (keeps heavy SVG/ML libraries out of core). */
   iconResolver?: VtrIconResolver;
-  /** Forwarded to iconResolver.resolveIcons when present. */
-  waitForIconClip?: boolean;
+  /** When true, forwards all unique inline SVGs to iconResolver (bypassing cache shortcuts). */
+  includeAllIcons?: boolean;
   /** Override default VTR output budgets. */
   budgets?: VtrBudgets;
 }
 
 export interface VtrRenderResult {
   title: string;
-  /** Formatted VTR text tree ready to send to an LLM. */
-  accessibilityTree: string;
+  /** Rendered viewport representation as compact indented text with [el-X] handles. */
+  text: string;
   /** Map from [el-X] handle ID to target metadata (frame, refKey, coords, role, name, url). */
   targets: Map<string, VtrTarget>;
   /** Map from [el-X] handle ID to resolved absolute HTTP(S) URL. */
@@ -202,7 +202,7 @@ export interface VtrRenderResult {
   uiProfile: UiProfile;
   focusedElement: FocusedElementInfo | null;
   quickDomSig: string;
-  pageScrollYVal: number;
+  scrollY: number;
   scrollProgress: ScrollProgress;
   scrollablePanes: ScrollablePaneInfo[];
   suspectedClosedShadow: boolean;
@@ -236,7 +236,7 @@ export interface VtrCacheCheckInput {
 
 export interface VtrCacheHitResult {
   cacheHit: true;
-  chkMs: number;
+  checkMs: number;
   jsMs?: number;
   preMs?: number;
   postMs?: number;

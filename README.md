@@ -80,7 +80,7 @@ const browser = await chromium.launch();
 const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
 await page.goto('https://example.com');
 const vtr = await renderVtr(page);
-console.log(vtr.accessibilityTree);
+console.log(vtr.text);
 ```
 
 ### Option A: Docker (Full Agent)
