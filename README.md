@@ -64,12 +64,13 @@ Every detail above was recovered deterministically:
 
 ## Quick Start
 
-### Use VTR Standalone (npm)
+### Use VTR Standalone (npm / PyPI)
 
-Just want the Two-Pass VTR engine inside an existing Playwright, Patchright, or Puppeteer agent? Zero runtime dependencies (`packages/vtr/`):
+Just want the Two-Pass VTR engine inside an existing Playwright, Patchright, or Puppeteer agent? Zero runtime dependencies (`packages/vtr/` and `packages/vtr-py/`):
 
 ```bash
-npm install vtr-engine
+npm install vtr-engine   # Node / TypeScript
+pip install vtr-engine   # Python (sync & async Playwright)
 ```
 
 ```ts

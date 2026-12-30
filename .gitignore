@@ -19,3 +19,6 @@ tmp/
 repo.md
 BETA.md
 *.local
+__pycache__/
+*.pyc
+*.egg-info/
