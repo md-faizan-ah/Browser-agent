@@ -109,16 +109,9 @@ from vtr_engine import get_vtr_browser_script, VTR_HELPERS_VERSION
 script = get_vtr_browser_script()
 ```
 
-## Publishing to PyPI
+## Source
 
-Source lives in `packages/vtr-py` inside [Browser-agent](https://github.com/md-faizan-ah/Browser-agent). It bundles the exact same `browser-runtime.js` built by `packages/vtr`.
-
-```bash
-cd packages/vtr-py
-python3 -m pip install --upgrade build twine
-python3 -m build
-python3 -m twine upload dist/*
-```
+Source lives in `packages/vtr-py` inside [Browser-agent](https://github.com/md-faizan-ah/Browser-agent) and bundles the same `browser-runtime.js` built by `packages/vtr`.
 
 ## License
 

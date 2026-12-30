@@ -92,15 +92,13 @@ const script = getVtrBrowserScript();
 
 You can also load `vtr-engine/browser-runtime.js` directly from disk.
 
-## Development & Publishing
+## Source
 
 Source lives in `packages/vtr` inside [Browser-agent](https://github.com/md-faizan-ah/Browser-agent).
 
 ```bash
 npm run build
 npm test
-npm pack --dry-run
-npm publish --access public
 ```
 
 ## License
