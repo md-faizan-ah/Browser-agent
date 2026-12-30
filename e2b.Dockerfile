@@ -17,6 +17,7 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 COPY package.json ./
 RUN npm install --no-audit --no-fund \
   && npx patchright install-deps chromium \
+  && npx patchright install chromium \
   && chmod -R 755 /ms-playwright \
   && rm -rf /var/lib/apt/lists/*
 

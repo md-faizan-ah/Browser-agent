@@ -22,3 +22,4 @@ BETA.md
 __pycache__/
 *.pyc
 *.egg-info/
+PACKAGE_PUBLISH_SETUP.md
